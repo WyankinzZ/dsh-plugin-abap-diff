@@ -10,6 +10,7 @@ const API_BASE = '/dsh-abap-diff';
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
+    credentials: 'same-origin',
     cache: 'no-store',
     headers: {
       ...(init?.body ? { 'content-type': 'application/json' } : {}),

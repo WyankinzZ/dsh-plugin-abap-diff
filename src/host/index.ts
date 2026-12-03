@@ -1,7 +1,8 @@
+import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { attachAbapInterceptor } from './interceptor.ts';
-import { createAbapDiffHttpHandler, ROUTE_PREFIX } from './routes.ts';
+import { createAbapDiffHttpHandler, ROUTE_PREFIX, type AdmissionGate } from './routes.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
 
@@ -25,6 +26,94 @@ function resolveDshHomeDir(): string {
   return path.join(os.homedir(), '.dsh');
 }
 
+function admissionFacts(request: IncomingMessage): {
+  method: string;
+  headers: IncomingMessage['headers'];
+  socket: IncomingMessage['socket'];
+  url: string;
+} {
+  const host = request.headers.host ?? 'localhost';
+  const encrypted = (request.socket as { encrypted?: boolean } | undefined)?.encrypted === true;
+  const scheme = encrypted ? 'https' : 'http';
+  let url: string;
+  try {
+    url = new URL(request.url ?? '/', `${scheme}://${host}`).href;
+  } catch {
+    url = `${scheme}://localhost/`;
+  }
+  return {
+    method: request.method ?? 'GET',
+    headers: request.headers,
+    socket: request.socket,
+    url,
+  };
+}
+
+/**
+ * Bridge DSH host request admission across 0.2.2 (`requestRejection`) and 0.2.3+ (`admit`).
+ * Reads `connection` lazily through optional child scopes so Cordis never fails on startup order
+ * and `connection.authentication` stays legally injected on hosts that enforce it.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function createConnectionGate(ctx: any): AdmissionGate {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let authCtx: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let connCtx: any;
+
+  ctx.effect?.(() => {
+    const scope = ctx.inject?.(['connection', 'connection.authentication'], (loginCtx: any) => {
+      authCtx = loginCtx;
+      return () => {
+        if (authCtx === loginCtx) authCtx = undefined;
+      };
+    });
+    return () => {
+      authCtx = undefined;
+      if (scope && typeof scope.dispose === 'function') {
+        void Promise.resolve(scope.dispose()).catch(() => {});
+      }
+    };
+  }, 'abap-diff: connection authentication scope');
+
+  ctx.effect?.(() => {
+    const scope = ctx.inject?.(['connection'], (cCtx: any) => {
+      connCtx = cCtx;
+      return () => {
+        if (connCtx === cCtx) connCtx = undefined;
+      };
+    });
+    return () => {
+      connCtx = undefined;
+      if (scope && typeof scope.dispose === 'function') {
+        void Promise.resolve(scope.dispose()).catch(() => {});
+      }
+    };
+  }, 'abap-diff: connection scope');
+
+  return (req: IncomingMessage): number | undefined => {
+    const connection = (authCtx ?? connCtx ?? ctx).get?.('connection');
+    if (!connection) return 503;
+
+    try {
+      if (typeof connection.requestRejection === 'function') {
+        const rejection = connection.requestRejection(req);
+        return typeof rejection === 'number' ? rejection : undefined;
+      }
+      if (typeof connection.admit === 'function') {
+        const answer = connection.admit(admissionFacts(req));
+        if (typeof answer?.rejection === 'number') return answer.rejection;
+        const kind = answer?.peer?.principal?.kind;
+        if (!answer || (kind !== undefined && kind !== 'owner')) return 403;
+        return undefined;
+      }
+      return 403;
+    } catch {
+      return 403;
+    }
+  };
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
   const dataDir = config.dataDir?.trim() || path.join(resolveDshHomeDir(), 'abap-diff');
@@ -35,13 +124,15 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
     ctx.logger?.error?.(`[abap-diff] init failed: ${err instanceof Error ? err.message : String(err)}`);
   });
 
-  // 1. Register HTTP API routes for DSH Web UI
+  const admitRequest = createConnectionGate(ctx);
+
+  // 1. Register HTTP API routes for DSH Web UI (protected by DSH connection admission gate)
   ctx.effect(
     () =>
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE_PREFIX,
-        handler: createAbapDiffHttpHandler(store),
+        handler: createAbapDiffHttpHandler(store, { admitRequest }),
       }),
     'abap-diff: http routes',
   );

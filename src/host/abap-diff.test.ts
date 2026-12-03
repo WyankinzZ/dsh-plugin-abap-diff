@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildSplitRows, buildUnifiedRows, tokenizeAbapLine } from '../client/diff-engine.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
+import { createConnectionGate } from './index.ts';
 import { createAbapDiffHttpHandler } from './routes.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
@@ -270,6 +271,136 @@ describe('shadow-git + interceptor + session-store e2e', () => {
       assert.equal(typeof handler, 'function');
 
       detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function createMockRes() {
+  let status = 0;
+  let headers: Record<string, string> = {};
+  let body = '';
+  const res = {
+    destroyed: false,
+    writableEnded: false,
+    writeHead(s: number, h: Record<string, string>) {
+      status = s;
+      headers = h;
+      return res;
+    },
+    end(chunk = '') {
+      body += chunk;
+      res.writableEnded = true;
+    },
+  };
+  return {
+    res: res as any,
+    read: () => ({ status, headers, json: body ? JSON.parse(body) : null }),
+  };
+}
+
+describe('http-admission', () => {
+  it('fails closed without gate and enforces DSH connection admission across 0.2.2 and 0.2.3+', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-diff-http-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+
+      const makeReq = (reqUrl = '/dsh-abap-diff/state', host = '127.0.0.1:3000') =>
+        ({ method: 'GET', url: reqUrl, headers: { host }, socket: {} }) as any;
+
+      // 1. Default handler without admitRequest must fail closed with 403
+      const unguardedHandler = createAbapDiffHttpHandler(store);
+      const r0 = createMockRes();
+      await unguardedHandler(makeReq(), r0.res);
+      assert.equal(r0.read().status, 403);
+
+      // 2. Missing connection service fails closed with 503
+      const effects: Array<() => void> = [];
+      const makeCtx = (services: Record<string, any>) => ({
+        get: (name: string) => services[name],
+        effect: (fn: () => (() => void) | void) => {
+          const dispose = fn();
+          if (typeof dispose === 'function') effects.push(dispose);
+        },
+        inject: (deps: string[], cb: (c: any) => (() => void) | void) => {
+          if (deps.every((d) => d in services)) {
+            const dispose = cb({ get: (name: string) => services[name] });
+            return { dispose: () => { if (typeof dispose === 'function') dispose(); } };
+          }
+          return { dispose: () => {} };
+        },
+      });
+
+      const gateNoConn = createConnectionGate(makeCtx({}));
+      const handlerNoConn = createAbapDiffHttpHandler(store, { admitRequest: gateNoConn });
+      const rNoConn = createMockRes();
+      await handlerNoConn(makeReq(), rNoConn.res);
+      assert.equal(rNoConn.read().status, 503);
+
+      // 3. DSH 0.2.2 requestRejection gate (401 -> 200)
+      let rejectWith: number | undefined = 401;
+      const gate022 = createConnectionGate(
+        makeCtx({
+          connection: {
+            requestRejection: () => rejectWith,
+          },
+        }),
+      );
+      const handler022 = createAbapDiffHttpHandler(store, { admitRequest: gate022 });
+      const r401 = createMockRes();
+      await handler022(makeReq(), r401.res);
+      assert.equal(r401.read().status, 401);
+
+      rejectWith = undefined;
+      const r200a = createMockRes();
+      await handler022(makeReq(), r200a.res);
+      assert.equal(r200a.read().status, 200);
+      assert.equal(r200a.read().json.recording, false);
+
+      // 4. DSH 0.2.3+ admit gate with connection.authentication child scope + owner enforcement
+      let admitResult: any = { rejection: 403 };
+      let seenUrl = '';
+      const gate023 = createConnectionGate(
+        makeCtx({
+          'connection.authentication': {},
+          connection: {
+            admit: (facts: { url: string }) => {
+              seenUrl = facts.url;
+              if (admitResult instanceof Error) throw admitResult;
+              return admitResult;
+            },
+          },
+        }),
+      );
+      const handler023 = createAbapDiffHttpHandler(store, { admitRequest: gate023 });
+
+      const r403 = createMockRes();
+      await handler023(makeReq('/dsh-abap-diff/state', '127.0.0.1:8080'), r403.res);
+      assert.equal(r403.read().status, 403);
+      assert.equal(seenUrl, 'http://127.0.0.1:8080/dsh-abap-diff/state');
+
+      // Non-owner peer rejected
+      admitResult = { peer: { principal: { kind: 'guest' } } };
+      const rGuest = createMockRes();
+      await handler023(makeReq(), rGuest.res);
+      assert.equal(rGuest.read().status, 403);
+
+      // Throwing gate fails closed
+      admitResult = new Error('boom');
+      const rBoom = createMockRes();
+      await handler023(makeReq(), rBoom.res);
+      assert.equal(rBoom.read().status, 403);
+
+      // Owner peer admitted
+      admitResult = { peer: { principal: { kind: 'owner' } } };
+      const rOwner = createMockRes();
+      await handler023(makeReq(), rOwner.res);
+      assert.equal(rOwner.read().status, 200);
+
+      for (const dispose of effects) dispose();
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

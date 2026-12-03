@@ -4,6 +4,12 @@ import type { SessionStore } from './session-store.ts';
 export const ROUTE_PREFIX = '/dsh-abap-diff';
 const MAX_BODY_BYTES = 1024 * 1024;
 
+export type AdmissionGate = (req: IncomingMessage) => number | undefined;
+
+export interface AbapDiffHttpHandlerOptions {
+  admitRequest?: AdmissionGate;
+}
+
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -32,9 +38,34 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-export function createAbapDiffHttpHandler(store: SessionStore) {
+export function createAbapDiffHttpHandler(
+  store: SessionStore,
+  options: AbapDiffHttpHandlerOptions = {},
+) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
+      // Fail closed unless the host admission gate explicitly admits the request.
+      let rejection: number | undefined;
+      if (typeof options.admitRequest !== 'function') {
+        rejection = 403;
+      } else {
+        try {
+          rejection = options.admitRequest(req);
+        } catch {
+          rejection = 403;
+        }
+      }
+      if (typeof rejection === 'number') {
+        const message =
+          rejection === 401
+            ? 'DSH login required'
+            : rejection === 503
+              ? 'DSH connection service unavailable'
+              : 'Forbidden';
+        sendJson(res, rejection, { error: message });
+        return;
+      }
+
       const method = (req.method ?? 'GET').toUpperCase();
       const url = new URL(req.url ?? '/', 'http://localhost');
       const pathPart = url.pathname.startsWith(ROUTE_PREFIX)
