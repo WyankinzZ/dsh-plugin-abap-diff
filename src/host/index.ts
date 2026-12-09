@@ -1,6 +1,8 @@
 import type { IncomingMessage } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import z from '@deepseek-ai/schemastery';
+import type { AbapDiffSettings } from '../shared/types.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
 import { createAbapDiffHttpHandler, ROUTE_PREFIX, type AdmissionGate } from './routes.ts';
 import { SessionStore } from './session-store.ts';
@@ -9,8 +11,27 @@ import { ShadowGitRepo } from './shadow-git.ts';
 export const name = 'abap-diff';
 export const inject = ['webServer', 'tools'];
 
+type ConfigField<T> = T | { get?: () => T | undefined };
+
+function valueOf<T>(field: ConfigField<T> | undefined): T | undefined {
+  if (field && typeof field === 'object' && 'get' in field && typeof field.get === 'function') {
+    return field.get();
+  }
+  return field as T | undefined;
+}
+
+export const Config = z
+  .object({
+    dataDir: z.string().loose().description('本地影子 Git 仓库与会话数据的存储目录（留空默认 ~/.dsh/abap-diff）'),
+    autoStart: z.boolean().loose().volatile().description('检测到 ABAP MCP 写操作时自动开启追踪会话'),
+    maxSessions: z.number().loose().volatile().description('历史追踪会话最大保留数量（0 表示不限制，默认 50）'),
+  })
+  .loose();
+
 export interface AbapDiffPluginConfig {
-  dataDir?: string;
+  dataDir?: ConfigField<string>;
+  autoStart?: ConfigField<boolean>;
+  maxSessions?: ConfigField<number>;
 }
 
 function resolveDshHomeDir(): string {
@@ -116,9 +137,21 @@ export function createConnectionGate(ctx: any): AdmissionGate {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
-  const dataDir = config.dataDir?.trim() || path.join(resolveDshHomeDir(), 'abap-diff');
+  const configuredDir = valueOf(config.dataDir);
+  const dataDir =
+    typeof configuredDir === 'string' && configuredDir.trim().length > 0
+      ? configuredDir.trim()
+      : path.join(resolveDshHomeDir(), 'abap-diff');
   const git = new ShadowGitRepo(path.join(dataDir, 'repo'));
-  const store = new SessionStore(dataDir, git);
+  const readHostConfig = (): Partial<AbapDiffSettings> => {
+    const out: Partial<AbapDiffSettings> = {};
+    const autoStart = valueOf(config.autoStart);
+    if (typeof autoStart === 'boolean') out.autoStart = autoStart;
+    const maxSessions = valueOf(config.maxSessions);
+    if (typeof maxSessions === 'number' && Number.isFinite(maxSessions)) out.maxSessions = maxSessions;
+    return out;
+  };
+  const store = new SessionStore(dataDir, git, { readHostConfig });
 
   void store.init().catch((err) => {
     ctx.logger?.error?.(`[abap-diff] init failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -146,8 +179,8 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
     if (!commands || typeof commands.register !== 'function') return () => {};
     return commands.register({
       name: 'abap-diff',
-      description: '控制 ABAP 代码变更追踪：start / stop / status',
-      input: { hint: '[start | stop | status]' },
+      description: '控制 ABAP 代码变更追踪：start / stop / status / auto on | off',
+      input: { hint: '[start | stop | status | auto on | auto off]' },
       handler: async ({ rawInput }: { rawInput: string }) => {
         const sub = rawInput.trim().toLowerCase() || 'status';
         if (sub === 'start') {
@@ -169,16 +202,33 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
             text: `已停止追踪 (${stopped.title})：共变更 ${stopped.files.length} 个对象 (+${add} / -${del})，本地仓库：${git.repoDir}`,
           };
         }
+        if (sub === 'auto on' || sub === 'auto off' || sub === 'auto') {
+          if (sub === 'auto') {
+            const cur = store.getSettings();
+            const updated = await store.updateSettings({ autoStart: !cur.autoStart });
+            return {
+              kind: 'success',
+              text: `ABAP 自动追踪已${updated.autoStart ? '开启' : '关闭'}（写入时自动启动追踪会话）。`,
+            };
+          }
+          const nextAuto = sub === 'auto on';
+          const updated = await store.updateSettings({ autoStart: nextAuto });
+          return {
+            kind: 'success',
+            text: `ABAP 自动追踪已${updated.autoStart ? '开启' : '关闭'}。`,
+          };
+        }
         const state = await store.getStateSummary();
+        const autoLabel = state.settings.autoStart ? '自动追踪: 开' : '自动追踪: 关';
         if (!state.recording || !state.activeSummary) {
           return {
             kind: 'success',
-            text: `ABAP 追踪当前未启动。输入 /abap-diff start 或在界面顶部点击「开启追踪」。`,
+            text: `ABAP 追踪当前未启动（${autoLabel}）。输入 /abap-diff start 或 /abap-diff auto on 开启。`,
           };
         }
         return {
           kind: 'success',
-          text: `ABAP 追踪进行中：已记录 ${state.activeSummary.turnsCount} 轮对话、${state.activeSummary.filesCount} 个对象 (+${state.activeSummary.additions} / -${state.activeSummary.deletions})。`,
+          text: `ABAP 追踪进行中（${autoLabel}）：已记录 ${state.activeSummary.turnsCount} 轮对话、${state.activeSummary.filesCount} 个对象 (+${state.activeSummary.additions} / -${state.activeSummary.deletions})。`,
         };
       },
     });

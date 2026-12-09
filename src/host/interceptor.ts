@@ -46,46 +46,25 @@ async function invokeReadTool(ctx: any, serverName: string, rawToolName: string,
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function tryReadTarget(ctx: any, target: ObjectTargetSpec): Promise<string | null> {
-  if (!target.readCall) return null;
-  const primary = await invokeReadTool(ctx, target.serverName, target.readCall.rawToolName, target.readCall.args);
-  if (primary !== null) return primary;
-
-  // Fallback to dedicated legacy read tools if GetSource isn't exposed or fails
-  if (target.readCall.rawToolName === 'GetSource') {
-    const type = target.objectType.toUpperCase();
-    if (type === 'PROG') {
-      return invokeReadTool(ctx, target.serverName, 'GetProgram', { program_name: target.objectName });
-    }
-    if (type === 'CLAS') {
-      if (target.includeType && target.includeType !== 'main') {
-        return invokeReadTool(ctx, target.serverName, 'GetClassInclude', {
-          class_name: target.objectName,
-          include_type: target.includeType,
-        });
-      }
-      return invokeReadTool(ctx, target.serverName, 'GetClass', { class_name: target.objectName });
-    }
-    if (type === 'INTF') {
-      return invokeReadTool(ctx, target.serverName, 'GetInterface', { interface_name: target.objectName });
-    }
-    if (type === 'INCL') {
-      return invokeReadTool(ctx, target.serverName, 'GetInclude', { include_name: target.objectName });
-    }
-    if (type === 'FUNC' && target.parent) {
-      return invokeReadTool(ctx, target.serverName, 'GetFunction', {
-        function_name: target.objectName,
-        function_group: target.parent,
-      });
-    }
+  const candidates = [target.readCall, ...(target.fallbackReadCalls ?? [])].filter(
+    (c): c is NonNullable<typeof c> => Boolean(c),
+  );
+  for (const call of candidates) {
+    const publicName = `mcp__${target.serverName}__${call.rawToolName}`;
+    if (!ctx.tools?.get?.(publicName)) continue;
+    const output = await invokeReadTool(ctx, target.serverName, call.rawToolName, call.args);
+    if (output !== null) return output;
   }
   return null;
 }
 
 function isAbapMcpServer(ctx: any, serverName: string): boolean {
   if (isAbapServerName(serverName)) return true;
-  const hasGetSource = Boolean(ctx.tools?.get?.(`mcp__${serverName}__GetSource`));
-  const hasEditSource = Boolean(ctx.tools?.get?.(`mcp__${serverName}__EditSource`));
-  return hasGetSource || hasEditSource;
+  return Boolean(
+    ctx.tools?.get?.(`mcp__${serverName}__SAP`) ||
+      ctx.tools?.get?.(`mcp__${serverName}__GetSource`) ||
+      ctx.tools?.get?.(`mcp__${serverName}__EditSource`),
+  );
 }
 
 function scanRegisteredServers(ctx: any, store: SessionStore): void {
@@ -96,7 +75,13 @@ function scanRegisteredServers(ctx: any, store: SessionStore): void {
     const found = new Set<string>();
     for (const fullName of names) {
       const parsed = parseMcpToolName(fullName);
-      if (parsed && isAbapServerName(parsed.serverName)) {
+      if (
+        parsed &&
+        (isAbapServerName(parsed.serverName) ||
+          parsed.rawName === 'SAP' ||
+          parsed.rawName === 'GetSource' ||
+          parsed.rawName === 'EditSource')
+      ) {
         found.add(parsed.serverName);
       }
     }
@@ -160,14 +145,26 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
 
   const offPre = ctx.on('tools/pre-execute', async (exec: any, next: () => Promise<unknown>) => {
     try {
-      if (store.isRecording()) {
-        const parsedName = parseMcpToolName(String(exec?.name ?? ''));
-        if (parsedName && isAbapMcpServer(ctx, parsedName.serverName)) {
-          store.registerDetectedServers([parsedName.serverName]);
-          const intent = resolveWriteIntent(parsedName.serverName, parsedName.rawName, exec?.arguments);
-          if (intent) {
+      const parsedName = parseMcpToolName(String(exec?.name ?? ''));
+      if (parsedName && isAbapMcpServer(ctx, parsedName.serverName)) {
+        store.registerDetectedServers([parsedName.serverName]);
+        const intent = resolveWriteIntent(parsedName.serverName, parsedName.rawName, exec?.arguments);
+        if (intent) {
+          if (!store.isRecording()) {
+            const canAutoStart =
+              store.getSettings().autoStart &&
+              intent.kind !== 'activate' &&
+              intent.kind !== 'activate-package';
+            if (canAutoStart) {
+              await store.startSession();
+            }
+          }
+
+          if (store.isRecording()) {
             const dshSessionId =
               callSessionMap.get(String(exec?.callId ?? '')) ??
+              (typeof exec?.sessionId === 'string' ? exec.sessionId : undefined) ??
+              (typeof exec?.session?.id === 'string' ? exec.session.id : undefined) ??
               (typeof exec?.agent?.sessionId === 'string' ? exec.agent.sessionId : undefined) ??
               latestActiveDshSessionId;
 
@@ -252,7 +249,12 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
             const objKey = firstTarget
               ? `${firstTarget.serverName}/${firstTarget.objectType}/${firstTarget.objectName}`
               : pending.serverName;
-            await store.recordFailedCall(pending.intent.rawToolName, objKey, String(errText));
+            await store.recordFailedCall(
+              pending.intent.rawToolName,
+              objKey,
+              String(errText),
+              pending.dshSessionId,
+            );
           } else {
             const { intent, snapshots, dshSessionId } = pending;
 
@@ -280,6 +282,7 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
                     objectName: target.objectName,
                     includeType: target.includeType,
                     methodName: target.methodName,
+                    language: target.language,
                     objectUrl: target.objectUrl,
                     filePath: target.filePath,
                     changeKind: 'D',
@@ -320,6 +323,7 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
                     objectName: target.objectName,
                     includeType: target.includeType,
                     methodName: target.methodName,
+                    language: target.language,
                     objectUrl: target.objectUrl,
                     filePath: target.filePath,
                     changeKind: kind,

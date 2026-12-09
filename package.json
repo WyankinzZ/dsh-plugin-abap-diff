@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "DeepSeek Harness (DSH) 插件：为 abap-adt MCP 提供类 Git 的只读 ABAP 代码变更追踪、本地影子仓库与 Web UI 分栏 Diff 对比面板。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
@@ -77,6 +77,7 @@
     "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.1 <0.2.1 || >=0.2.1-rc.1 <0.2.2 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0",
     "@deepseek-ai/dsh-client-ui-slots": ">=0.2.0-rc.1 <0.2.1 || >=0.2.1-rc.1 <0.2.2 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0",
     "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.2.1 || >=0.2.1-rc.1 <0.2.2 || >=0.2.2-rc.1 <0.2.3 || >=0.2.3-alpha.1 <0.3.0-0",
+    "@deepseek-ai/schemastery": ">=3.18.0 <4.0.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },
@@ -84,6 +85,7 @@
     "diff": "^7.0.0"
   },
   "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0",
     "@types/diff": "^7.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^18.2.0",

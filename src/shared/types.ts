@@ -1,5 +1,10 @@
 export type ChangeKind = 'A' | 'M' | 'D';
 
+export interface AbapDiffSettings {
+  autoStart: boolean;
+  maxSessions: number; // 0 = unlimited
+}
+
 export interface TouchedObjectRecord {
   filePath: string;
   serverName: string;
@@ -7,6 +12,8 @@ export interface TouchedObjectRecord {
   objectName: string;
   includeType?: string;
   methodName?: string;
+  language?: string;
+  dshSessionId?: string;
   objectUrl?: string;
   changeKind: ChangeKind;
   active: boolean | null;
@@ -23,6 +30,7 @@ export interface FailedToolCall {
   objectKey: string;
   error: string;
   at: string;
+  dshSessionId?: string;
 }
 
 export interface TurnRecord {
@@ -36,6 +44,17 @@ export interface TurnRecord {
   files: TouchedObjectRecord[];
 }
 
+export interface ConversationSummary {
+  dshSessionId: string;
+  title: string;
+  turnsCount: number;
+  filesCount: number;
+  additions: number;
+  deletions: number;
+  lastUpdatedAt: string;
+  files: TouchedObjectRecord[];
+}
+
 export interface TrackingSession {
   id: string;
   title: string;
@@ -46,6 +65,7 @@ export interface TrackingSession {
   headCommit: string;
   turns: TurnRecord[];
   files: TouchedObjectRecord[];
+  conversations: ConversationSummary[];
   failedCalls: FailedToolCall[];
 }
 
@@ -68,6 +88,7 @@ export interface TrackerStateSummary {
   version: number;
   repoPath: string;
   serversDetected: string[];
+  settings: AbapDiffSettings;
   activeSummary: {
     filesCount: number;
     additions: number;

@@ -462,6 +462,59 @@ const CSS = `
   justify-content: space-between;
   gap: 10px;
 }
+
+.abap-diff-settings-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.05));
+  font-size: 12px;
+}
+
+.abap-diff-settings-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.abap-diff-settings-number {
+  width: 68px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l4, rgba(128,128,128,0.3));
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 12px;
+}
+
+.abap-diff-settings-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #16a34a;
+  display: inline-block;
+}
+
+.abap-diff-conv-badge {
+  display: inline-block;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+  flex-shrink: 0;
+}
 `;
 
 export function ensureAbapDiffStyles(): void {

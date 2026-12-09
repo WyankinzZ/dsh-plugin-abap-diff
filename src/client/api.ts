@@ -1,4 +1,5 @@
 import type {
+  AbapDiffSettings,
   DiffDetailResponse,
   TrackerStateSummary,
   TrackingSession,
@@ -29,10 +30,16 @@ export const abapDiffApi = {
   listSessions: () => fetchJson<{ sessions: TrackingSessionSummary[] }>(`${API_BASE}/sessions`),
   getSession: (id: string) =>
     fetchJson<{ session: TrackingSession }>(`${API_BASE}/sessions/${encodeURIComponent(id)}`),
-  getDiff: (id: string, filePath: string, turn: string = 'all') =>
+  getDiff: (id: string, filePath: string, turn: string = 'all', dshSessionId?: string) =>
     fetchJson<{ diff: DiffDetailResponse }>(
-      `${API_BASE}/sessions/${encodeURIComponent(id)}/diff?file=${encodeURIComponent(filePath)}&turn=${encodeURIComponent(turn)}`,
+      `${API_BASE}/sessions/${encodeURIComponent(id)}/diff?file=${encodeURIComponent(filePath)}&turn=${encodeURIComponent(turn)}${dshSessionId ? `&dshSession=${encodeURIComponent(dshSessionId)}` : ''}`,
     ),
+  getSettings: () => fetchJson<{ settings: AbapDiffSettings }>(`${API_BASE}/settings`),
+  updateSettings: (patch: Partial<AbapDiffSettings>) =>
+    fetchJson<{ settings: AbapDiffSettings }>(`${API_BASE}/settings`, {
+      method: 'POST',
+      body: JSON.stringify(patch),
+    }),
   startSession: (title?: string) =>
     fetchJson<{ session: TrackingSession }>(`${API_BASE}/sessions/start`, {
       method: 'POST',
@@ -111,4 +118,28 @@ export function subscribeTrackerState(fn: StateListener): () => void {
 
 export function getTrackerSnapshot(): { state: TrackerStateSummary | null; error: string | null } {
   return { state: currentState, error: currentError };
+}
+
+// Lightweight focus handoff when opening workbench from a specific conversation's HeaderPill
+let pendingConversationFocus: string | null = null;
+const focusListeners = new Set<() => void>();
+
+export function setPendingConversationFocus(dshSessionId?: string): void {
+  pendingConversationFocus = dshSessionId ?? null;
+  if (pendingConversationFocus) {
+    for (const fn of focusListeners) fn();
+  }
+}
+
+export function consumePendingConversationFocus(): string | null {
+  const next = pendingConversationFocus;
+  pendingConversationFocus = null;
+  return next;
+}
+
+export function subscribeConversationFocus(fn: () => void): () => void {
+  focusListeners.add(fn);
+  return () => {
+    focusListeners.delete(fn);
+  };
 }

@@ -84,6 +84,52 @@ export function createAbapDiffHttpHandler(
         return;
       }
 
+      if (method === 'GET' && pathPart === 'settings') {
+        await store.init();
+        sendJson(res, 200, { settings: store.getSettings() });
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'settings') {
+        const raw = await readBody(req);
+        let body: Record<string, unknown> = {};
+        if (raw.trim()) {
+          try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              sendJson(res, 400, { error: 'Settings body must be a JSON object' });
+              return;
+            }
+            body = parsed as Record<string, unknown>;
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+        }
+        const patch: { autoStart?: boolean; maxSessions?: number } = {};
+        if (body.autoStart !== undefined) {
+          if (typeof body.autoStart !== 'boolean') {
+            sendJson(res, 400, { error: 'autoStart must be a boolean' });
+            return;
+          }
+          patch.autoStart = body.autoStart;
+        }
+        if (body.maxSessions !== undefined) {
+          if (
+            typeof body.maxSessions !== 'number' ||
+            !Number.isFinite(body.maxSessions) ||
+            body.maxSessions < 0
+          ) {
+            sendJson(res, 400, { error: 'maxSessions must be a non-negative number' });
+            return;
+          }
+          patch.maxSessions = body.maxSessions;
+        }
+        const settings = await store.updateSettings(patch);
+        sendJson(res, 200, { settings });
+        return;
+      }
+
       if (method === 'POST' && pathPart === 'sessions/start') {
         const raw = await readBody(req);
         let title: string | undefined;
@@ -112,11 +158,12 @@ export function createAbapDiffHttpHandler(
         const id = decodeURIComponent(diffMatch[1]);
         const filePath = url.searchParams.get('file') ?? '';
         const turn = url.searchParams.get('turn') ?? 'all';
+        const dshSession = url.searchParams.get('dshSession') || undefined;
         if (!filePath) {
           sendJson(res, 400, { error: 'Missing required query parameter: file' });
           return;
         }
-        const diff = await store.getDiffDetail(id, filePath, turn);
+        const diff = await store.getDiffDetail(id, filePath, turn, dshSession);
         if (!diff) {
           sendJson(res, 404, { error: 'Diff not found for session/file' });
           return;

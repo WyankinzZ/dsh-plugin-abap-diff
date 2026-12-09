@@ -1,5 +1,6 @@
 import React from 'react';
 import { AbapDiffWorkbench } from './AbapDiffWorkbench.tsx';
+import { setPendingConversationFocus } from './api.ts';
 import { HeaderPill } from './HeaderPill.tsx';
 
 export const name = 'abap-diff';
@@ -30,8 +31,9 @@ function AbapDiffNavIcon({ size = 16 }: { size?: number }) {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function apply(ctx: any): void {
-  const openWorkbench = () => {
+  const openWorkbench = (dshSessionId?: string) => {
     try {
+      if (dshSessionId) setPendingConversationFocus(dshSessionId);
       ctx.get?.('layout')?.selectPanel?.(PANEL_ID);
     } catch (err) {
       console.warn('[dsh-plugin-abap-diff] Failed to open panel:', err);
@@ -72,7 +74,10 @@ export function apply(ctx: any): void {
           id: 'abap-diff-header',
           order: -10,
         },
-        () => <HeaderPill onOpenPanel={openWorkbench} />,
+        (props?: { sessionId?: string }) => {
+          const sid = typeof props?.sessionId === 'string' ? props.sessionId : undefined;
+          return <HeaderPill dshSessionId={sid} onOpenPanel={() => openWorkbench(sid)} />;
+        },
       ),
     );
   }, 'abap-diff: header utility');

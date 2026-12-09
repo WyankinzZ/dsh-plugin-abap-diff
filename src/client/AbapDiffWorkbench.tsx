@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  ConversationSummary,
   DiffDetailResponse,
   TouchedObjectRecord,
   TrackingSession,
@@ -7,8 +8,10 @@ import type {
 } from '../shared/types.ts';
 import {
   abapDiffApi,
+  consumePendingConversationFocus,
   getTrackerSnapshot,
   refreshTrackerState,
+  subscribeConversationFocus,
   subscribeTrackerState,
 } from './api.ts';
 import { DiffViewer } from './DiffViewer.tsx';
@@ -26,6 +29,7 @@ export function AbapDiffWorkbench() {
   const [sessions, setSessions] = useState<TrackingSessionSummary[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<TrackingSession | null>(null);
+  const [selectedConversationId, setSelectedConversationId] = useState<string>('all');
   const [groupMode, setGroupMode] = useState<'session' | 'turns'>('turns');
   const [filterText, setFilterText] = useState('');
   const [selection, setSelection] = useState<SelectionKey | null>(null);
@@ -34,6 +38,13 @@ export function AbapDiffWorkbench() {
   const [diffError, setDiffError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [copiedRepo, setCopiedRepo] = useState(false);
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [maxSessionsInput, setMaxSessionsInput] = useState('50');
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
+
+  const pendingFocusRef = useRef<string | null>(null);
 
   useEffect(() => {
     setSnapshot(getTrackerSnapshot());
@@ -44,6 +55,30 @@ export function AbapDiffWorkbench() {
 
   const state = snapshot.state;
   const version = state?.version ?? 0;
+
+  useEffect(() => {
+    if (state?.settings) {
+      setMaxSessionsInput(String(state.settings.maxSessions));
+    }
+  }, [state?.settings?.maxSessions]);
+
+  // Listen for conversation focus handoffs from HeaderPill
+  useEffect(() => {
+    const initial = consumePendingConversationFocus();
+    if (initial) {
+      pendingFocusRef.current = initial;
+    }
+    return subscribeConversationFocus(() => {
+      const next = consumePendingConversationFocus();
+      if (next) {
+        pendingFocusRef.current = next;
+        if (sessionDetail?.conversations?.some((c) => c.dshSessionId === next)) {
+          setSelectedConversationId(next);
+          pendingFocusRef.current = null;
+        }
+      }
+    });
+  }, [sessionDetail]);
 
   // Fetch session summaries whenever version changes
   const reloadSessions = useCallback(async () => {
@@ -83,7 +118,53 @@ export function AbapDiffWorkbench() {
     };
   }, [selectedSessionId, version]);
 
-  // Auto-select first touched file when session changes or gains files
+  // Reconcile selectedConversationId & pending focus whenever sessionDetail updates
+  useEffect(() => {
+    if (!sessionDetail) {
+      setSelectedConversationId('all');
+      return;
+    }
+    const convs = sessionDetail.conversations ?? [];
+    const pending = pendingFocusRef.current;
+    if (pending) {
+      if (convs.some((c) => c.dshSessionId === pending)) {
+        setSelectedConversationId(pending);
+      } else {
+        setSelectedConversationId('all');
+      }
+      pendingFocusRef.current = null;
+      return;
+    }
+    if (
+      selectedConversationId !== 'all' &&
+      !convs.some((c) => c.dshSessionId === selectedConversationId)
+    ) {
+      setSelectedConversationId('all');
+    }
+  }, [sessionDetail, selectedConversationId]);
+
+  const conversations: ConversationSummary[] = sessionDetail?.conversations ?? [];
+
+  const conversationLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of conversations) {
+      map.set(c.dshSessionId, c.title);
+    }
+    return map;
+  }, [conversations]);
+
+  const activeConversation = useMemo(() => {
+    if (selectedConversationId === 'all') return null;
+    return conversations.find((c) => c.dshSessionId === selectedConversationId) ?? null;
+  }, [conversations, selectedConversationId]);
+
+  const effectiveSessionFiles = useMemo(() => {
+    if (!sessionDetail) return [];
+    if (selectedConversationId === 'all') return sessionDetail.files;
+    return activeConversation?.files ?? [];
+  }, [sessionDetail, selectedConversationId, activeConversation]);
+
+  // Auto-select first touched file when session, conversation, or group mode changes
   useEffect(() => {
     if (!sessionDetail) {
       setSelection(null);
@@ -93,13 +174,19 @@ export function AbapDiffWorkbench() {
       const exists =
         selection &&
         selection.turn === 'all' &&
-        sessionDetail.files.some((f) => f.filePath === selection.filePath);
+        effectiveSessionFiles.some((f) => f.filePath === selection.filePath);
       if (!exists) {
-        const first = sessionDetail.files[0];
+        const first = effectiveSessionFiles[0];
         setSelection(first ? { filePath: first.filePath, turn: 'all' } : null);
       }
     } else {
-      const turnsDesc = [...sessionDetail.turns].reverse();
+      const turnsDesc = [...sessionDetail.turns]
+        .filter((t) =>
+          selectedConversationId === 'all'
+            ? true
+            : (t.dshSessionId || '__unscoped__') === selectedConversationId,
+        )
+        .reverse();
       const exists =
         selection &&
         selection.turn !== 'all' &&
@@ -115,13 +202,13 @@ export function AbapDiffWorkbench() {
             return;
           }
         }
-        const first = sessionDetail.files[0];
+        const first = effectiveSessionFiles[0];
         setSelection(first ? { filePath: first.filePath, turn: 'all' } : null);
       }
     }
-  }, [sessionDetail, groupMode]);
+  }, [sessionDetail, groupMode, selectedConversationId, effectiveSessionFiles]);
 
-  // Fetch file diff whenever selection or version changes
+  // Fetch file diff whenever selection, conversation filter, or version changes
   useEffect(() => {
     if (!selectedSessionId || !selection) {
       setDiffDetail(null);
@@ -131,8 +218,12 @@ export function AbapDiffWorkbench() {
     let cancelled = false;
     setDiffLoading(true);
     setDiffError(null);
+    const convParam =
+      selection.turn === 'all' && selectedConversationId !== 'all'
+        ? selectedConversationId
+        : undefined;
     void abapDiffApi
-      .getDiff(selectedSessionId, selection.filePath, selection.turn)
+      .getDiff(selectedSessionId, selection.filePath, selection.turn, convParam)
       .then((res) => {
         if (!cancelled) {
           setDiffDetail(res.diff);
@@ -148,7 +239,7 @@ export function AbapDiffWorkbench() {
     return () => {
       cancelled = true;
     };
-  }, [selectedSessionId, selection?.filePath, selection?.turn, version]);
+  }, [selectedSessionId, selection?.filePath, selection?.turn, selectedConversationId, version]);
 
   const handleToggleTracking = async () => {
     setBusyAction(true);
@@ -180,6 +271,40 @@ export function AbapDiffWorkbench() {
     }
   };
 
+  const handleToggleAutoStart = async (checked: boolean) => {
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      await abapDiffApi.updateSettings({ autoStart: checked });
+      await refreshTrackerState();
+      setSettingsNotice('已保存');
+    } catch (err) {
+      setSettingsNotice(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleSaveMaxSessions = async () => {
+    const parsed = Number.parseInt(maxSessionsInput, 10);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
+      setSettingsNotice('请输入 0~500 之间的整数');
+      return;
+    }
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      await abapDiffApi.updateSettings({ maxSessions: parsed });
+      await refreshTrackerState();
+      await reloadSessions();
+      setSettingsNotice('已保存');
+    } catch (err) {
+      setSettingsNotice(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
   const matchesFilter = useCallback(
     (f: TouchedObjectRecord) => {
       const q = filterText.trim().toLowerCase();
@@ -202,34 +327,51 @@ export function AbapDiffWorkbench() {
       const found = turn?.files.find((f) => f.filePath === selection.filePath);
       if (found) return found;
     }
-    return sessionDetail.files.find((f) => f.filePath === selection.filePath) ?? null;
-  }, [sessionDetail, selection]);
+    return effectiveSessionFiles.find((f) => f.filePath === selection.filePath) ?? null;
+  }, [sessionDetail, selection, effectiveSessionFiles]);
 
   const serverGroups = useMemo(() => {
     if (!sessionDetail) return [];
     const map = new Map<string, TouchedObjectRecord[]>();
-    for (const f of sessionDetail.files) {
+    for (const f of effectiveSessionFiles) {
       if (!matchesFilter(f)) continue;
       const list = map.get(f.serverName) ?? [];
       list.push(f);
       map.set(f.serverName, list);
     }
     return [...map.entries()];
-  }, [sessionDetail, matchesFilter]);
+  }, [sessionDetail, effectiveSessionFiles, matchesFilter]);
 
   const turnGroups = useMemo(() => {
     if (!sessionDetail) return [];
     return [...sessionDetail.turns]
+      .filter((t) =>
+        selectedConversationId === 'all'
+          ? true
+          : (t.dshSessionId || '__unscoped__') === selectedConversationId,
+      )
       .reverse()
       .map((t) => ({
         ...t,
         files: t.files.filter(matchesFilter),
       }))
       .filter((t) => t.files.length > 0);
-  }, [sessionDetail, matchesFilter]);
+  }, [sessionDetail, selectedConversationId, matchesFilter]);
 
-  const totalAdds = sessionDetail?.files.reduce((s, f) => s + f.additions, 0) ?? 0;
-  const totalDels = sessionDetail?.files.reduce((s, f) => s + f.deletions, 0) ?? 0;
+  const visibleFailedCalls = useMemo(() => {
+    if (!sessionDetail) return [];
+    if (selectedConversationId === 'all') return sessionDetail.failedCalls;
+    return sessionDetail.failedCalls.filter(
+      (fc) => (fc.dshSessionId || '__unscoped__') === selectedConversationId,
+    );
+  }, [sessionDetail, selectedConversationId]);
+
+  const totalAdds = effectiveSessionFiles.reduce((s, f) => s + f.additions, 0);
+  const totalDels = effectiveSessionFiles.reduce((s, f) => s + f.deletions, 0);
+  const visibleTurnsCount =
+    selectedConversationId === 'all'
+      ? (sessionDetail?.turns.length ?? 0)
+      : (activeConversation?.turnsCount ?? 0);
 
   return (
     <div className="abap-diff-root">
@@ -240,7 +382,11 @@ export function AbapDiffWorkbench() {
             <span>ABAP 代码变更追踪</span>
             <span className={`abap-diff-status-badge ${state?.recording ? 'recording' : 'idle'}`}>
               <span className={`abap-diff-dot ${state?.recording ? 'pulse' : ''}`} />
-              {state?.recording ? '追踪中' : '未启动'}
+              {state?.recording
+                ? '追踪中'
+                : state?.settings?.autoStart
+                  ? '自动待命'
+                  : '未启动'}
             </span>
           </div>
 
@@ -304,6 +450,19 @@ export function AbapDiffWorkbench() {
             type="button"
             className="abap-diff-btn"
             onClick={() => {
+              setSettingsNotice(null);
+              setShowSettings((v) => !v);
+            }}
+            title="插件设置（自动追踪与历史会话保留）"
+          >
+            {state?.settings?.autoStart && <span className="abap-diff-settings-dot" />}
+            <span>设置</span>
+          </button>
+
+          <button
+            type="button"
+            className="abap-diff-btn"
+            onClick={() => {
               void refreshTrackerState();
               void reloadSessions();
             }}
@@ -313,11 +472,70 @@ export function AbapDiffWorkbench() {
         </div>
       </div>
 
+      {/* Collapsible Settings Bar */}
+      {showSettings && (
+        <div className="abap-diff-settings-bar">
+          <label className="abap-diff-settings-toggle">
+            <input
+              type="checkbox"
+              disabled={settingsBusy}
+              checked={Boolean(state?.settings?.autoStart)}
+              onChange={(e) => void handleToggleAutoStart(e.target.checked)}
+            />
+            <span>检测到 ABAP MCP 写操作时自动开启追踪</span>
+          </label>
+
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span>最大保留历史会话数 (0 = 不限):</span>
+            <input
+              type="number"
+              min={0}
+              max={500}
+              className="abap-diff-settings-number"
+              value={maxSessionsInput}
+              onChange={(e) => setMaxSessionsInput(e.target.value)}
+            />
+            <button
+              type="button"
+              disabled={settingsBusy}
+              className="abap-diff-btn"
+              style={{ height: 26, padding: '0 9px' }}
+              onClick={() => void handleSaveMaxSessions()}
+            >
+              保存
+            </button>
+          </div>
+
+          {settingsNotice && (
+            <span style={{ color: settingsNotice === '已保存' ? '#16a34a' : '#dc2626' }}>
+              {settingsNotice}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Main Split Body */}
       <div className="abap-diff-body">
         {/* Left Navigation */}
         <div className="abap-diff-sidebar">
           <div className="abap-diff-sidebar-top">
+            {conversations.length > 0 && (
+              <select
+                className="abap-diff-select"
+                style={{ width: '100%', maxWidth: 'none' }}
+                value={selectedConversationId}
+                onChange={(e) => setSelectedConversationId(e.target.value)}
+                title="按 DSH 对话筛选 ABAP 变更"
+              >
+                <option value="all">全部对话 ({conversations.length})</option>
+                {conversations.map((c) => (
+                  <option key={c.dshSessionId} value={c.dshSessionId}>
+                    {c.title} ({c.filesCount} 对象, +{c.additions}/-{c.deletions})
+                  </option>
+                ))}
+              </select>
+            )}
+
             <input
               type="text"
               className="abap-diff-search"
@@ -328,7 +546,7 @@ export function AbapDiffWorkbench() {
             {sessionDetail && (
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, opacity: 0.8 }}>
                 <span>
-                  {sessionDetail.turns.length} 轮对话 · {sessionDetail.files.length} 个对象
+                  {visibleTurnsCount} 轮对话 · {effectiveSessionFiles.length} 个对象
                 </span>
                 <span className="abap-diff-stats">
                   <span className="abap-diff-stat-add">+{totalAdds}</span>
@@ -349,40 +567,51 @@ export function AbapDiffWorkbench() {
                 <div className="abap-diff-empty" style={{ padding: 20 }}>
                   {sessionDetail.status === 'recording'
                     ? '追踪已开启，等待 AI 执行 ABAP 写操作…'
-                    : '本次会话未捕获到 ABAP 代码修改。'}
+                    : '当前筛选下没有匹配的 ABAP 代码修改。'}
                 </div>
               ) : (
-                turnGroups.map((turn) => (
-                  <div key={turn.turnIndex} style={{ marginBottom: 6 }}>
-                    <div className="abap-diff-group-header" title={turn.promptSummary}>
-                      <span className="abap-diff-group-prompt">
-                        Turn #{turn.turnIndex}: {turn.promptSummary}
-                      </span>
-                      <span>{turn.files.length}</span>
+                turnGroups.map((turn) => {
+                  const convKey = turn.dshSessionId || '__unscoped__';
+                  const convTitle = conversationLabelMap.get(convKey);
+                  return (
+                    <div key={turn.turnIndex} style={{ marginBottom: 6 }}>
+                      <div className="abap-diff-group-header" title={turn.promptSummary}>
+                        <span className="abap-diff-group-prompt">
+                          Turn #{turn.turnIndex}: {turn.promptSummary}
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          {selectedConversationId === 'all' && conversations.length > 1 && convTitle && (
+                            <span className="abap-diff-conv-badge" title={convTitle}>
+                              {convTitle}
+                            </span>
+                          )}
+                          <span>{turn.files.length}</span>
+                        </span>
+                      </div>
+                      {turn.files.map((f) => {
+                        const isSel =
+                          selection?.filePath === f.filePath &&
+                          selection?.turn === String(turn.turnIndex);
+                        return (
+                          <FileRow
+                            key={`${turn.turnIndex}:${f.filePath}`}
+                            record={f}
+                            selected={isSel}
+                            onSelect={() =>
+                              setSelection({ filePath: f.filePath, turn: String(turn.turnIndex) })
+                            }
+                          />
+                        );
+                      })}
                     </div>
-                    {turn.files.map((f) => {
-                      const isSel =
-                        selection?.filePath === f.filePath &&
-                        selection?.turn === String(turn.turnIndex);
-                      return (
-                        <FileRow
-                          key={`${turn.turnIndex}:${f.filePath}`}
-                          record={f}
-                          selected={isSel}
-                          onSelect={() =>
-                            setSelection({ filePath: f.filePath, turn: String(turn.turnIndex) })
-                          }
-                        />
-                      );
-                    })}
-                  </div>
-                ))
+                  );
+                })
               )
             ) : serverGroups.length === 0 ? (
               <div className="abap-diff-empty" style={{ padding: 20 }}>
                 {sessionDetail.status === 'recording'
                   ? '追踪已开启，等待 AI 执行 ABAP 写操作…'
-                  : '本次会话未捕获到 ABAP 代码修改。'}
+                  : '当前筛选下没有匹配的 ABAP 代码修改。'}
               </div>
             ) : (
               serverGroups.map(([srv, files]) => (
@@ -407,12 +636,12 @@ export function AbapDiffWorkbench() {
               ))
             )}
 
-            {sessionDetail && sessionDetail.failedCalls.length > 0 && (
+            {visibleFailedCalls.length > 0 && (
               <div style={{ padding: '10px 12px', borderTop: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18))' }}>
                 <div style={{ fontSize: 11, fontWeight: 600, color: '#dc2626', marginBottom: 4 }}>
-                  失败写入记录 ({sessionDetail.failedCalls.length})
+                  失败写入记录 ({visibleFailedCalls.length})
                 </div>
-                {sessionDetail.failedCalls.slice(-5).map((fc, idx) => (
+                {visibleFailedCalls.slice(-5).map((fc, idx) => (
                   <div key={idx} style={{ fontSize: 11, opacity: 0.8, marginBottom: 4 }}>
                     <code>{fc.toolName}</code> {fc.objectKey}: {fc.error}
                   </div>
@@ -433,12 +662,18 @@ export function AbapDiffWorkbench() {
         ) : (
           <div className="abap-diff-empty">
             <div style={{ fontSize: 15, fontWeight: 600 }}>
-              {state?.recording ? 'ABAP 变更追踪运行中' : '准备好追踪 AI 对 SAP ABAP 的修改'}
+              {state?.recording
+                ? 'ABAP 变更追踪运行中'
+                : state?.settings?.autoStart
+                  ? 'ABAP 自动追踪已就绪'
+                  : '准备好追踪 AI 对 SAP ABAP 的修改'}
             </div>
             <div style={{ maxWidth: 460, lineHeight: 1.6 }}>
               {state?.recording
-                ? '插件正在只读监听所有 abap-adt* MCP 写操作。每当 AI 修改、创建、删除或激活 ABAP 对象时，会自动拉取 SAP 基线并生成本地 Git Diff。'
-                : '点击「启动追踪」开始录制。你可以随时关闭追踪，并在本地安全查看每一轮对话、每一个对象的精确代码改动对比。'}
+                ? '插件正在只读监听所有 abap-adt* / SAP MCP 写操作。每当 AI 修改、创建、删除或激活 ABAP 对象时，会自动拉取 SAP 基线并生成本地 Git Diff。'
+                : state?.settings?.autoStart
+                  ? '当前已启用「自动开启追踪」。只要 AI 开始执行 ABAP 修改、创建或删除工具，插件会自动创建追踪会话并记录完整对比。'
+                  : '点击「启动追踪」开始录制。你可以随时关闭追踪，并在本地安全查看每一轮对话、每一个对象的精确代码改动对比。'}
             </div>
             {!state?.recording && (
               <button

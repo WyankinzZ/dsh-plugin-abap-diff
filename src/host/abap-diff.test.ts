@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildSplitRows, buildUnifiedRows, tokenizeAbapLine } from '../client/diff-engine.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
-import { createConnectionGate } from './index.ts';
+import { Config as AbapDiffConfigSchema, createConnectionGate } from './index.ts';
 import { createAbapDiffHttpHandler } from './routes.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
@@ -272,7 +272,7 @@ describe('shadow-git + interceptor + session-store e2e', () => {
 
       detach();
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
@@ -403,6 +403,476 @@ describe('http-admission', () => {
       for (const dispose of effects) dispose();
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function createTestHarness() {
+  const events = new Map<string, Set<(...args: any[]) => any>>();
+  const registeredTools = new Map<string, any>();
+
+  const emitEvent = (name: string, ...args: any[]) => {
+    for (const fn of events.get(name) ?? []) fn(...args);
+  };
+
+  const emitWaterfall = async (name: string, ...args: any[]) => {
+    const fns = [...(events.get(name) ?? [])];
+    let idx = 0;
+    const runNext = async (): Promise<unknown> => {
+      if (idx < fns.length) {
+        const fn = fns[idx++];
+        return fn(...args, runNext);
+      }
+      return undefined;
+    };
+    return runNext();
+  };
+
+  const ctx = {
+    logger: { warn: () => {}, error: () => {} },
+    on: (name: string, fn: (...args: any[]) => any) => {
+      const set = events.get(name) ?? new Set();
+      set.add(fn);
+      events.set(name, set);
+      return () => set.delete(fn);
+    },
+    tools: {
+      get: (name: string) => registeredTools.get(name),
+      view: () => ({ knownNames: new Set(registeredTools.keys()) }),
+    },
+  };
+
+  const simulateToolCall = async (
+    callId: string,
+    publicName: string,
+    args: any,
+    impl: () => Promise<any>,
+    extra: Record<string, any> = {},
+  ) => {
+    const exec = { callId, name: publicName, arguments: args, ...extra };
+    await emitWaterfall('tools/pre-execute', exec);
+    let result: any;
+    try {
+      result = await impl();
+    } catch (e: any) {
+      result = { isError: true, error: { message: e.message }, content: [{ type: 'text', text: e.message }] };
+    }
+    await emitWaterfall('tools/post-execute', exec, result);
+    return result;
+  };
+
+  return { ctx, registeredTools, emitEvent, simulateToolCall };
+}
+
+describe('item-1 & item-2: hyperfocused SAP tool, includes, DDIC/MSAG/TEXT/DeployFromFile', () => {
+  it('resolves WriteSource.include, compound types, DDIC, MSAG, DeployFromFile, and hyperfocused SAP calls', () => {
+    // WriteSource with include
+    const wsInc = resolveWriteIntent('abap-adt-DEMO', 'WriteSource', {
+      object_type: 'CLAS',
+      name: 'zcl_demo',
+      include: 'implementations',
+      source: 'CLASS zcl_demo IMPLEMENTATION. ENDCLASS.',
+    });
+    assert.ok(wsInc);
+    assert.equal(wsInc.targets[0].filePath, 'abap-adt-DEMO/CLAS/ZCL_DEMO.clas.implementations.abap');
+    assert.equal(wsInc.targets[0].includeType, 'implementations');
+    assert.deepEqual(wsInc.targets[0].readCall, {
+      rawToolName: 'GetSource',
+      args: { object_type: 'CLAS', name: 'ZCL_DEMO', include_context: false, include: 'implementations' },
+    });
+
+    // WriteMessageClassTexts, CreateTable, CreateObject compound types, ActivateMultiple, DeployFromFile
+    const msag = resolveWriteIntent('abap-adt-DEMO', 'WriteMessageClassTexts', {
+      name: 'zmsg',
+      language: 'zh',
+      texts: [{ number: '001', text: '测试消息' }],
+    });
+    assert.ok(msag);
+    assert.equal(msag.targets[0].filePath, 'abap-adt-DEMO/MSAG/ZMSG.zh.msag.json');
+    assert.equal(msag.targets[0].language, 'zh');
+
+    const tabl = resolveWriteIntent('abap-adt-DEMO', 'CreateTable', {
+      name: 'ztab_1',
+      package: '$TMP',
+      fields: '[{"name":"ID","type":"CHAR10","key":true}]',
+    });
+    assert.ok(tabl);
+    assert.equal(tabl.kind, 'create');
+    assert.equal(tabl.targets[0].filePath, 'abap-adt-DEMO/TABL/ZTAB_1.tabl.json');
+    assert.equal(tabl.targets[0].autoActivated, true);
+
+    const fugrFm = resolveWriteIntent('abap-adt-DEMO', 'CreateObject', {
+      object_type: 'FUGR/FF',
+      name: 'zfm_1',
+      parent_name: 'zfg_1',
+      source: 'FUNCTION zfm_1. ENDFUNCTION.',
+    });
+    assert.ok(fugrFm);
+    assert.equal(fugrFm.targets[0].objectType, 'FUNC');
+    assert.equal(fugrFm.targets[0].filePath, 'abap-adt-DEMO/FUGR/ZFG_1/ZFM_1.func.abap');
+
+    const actMulti = resolveWriteIntent('abap-adt-DEMO', 'ActivateMultiple', {
+      objects: ['PROG ZREP_1', { url: '/sap/bc/adt/programs/includes/zinc_1', name: 'ZINC_1' }],
+    });
+    assert.ok(actMulti);
+    assert.equal(actMulti.kind, 'activate');
+    assert.equal(actMulti.targets.length, 2);
+    assert.equal(actMulti.targets[1].filePath, 'abap-adt-DEMO/INCL/ZINC_1.incl.abap');
+
+    const deploy = resolveWriteIntent('abap-adt-DEMO', 'DeployFromFile', {
+      file_path: 'C:\\src\\zcl_sync.clas.testclasses.abap',
+      transport: 'DS4K900001',
+    });
+    assert.ok(deploy);
+    assert.equal(deploy.targets[0].filePath, 'abap-adt-DEMO/CLAS/ZCL_SYNC.clas.testclasses.abap');
+    assert.equal(deploy.targets[0].transport, 'DS4K900001');
+
+    // Hyperfocused SAP tool variants
+    const sapEditClass = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'edit',
+      target: 'CLAS ZCL_HF',
+      params: { include: 'testclasses', source: 'CLASS ltcl DEFINITION. ENDCLASS.' },
+    });
+    assert.ok(sapEditClass);
+    assert.equal(sapEditClass.kind, 'edit');
+    assert.equal(sapEditClass.targets[0].filePath, 'abap-adt-hf/CLAS/ZCL_HF.clas.testclasses.abap');
+    assert.equal(sapEditClass.targets[0].readCall?.rawToolName, 'SAP');
+
+    const sapEditSource = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'edit',
+      target: 'EDITSOURCE',
+      params: { object_url: '/sap/bc/adt/programs/programs/zhf', old_string: 'A', new_string: 'B' },
+    });
+    assert.ok(sapEditSource);
+    assert.equal(sapEditSource.targets[0].filePath, 'abap-adt-hf/PROG/ZHF.prog.abap');
+
+    assert.equal(
+      resolveWriteIntent('abap-adt-hf', 'SAP', {
+        action: 'edit',
+        target: 'COMPARE_SOURCE',
+        params: { type1: 'CLAS', name1: 'A', type2: 'CLAS', name2: 'B' },
+      }),
+      null,
+    );
+
+    const sapCreateTabl = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'create',
+      target: 'TABL',
+      params: { name: 'zhf_tab', package: '$TMP', fields: '[]' },
+    });
+    assert.ok(sapCreateTabl);
+    assert.equal(sapCreateTabl.targets[0].filePath, 'abap-adt-hf/TABL/ZHF_TAB.tabl.json');
+
+    const sapCreateStruct = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'create',
+      target: 'STRUCT',
+      params: { package: '$TMP', source: 'define structure zst_hf { f : abap.char(10); }' },
+    });
+    assert.ok(sapCreateStruct);
+    assert.equal(sapCreateStruct.targets[0].objectName, 'ZST_HF');
+    assert.equal(sapCreateStruct.targets[0].filePath, 'abap-adt-hf/STRU/ZST_HF.stru.abap');
+
+    const sapCreateDoma = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'create',
+      target: 'DOMA ZDOM_HF',
+      params: { data_type: 'CHAR', length: 2 },
+    });
+    assert.ok(sapCreateDoma);
+    assert.equal(sapCreateDoma.targets[0].filePath, 'abap-adt-hf/DOMA/ZDOM_HF.doma.json');
+
+    const sapDel = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'delete',
+      target: 'PROG ZDEL_HF',
+    });
+    assert.ok(sapDel);
+    assert.equal(sapDel.kind, 'delete');
+    assert.equal(sapDel.targets[0].filePath, 'abap-adt-hf/PROG/ZDEL_HF.prog.abap');
+
+    // dry_run i18n must NOT record
+    assert.equal(
+      resolveWriteIntent('abap-adt-hf', 'SAP', {
+        action: 'i18n',
+        params: { op: 'texts_set', program_name: 'ZHF', dry_run: true, texts: { P_X: 'X' } },
+      }),
+      null,
+    );
+
+    const sapTexts = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'i18n',
+      params: { op: 'texts_set', program_name: 'ZHF', language: 'EN', texts: { P_X: 'Run' } },
+    });
+    assert.ok(sapTexts);
+    assert.equal(sapTexts.targets[0].filePath, 'abap-adt-hf/TEXT/ZHF.en.texts.json');
+
+    const sapMsg = resolveWriteIntent('abap-adt-hf', 'SAP', {
+      action: 'i18n',
+      params: { op: 'write_message_texts', name: 'ZMSG_HF', language: 'DE', texts: [] },
+    });
+    assert.ok(sapMsg);
+    assert.equal(sapMsg.targets[0].filePath, 'abap-adt-hf/MSAG/ZMSG_HF.de.msag.json');
+  });
+
+  it('intercepts hyperfocused-only SAP MCP server end-to-end including lazy read and ACTIVATE_MULTI', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-diff-hf-e2e-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+
+      const sapSources = new Map<string, string>([
+        ['PROG:ZHF_MAIN', 'REPORT zhf_main.\nWRITE \'OLD\'.\n'],
+      ]);
+
+      const { ctx, registeredTools, emitEvent, simulateToolCall } = createTestHarness();
+      registeredTools.set('custom-sap-srv', undefined);
+      registeredTools.delete('custom-sap-srv');
+      registeredTools.set('mcp__sap-custom__SAP', {
+        execute: async (args: any) => {
+          if (args.action === 'read' && args.target === 'PROG ZHF_MAIN') {
+            assert.equal(args.params?.include_context, false);
+            const txt = sapSources.get('PROG:ZHF_MAIN');
+            if (!txt) return { isError: true, content: [{ type: 'text', text: 'Not found' }] };
+            return { content: [{ type: 'text', text: txt }] };
+          }
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+      });
+
+      const detach = attachAbapInterceptor(ctx, git, store);
+      const summaryBefore = await store.getStateSummary();
+      assert.ok(summaryBefore.serversDetected.includes('sap-custom'));
+
+      const session = await store.startSession('Hyperfocused 测试');
+      emitEvent('session/event', { id: 'hf-chat' }, { type: 'user/message', data: { content: '修改 ZHF_MAIN' } });
+      emitEvent('session/event', { id: 'hf-chat' }, { type: 'turn/start' });
+
+      await simulateToolCall(
+        'hf1',
+        'mcp__sap-custom__SAP',
+        {
+          action: 'edit',
+          target: 'UPDATE_SOURCE',
+          params: {
+            object_url: '/sap/bc/adt/programs/programs/zhf_main',
+            source: "REPORT zhf_main.\nWRITE 'NEW'.\n",
+          },
+        },
+        async () => {
+          sapSources.set('PROG:ZHF_MAIN', "REPORT zhf_main.\nWRITE 'NEW'.\n");
+          return { content: [{ type: 'text', text: 'updated' }] };
+        },
+      );
+
+      let detail = (await store.getSession(session.id))!;
+      assert.equal(detail.files.length, 1);
+      assert.equal(detail.files[0].active, false);
+      assert.equal(detail.files[0].additions, 1);
+      assert.equal(detail.files[0].deletions, 1);
+
+      await simulateToolCall(
+        'hf2',
+        'mcp__sap-custom__SAP',
+        { action: 'edit', target: 'ACTIVATE_MULTI', params: { objects: ['PROG ZHF_MAIN'] } },
+        async () => ({ content: [{ type: 'text', text: 'activated' }] }),
+      );
+
+      detail = (await store.getSession(session.id))!;
+      assert.equal(detail.files[0].active, true);
+      emitEvent('session/event', { id: 'hf-chat' }, { type: 'turn/end' });
+      await store.stopSession();
+      detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
+describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions, and settings API', () => {
+  it('isolates interleaved edits across concurrent DSH conversations', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-diff-conv-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+
+      const sapSources = new Map<string, string>([
+        ['PROG:ZSHARED', 'REPORT zshared.\nDATA lv_a TYPE i VALUE 1.\nDATA lv_b TYPE i VALUE 1.\n'],
+      ]);
+      const { ctx, registeredTools, emitEvent, simulateToolCall } = createTestHarness();
+      registeredTools.set('mcp__abap-adt__GetSource', {
+        execute: async (args: any) => ({
+          content: [{ type: 'text', text: sapSources.get(`${args.object_type}:${args.name}`) ?? '' }],
+        }),
+      });
+
+      const detach = attachAbapInterceptor(ctx, git, store);
+      const session = await store.startSession('并发对话测试');
+
+      // Chat A Turn 1 edits lv_a
+      emitEvent('session/event', { id: 'chat-A' }, { type: 'user/message', data: { content: '对话A改lv_a' } });
+      emitEvent('session/event', { id: 'chat-A' }, { type: 'turn/start' });
+      await simulateToolCall(
+        'ca1',
+        'mcp__abap-adt__EditSource',
+        { object_url: '/sap/bc/adt/programs/programs/zshared', old_string: 'lv_a TYPE i VALUE 1', new_string: 'lv_a TYPE i VALUE 10' },
+        async () => {
+          sapSources.set('PROG:ZSHARED', sapSources.get('PROG:ZSHARED')!.replace('lv_a TYPE i VALUE 1', 'lv_a TYPE i VALUE 10'));
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+        { sessionId: 'chat-A' },
+      );
+      await emitEvent('session/event', { id: 'chat-A' }, { type: 'turn/end' });
+
+      // Chat B Turn 2 edits lv_b and creates ZONLY_B
+      emitEvent('session/event', { id: 'chat-B' }, { type: 'user/message', data: { content: '对话B改lv_b' } });
+      emitEvent('session/event', { id: 'chat-B' }, { type: 'turn/start' });
+      await simulateToolCall(
+        'cb1',
+        'mcp__abap-adt__EditSource',
+        { object_url: '/sap/bc/adt/programs/programs/zshared', old_string: 'lv_b TYPE i VALUE 1', new_string: 'lv_b TYPE i VALUE 20' },
+        async () => {
+          sapSources.set('PROG:ZSHARED', sapSources.get('PROG:ZSHARED')!.replace('lv_b TYPE i VALUE 1', 'lv_b TYPE i VALUE 20'));
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+        { sessionId: 'chat-B' },
+      );
+      await simulateToolCall(
+        'cb2',
+        'mcp__abap-adt__CreateAndActivateProgram',
+        { program_name: 'ZONLY_B', package_name: '$TMP', description: 'B only', source: 'REPORT zonly_b.\n' },
+        async () => {
+          sapSources.set('PROG:ZONLY_B', 'REPORT zonly_b.\n');
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+        { sessionId: 'chat-B' },
+      );
+
+      const detail = (await store.getSession(session.id))!;
+      assert.equal(detail.conversations.length, 2);
+      const convA = detail.conversations.find((c) => c.dshSessionId === 'chat-A')!;
+      const convB = detail.conversations.find((c) => c.dshSessionId === 'chat-B')!;
+      assert.equal(convA.filesCount, 1);
+      assert.equal(convB.filesCount, 2);
+
+      const diffA = (await store.getDiffDetail(session.id, 'abap-adt/PROG/ZSHARED.prog.abap', 'all', 'chat-A'))!;
+      assert.ok(diffA.afterText.includes('VALUE 10'));
+      assert.ok(!diffA.afterText.includes('VALUE 20'));
+
+      const diffB = (await store.getDiffDetail(session.id, 'abap-adt/PROG/ZSHARED.prog.abap', 'all', 'chat-B'))!;
+      assert.ok(diffB.beforeText.includes('VALUE 10'));
+      assert.ok(diffB.afterText.includes('VALUE 20'));
+
+      detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-starts on write intents, persists settings, prunes closed sessions, and serves /settings safely', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-diff-settings-'));
+    try {
+      // Validate Config schema accepts volatile settings shape cleanly
+      const parsedCfg = AbapDiffConfigSchema({ dataDir: tmpDir, autoStart: true, maxSessions: 2 });
+      assert.equal(parsedCfg.dataDir, tmpDir);
+
+      let hostAutoStart: boolean | undefined;
+      let hostMaxSessions: number | undefined;
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git, {
+        readHostConfig: () => ({ autoStart: hostAutoStart, maxSessions: hostMaxSessions }),
+      });
+      await store.init();
+      assert.deepEqual(store.getSettings(), { autoStart: false, maxSessions: 50 });
+
+      // Update settings via HTTP routes + verify fail-closed gate
+      const makeReq = (method: string, urlPath: string, body?: unknown) => {
+        const raw = body !== undefined ? JSON.stringify(body) : '';
+        return {
+          method,
+          url: urlPath,
+          headers: { host: '127.0.0.1:3000' },
+          socket: {},
+          on(ev: string, fn: (...a: any[]) => void) {
+            if (ev === 'data' && raw) fn(Buffer.from(raw));
+            if (ev === 'end') fn();
+            return this;
+          },
+        } as any;
+      };
+
+      let allow = false;
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => (allow ? undefined : 401),
+      });
+
+      const unauthSettings = createMockRes();
+      await handler(makeReq('GET', '/dsh-abap-diff/settings'), unauthSettings.res);
+      assert.equal(unauthSettings.read().status, 401);
+
+      allow = true;
+      const badSettings = createMockRes();
+      await handler(makeReq('POST', '/dsh-abap-diff/settings', { autoStart: 'yes' }), badSettings.res);
+      assert.equal(badSettings.read().status, 400);
+
+      const postSettings = createMockRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/settings', { autoStart: true, maxSessions: 2 }),
+        postSettings.res,
+      );
+      assert.equal(postSettings.read().status, 200);
+      assert.deepEqual(postSettings.read().json.settings, { autoStart: true, maxSessions: 2 });
+
+      // Settings persist into fresh SessionStore
+      const storeReloaded = new SessionStore(tmpDir, git);
+      await storeReloaded.init();
+      assert.deepEqual(storeReloaded.getSettings(), { autoStart: true, maxSessions: 2 });
+
+      // Auto-start triggers on write intent (not read-only)
+      const sapSources = new Map<string, string>([['PROG:ZAUTO', 'REPORT zauto.\n']]);
+      const { ctx, registeredTools, simulateToolCall } = createTestHarness();
+      registeredTools.set('mcp__abap-adt__SAP', {
+        execute: async () => ({ content: [{ type: 'text', text: sapSources.get('PROG:ZAUTO') }] }),
+      });
+      const detach = attachAbapInterceptor(ctx, git, storeReloaded);
+
+      // Read-only call must NOT auto-start
+      await simulateToolCall('r1', 'mcp__abap-adt__SAP', { action: 'read', target: 'PROG ZAUTO' }, async () => ({
+        content: [{ type: 'text', text: sapSources.get('PROG:ZAUTO') }],
+      }));
+      assert.equal(storeReloaded.isRecording(), false);
+
+      // Write intent MUST auto-start & capture diff
+      await simulateToolCall(
+        'w1',
+        'mcp__abap-adt__SAP',
+        { action: 'edit', target: 'PROG ZAUTO', params: { source: 'REPORT zauto.\nWRITE 1.\n' } },
+        async () => {
+          sapSources.set('PROG:ZAUTO', 'REPORT zauto.\nWRITE 1.\n');
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+      );
+      assert.equal(storeReloaded.isRecording(), true);
+      const activeSummary = await storeReloaded.getStateSummary();
+      assert.equal(activeSummary.activeSummary?.filesCount, 1);
+
+      // Prune closed sessions to maxSessions=2 while preserving active session
+      await storeReloaded.stopSession();
+      const s2 = await storeReloaded.startSession('S2');
+      await storeReloaded.stopSession();
+      const s3 = await storeReloaded.startSession('S3'); // active session preserved alongside newest closed s2
+      const listed = await storeReloaded.listSessions();
+      assert.equal(listed.length, 2);
+      assert.equal(listed[0].id, s3.id);
+      assert.equal(listed[1].id, s2.id);
+
+      // Volatile host config change propagates
+      hostAutoStart = false;
+      hostMaxSessions = 10;
+      assert.deepEqual(store.getSettings(), { autoStart: false, maxSessions: 10 });
+
+      detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });
