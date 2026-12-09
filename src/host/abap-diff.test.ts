@@ -9,7 +9,18 @@ import { Config as AbapDiffConfigSchema, createConnectionGate } from './index.ts
 import { createAbapDiffHttpHandler } from './routes.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
-import { parseAdtUrl, parseMcpToolName, resolveWriteIntent } from './tool-registry.ts';
+import {
+  countEmptyClosedSessions,
+  filterVisibleSessions,
+  resolveSelectedSessionId,
+} from '../shared/session-filter.ts';
+import type { TrackingSessionSummary } from '../shared/types.ts';
+import {
+  hasActivationFailure,
+  parseAdtUrl,
+  parseMcpToolName,
+  resolveWriteIntent,
+} from './tool-registry.ts';
 
 describe('tool-registry', () => {
   it('parses MCP public names and ADT URLs accurately', () => {
@@ -165,18 +176,17 @@ describe('shadow-git + interceptor + session-store e2e', () => {
       const session = await store.startSession('测试会话');
       assert.equal(session.status, 'recording');
 
-      // Turn 1: User prompt + EditSource on existing ZDEMO + Activate
+      // Turn 1: User prompt + UpdateSource (unactivated) on existing ZDEMO + Activate
       emitEvent('session/event', { id: 'chat-1' }, { type: 'user/message', data: { content: '把 lv_x 初始值改成 10' } });
       emitEvent('session/event', { id: 'chat-1' }, { type: 'turn/start' });
 
-      await simulateToolCall('c1', 'mcp__abap-adt-130__EditSource', {
+      await simulateToolCall('c1', 'mcp__abap-adt-130__UpdateSource', {
         object_url: '/sap/bc/adt/programs/programs/zdemo',
-        old_string: 'VALUE 2',
-        new_string: 'VALUE 10',
+        source: sapSources.get('PROG:ZDEMO')!.replace('VALUE 2', 'VALUE 10'),
         transport: 'DS4K900555',
       }, async () => {
         sapSources.set('PROG:ZDEMO', sapSources.get('PROG:ZDEMO')!.replace('VALUE 2', 'VALUE 10'));
-        return { content: [{ type: 'text', text: 'edited' }] };
+        return { content: [{ type: 'text', text: 'updated' }] };
       });
 
       let detail = (await store.getSession(session.id))!;
@@ -195,6 +205,42 @@ describe('shadow-git + interceptor + session-store e2e', () => {
 
       detail = (await store.getSession(session.id))!;
       assert.equal(detail.files[0].active, true);
+
+      // EditSource auto-activates in expert mode unless activation failure is reported
+      await simulateToolCall('c1b', 'mcp__abap-adt-130__EditSource', {
+        object_url: '/sap/bc/adt/programs/programs/zdemo',
+        old_string: 'VALUE 10',
+        new_string: 'VALUE 20',
+        transport: 'DS4K900555',
+      }, async () => {
+        sapSources.set('PROG:ZDEMO', sapSources.get('PROG:ZDEMO')!.replace('VALUE 10', 'VALUE 20'));
+        return { content: [{ type: 'text', text: 'Edited and activated' }] };
+      });
+      detail = (await store.getSession(session.id))!;
+      assert.equal(detail.files[0].active, true);
+
+      // EditSource reporting activation failure must remain inactive
+      await simulateToolCall('c1c', 'mcp__abap-adt-130__EditSource', {
+        object_url: '/sap/bc/adt/programs/programs/zdemo',
+        old_string: 'VALUE 20',
+        new_string: 'VALUE 30',
+        transport: 'DS4K900555',
+      }, async () => {
+        sapSources.set('PROG:ZDEMO', sapSources.get('PROG:ZDEMO')!.replace('VALUE 20', 'VALUE 30'));
+        return { content: [{ type: 'text', text: 'Updated source but activation failed: syntax warning' }] };
+      });
+      detail = (await store.getSession(session.id))!;
+      assert.equal(detail.files[0].active, false);
+
+      await simulateToolCall('c2b', 'mcp__abap-adt-130__Activate', {
+        object_url: '/sap/bc/adt/programs/programs/zdemo',
+        object_name: 'ZDEMO',
+      }, async () => ({ content: [{ type: 'text', text: 'activated' }] }));
+      detail = (await store.getSession(session.id))!;
+      assert.equal(detail.files[0].active, true);
+
+      // Reset ZDEMO back to VALUE 10 before Turn 2 assertions
+      sapSources.set('PROG:ZDEMO', sapSources.get('PROG:ZDEMO')!.replace('VALUE 30', 'VALUE 10'));
       emitEvent('session/event', { id: 'chat-1' }, { type: 'turn/end' });
 
       // 3. Simulate external manual edit in SAP between turns, then Turn 2 AI edit + CreateAndActivateProgram + failed edit
@@ -865,6 +911,18 @@ describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions,
       assert.equal(listed[0].id, s3.id);
       assert.equal(listed[1].id, s2.id);
 
+      // Purge empty closed sessions via HTTP route preserves recording session + changed closed sessions
+      const reloadedHandler = createAbapDiffHttpHandler(storeReloaded, {
+        admitRequest: () => undefined,
+      });
+      const purgeRes = createMockRes();
+      await reloadedHandler(makeReq('POST', '/dsh-abap-diff/sessions/purge-empty', {}), purgeRes.res);
+      assert.equal(purgeRes.read().status, 200);
+      assert.equal(purgeRes.read().json.removed, 1); // s2 was empty closed; s3 is still recording
+      const listedAfterPurge = await storeReloaded.listSessions();
+      assert.equal(listedAfterPurge.length, 1);
+      assert.equal(listedAfterPurge[0].id, s3.id);
+
       // Volatile host config change propagates
       hostAutoStart = false;
       hostMaxSessions = 10;
@@ -874,5 +932,75 @@ describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions,
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
+  });
+});
+
+describe('session-filter and activation helper', () => {
+  it('filters out empty closed sessions while keeping recording and modified sessions', () => {
+    const items: TrackingSessionSummary[] = [
+      {
+        id: 'rec-empty',
+        title: 'Live empty',
+        status: 'recording',
+        startedAt: '2026-12-09T10:00:00Z',
+        turnsCount: 0,
+        filesCount: 0,
+        additions: 0,
+        deletions: 0,
+        inactiveCount: 0,
+      },
+      {
+        id: 'closed-changed',
+        title: 'Changed',
+        status: 'closed',
+        startedAt: '2026-12-09T09:00:00Z',
+        turnsCount: 1,
+        filesCount: 1,
+        additions: 8,
+        deletions: 0,
+        inactiveCount: 0,
+      },
+      {
+        id: 'closed-empty',
+        title: 'Empty closed',
+        status: 'closed',
+        startedAt: '2026-12-09T08:00:00Z',
+        turnsCount: 0,
+        filesCount: 0,
+        additions: 0,
+        deletions: 0,
+        inactiveCount: 0,
+      },
+    ];
+
+    assert.equal(countEmptyClosedSessions(items), 1);
+
+    const visibleOnlyChanged = filterVisibleSessions(items, true);
+    assert.deepEqual(
+      visibleOnlyChanged.map((s) => s.id),
+      ['rec-empty', 'closed-changed'],
+    );
+    assert.deepEqual(
+      filterVisibleSessions(items, false).map((s) => s.id),
+      ['rec-empty', 'closed-changed', 'closed-empty'],
+    );
+
+    // Falls back to first visible session when previously selected empty session becomes hidden
+    assert.equal(resolveSelectedSessionId(visibleOnlyChanged, 'closed-empty', null), 'rec-empty');
+    assert.equal(
+      resolveSelectedSessionId(
+        visibleOnlyChanged.filter((s) => s.id !== 'rec-empty'),
+        'rec-empty',
+        null,
+      ),
+      'closed-changed',
+    );
+  });
+
+  it('detects activation failure phrases cleanly', () => {
+    assert.equal(hasActivationFailure('Edited and activated'), false);
+    assert.equal(hasActivationFailure('activation failed: syntax error'), true);
+    assert.equal(hasActivationFailure('{"activated": false}'), true);
+    assert.equal(hasActivationFailure('激活失败：对象存在语法错误'), true);
   });
 });

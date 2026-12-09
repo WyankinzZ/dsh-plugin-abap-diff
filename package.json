@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DeepSeek Harness (DSH) 插件：为 abap-adt MCP 提供类 Git 的只读 ABAP 代码变更追踪、本地影子仓库与 Web UI 分栏 Diff 对比面板。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",

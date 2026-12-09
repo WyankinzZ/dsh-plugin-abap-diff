@@ -385,6 +385,22 @@ export class SessionStore {
     return true;
   }
 
+  async purgeEmptySessions(): Promise<{ removed: number }> {
+    await this.init();
+    const activeId = this.data.activeSessionId;
+    const before = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter((s) => {
+      if (s.id === activeId || s.status === 'recording') return true;
+      return Object.keys(s.files).length > 0 || s.failedCalls.length > 0;
+    });
+    const removed = before - this.data.sessions.length;
+    if (removed > 0) {
+      this.version++;
+      await this.scheduleSave();
+    }
+    return { removed };
+  }
+
   noteUserPrompt(dshSessionId: string | undefined, text: string): void {
     const key = dshSessionId || '__default__';
     this.latestPrompts.set(key, summarizePrompt(text));

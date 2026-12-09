@@ -3,6 +3,7 @@ import type { SessionStore } from './session-store.ts';
 import type { ShadowGitRepo } from './shadow-git.ts';
 import {
   extractTextFromToolOutput,
+  hasActivationFailure,
   isAbapServerName,
   normalizeNewlines,
   parseMcpToolName,
@@ -297,6 +298,8 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
                 }
               }
             } else {
+              const outputText = extractTextFromToolOutput(result);
+              const activationFailed = hasActivationFailure(outputText);
               for (const snap of snapshots) {
                 const { target, fileBaseCommit, existedBefore, externalPreEdit } = snap;
                 const freshSource = await tryReadTarget(ctx, target);
@@ -329,7 +332,7 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
                     changeKind: kind,
                     fileBaseCommit,
                     fileEndCommit: commitRes.commitHash,
-                    active: target.autoActivated ? true : false,
+                    active: target.autoActivated && !activationFailed ? true : false,
                     transport: target.transport,
                     toolName: intent.rawToolName,
                     externalPreEdit,

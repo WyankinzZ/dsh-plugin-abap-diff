@@ -109,6 +109,13 @@ export function stripMirrorBanner(text: string): string {
     .replace(/\n\n\* \[SAP-MCP-Mirror: MIRROR\][^\n]*\*$/m, '');
 }
 
+export function hasActivationFailure(outputText: string | null): boolean {
+  if (!outputText) return false;
+  return /\bactivation\s+failed\b|\bnot\s+activated\b|"\s*activated\s*"\s*:\s*false|激活失败|未成功激活/i.test(
+    outputText,
+  );
+}
+
 export function extractTextFromToolOutput(output: unknown): string | null {
   if (!output || typeof output !== 'object') return null;
   const obj = output as {
@@ -565,7 +572,7 @@ function buildWriteProgramIntent(
           objectType: 'PROG',
           objectName,
           fallbackSource: asString(args.source),
-          autoActivated: isCreate || preferHyperfocused,
+          autoActivated: true,
           transport: asString(args.transport),
         },
         preferHyperfocused,
@@ -1270,19 +1277,19 @@ export function resolveWriteIntent(
     case 'SAP':
       return resolveHyperfocusedSapIntent(serverName, args);
     case 'EditSource':
-      return buildEditSourceIntent(serverName, rawToolName, args, false, false, false);
+      return buildEditSourceIntent(serverName, rawToolName, args, false, true, false);
     case 'UpdateSource':
       return buildEditSourceIntent(serverName, rawToolName, args, false, false, true);
     case 'WriteSource':
-      return buildWriteSourceIntent(serverName, rawToolName, args, false, false);
+      return buildWriteSourceIntent(serverName, rawToolName, args, false, true);
     case 'WriteProgram':
       return buildWriteProgramIntent(serverName, rawToolName, args, false, false);
     case 'CreateAndActivateProgram':
       return buildWriteProgramIntent(serverName, rawToolName, args, false, true);
     case 'WriteClass':
-      return buildWriteClassIntent(serverName, rawToolName, args, false, false);
+      return buildWriteClassIntent(serverName, rawToolName, args, false, true);
     case 'CreateClassWithTests':
-      return buildCreateClassWithTestsIntent(serverName, rawToolName, args, false, false);
+      return buildCreateClassWithTestsIntent(serverName, rawToolName, args, false, true);
     case 'UpdateClassInclude':
       return buildClassIncludeIntent(serverName, rawToolName, args, false, false);
     case 'CreateTestInclude':

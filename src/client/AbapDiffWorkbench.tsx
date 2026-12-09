@@ -7,6 +7,11 @@ import type {
   TrackingSessionSummary,
 } from '../shared/types.ts';
 import {
+  countEmptyClosedSessions,
+  filterVisibleSessions,
+  resolveSelectedSessionId,
+} from '../shared/session-filter.ts';
+import {
   abapDiffApi,
   consumePendingConversationFocus,
   getTrackerSnapshot,
@@ -22,11 +27,25 @@ interface SelectionKey {
   turn: string; // 'all' | String(turnIndex)
 }
 
+const ONLY_CHANGED_STORAGE_KEY = 'abap-diff:only-changed-sessions';
+
+function readInitialOnlyChanged(): boolean {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(ONLY_CHANGED_STORAGE_KEY) !== 'false';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return true;
+}
+
 export function AbapDiffWorkbench() {
   ensureAbapDiffStyles();
 
   const [snapshot, setSnapshot] = useState(getTrackerSnapshot);
   const [sessions, setSessions] = useState<TrackingSessionSummary[]>([]);
+  const [onlyChangedSessions, setOnlyChangedSessions] = useState<boolean>(readInitialOnlyChanged);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<TrackingSession | null>(null);
   const [selectedConversationId, setSelectedConversationId] = useState<string>('all');
@@ -80,19 +99,27 @@ export function AbapDiffWorkbench() {
     });
   }, [sessionDetail]);
 
+  const visibleSessions = useMemo(
+    () => filterVisibleSessions(sessions, onlyChangedSessions),
+    [sessions, onlyChangedSessions],
+  );
+  const emptyClosedCount = useMemo(() => countEmptyClosedSessions(sessions), [sessions]);
+
   // Fetch session summaries whenever version changes
   const reloadSessions = useCallback(async () => {
     try {
       const res = await abapDiffApi.listSessions();
       setSessions(res.sessions);
-      setSelectedSessionId((prev) => {
-        if (prev && res.sessions.some((s) => s.id === prev)) return prev;
-        return state?.activeSessionId ?? res.sessions[0]?.id ?? null;
-      });
     } catch {
       // ignore transient error
     }
-  }, [state?.activeSessionId]);
+  }, []);
+
+  useEffect(() => {
+    setSelectedSessionId((prev) =>
+      resolveSelectedSessionId(visibleSessions, prev, state?.activeSessionId),
+    );
+  }, [visibleSessions, state?.activeSessionId]);
 
   useEffect(() => {
     void reloadSessions();
@@ -246,7 +273,11 @@ export function AbapDiffWorkbench() {
     try {
       if (state?.recording) {
         const res = await abapDiffApi.stopSession();
-        if (res.session) setSelectedSessionId(res.session.id);
+        if (res.session && (!onlyChangedSessions || res.session.files.length > 0)) {
+          setSelectedSessionId(res.session.id);
+        } else {
+          setSelectedSessionId(null);
+        }
       } else {
         const res = await abapDiffApi.startSession();
         setSelectedSessionId(res.session.id);
@@ -255,6 +286,32 @@ export function AbapDiffWorkbench() {
       await reloadSessions();
     } finally {
       setBusyAction(false);
+    }
+  };
+
+  const handleToggleOnlyChanged = (checked: boolean) => {
+    setOnlyChangedSessions(checked);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(ONLY_CHANGED_STORAGE_KEY, checked ? 'true' : 'false');
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handlePurgeEmptySessions = async () => {
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      const res = await abapDiffApi.purgeEmptySessions();
+      await refreshTrackerState();
+      await reloadSessions();
+      setSettingsNotice(res.removed > 0 ? `已清理 ${res.removed} 条空记录` : '没有可清理的空记录');
+    } catch (err) {
+      setSettingsNotice(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setSettingsBusy(false);
     }
   };
 
@@ -399,21 +456,37 @@ export function AbapDiffWorkbench() {
             {state?.recording ? '关闭追踪' : '启动追踪'}
           </button>
 
-          {sessions.length > 0 && (
+          {visibleSessions.length > 0 ? (
             <select
               className="abap-diff-select"
               value={selectedSessionId ?? ''}
               onChange={(e) => setSelectedSessionId(e.target.value || null)}
-              title="切换查看当前或历史追踪会话"
+              title={
+                onlyChangedSessions && emptyClosedCount > 0
+                  ? `切换查看追踪会话（已隐藏 ${emptyClosedCount} 条 0 修改空记录）`
+                  : '切换查看当前或历史追踪会话'
+              }
             >
-              {sessions.map((s) => (
+              {visibleSessions.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.status === 'recording' ? '● ' : ''}
                   {s.title} ({s.filesCount} 对象, +{s.additions}/-{s.deletions})
                 </option>
               ))}
             </select>
-          )}
+          ) : emptyClosedCount > 0 ? (
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, opacity: 0.78 }}>
+              <span>暂无含修改记录 (已隐藏 {emptyClosedCount} 条空记录)</span>
+              <button
+                type="button"
+                className="abap-diff-btn"
+                style={{ height: 24, padding: '0 8px', fontSize: 11 }}
+                onClick={() => handleToggleOnlyChanged(false)}
+              >
+                显示全部
+              </button>
+            </span>
+          ) : null}
 
           {sessionDetail && sessionDetail.status === 'closed' && (
             <button
@@ -485,6 +558,26 @@ export function AbapDiffWorkbench() {
             <span>检测到 ABAP MCP 写操作时自动开启追踪</span>
           </label>
 
+          <label className="abap-diff-settings-toggle">
+            <input
+              type="checkbox"
+              checked={onlyChangedSessions}
+              onChange={(e) => handleToggleOnlyChanged(e.target.checked)}
+            />
+            <span>仅显示有修改的追踪记录（当前追踪中除外）</span>
+          </label>
+
+          <button
+            type="button"
+            disabled={settingsBusy || emptyClosedCount === 0}
+            className="abap-diff-btn"
+            style={{ height: 26, padding: '0 9px' }}
+            onClick={() => void handlePurgeEmptySessions()}
+            title="永久删除所有已关闭且无任何 ABAP 修改的历史空记录"
+          >
+            清理空记录 ({emptyClosedCount})
+          </button>
+
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <span>最大保留历史会话数 (0 = 不限):</span>
             <input
@@ -507,7 +600,11 @@ export function AbapDiffWorkbench() {
           </div>
 
           {settingsNotice && (
-            <span style={{ color: settingsNotice === '已保存' ? '#16a34a' : '#dc2626' }}>
+            <span
+              style={{
+                color: settingsNotice.startsWith('已') ? '#16a34a' : '#dc2626',
+              }}
+            >
               {settingsNotice}
             </span>
           )}

@@ -54,6 +54,11 @@ export const abapDiffApi = {
     fetchJson<{ ok: boolean }>(`${API_BASE}/sessions/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  purgeEmptySessions: () =>
+    fetchJson<{ removed: number }>(`${API_BASE}/sessions/purge-empty`, {
+      method: 'POST',
+      body: '{}',
+    }),
 };
 
 // Shared reactive poll store for HeaderPill + Main Workbench

@@ -153,6 +153,12 @@ export function createAbapDiffHttpHandler(
         return;
       }
 
+      if (method === 'POST' && pathPart === 'sessions/purge-empty') {
+        const result = await store.purgeEmptySessions();
+        sendJson(res, 200, result);
+        return;
+      }
+
       const diffMatch = /^sessions\/([^/]+)\/diff$/.exec(pathPart);
       if (method === 'GET' && diffMatch) {
         const id = decodeURIComponent(diffMatch[1]);
