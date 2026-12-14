@@ -13,6 +13,7 @@ export interface ObjectTargetSpec {
   parent?: string;
   methodName?: string;
   language?: string;
+  packageName?: string;
   objectUrl?: string;
   filePath: string;
   readCall?: ReadCallSpec;
@@ -20,6 +21,7 @@ export interface ObjectTargetSpec {
   fallbackSource?: string;
   autoActivated?: boolean;
   transport?: string;
+  opKind?: 'edit' | 'create' | 'delete';
 }
 
 export interface WriteIntent {
@@ -116,11 +118,56 @@ export function hasActivationFailure(outputText: string | null): boolean {
   );
 }
 
+/**
+ * Detect genuine write/execution errors even when an MCP server returns `isError: false`.
+ * Keeps mere activation warnings separate (handled via `hasActivationFailure`).
+ */
+export function detectToolOutputError(result: unknown, outputText: string | null): string | null {
+  const res = result as { isError?: boolean; error?: { message?: string } } | null | undefined;
+  if (res?.isError) {
+    return String(res.error?.message ?? outputText ?? 'Tool execution failed');
+  }
+  if (!outputText) return null;
+  const trimmed = outputText.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.isError === true || parsed.success === false || parsed.ok === false || parsed.status === 'error') {
+          const msg =
+            (typeof parsed.error === 'string' && parsed.error) ||
+            (typeof parsed.message === 'string' && parsed.message) ||
+            'Tool reported failure';
+          return msg;
+        }
+        if (typeof parsed.error === 'string' && parsed.error.trim().length > 0 && parsed.error !== 'none') {
+          return parsed.error.trim();
+        }
+      }
+    } catch {
+      // not valid JSON; continue text heuristic
+    }
+  }
+
+  if (trimmed.length <= 1200) {
+    if (/^(?:error|failed|exception|adt\s+error|http\s+[45]\d\d|锁定失败|修改失败)\s*[:：-]/i.test(trimmed)) {
+      return trimmed.slice(0, 300);
+    }
+    if (/\bobject\s+\S+\s+is\s+(?:currently\s+)?locked\s+by\s+\S+/i.test(trimmed)) {
+      return trimmed.slice(0, 300);
+    }
+  }
+  return null;
+}
+
 export function extractTextFromToolOutput(output: unknown): string | null {
   if (!output || typeof output !== 'object') return null;
   const obj = output as {
     content?: Array<{ type?: string; text?: string }>;
     structuredContent?: unknown;
+    value?: unknown;
   };
   if (Array.isArray(obj.content)) {
     const texts = obj.content
@@ -133,10 +180,20 @@ export function extractTextFromToolOutput(output: unknown): string | null {
   if (obj.structuredContent !== undefined) {
     return JSON.stringify(obj.structuredContent, null, 2);
   }
+  if (obj.value !== undefined && obj.value !== null) {
+    if (typeof obj.value === 'string') {
+      return normalizeNewlines(stripMirrorBanner(obj.value));
+    }
+    if (typeof obj.value === 'object') {
+      const nested = extractTextFromToolOutput(obj.value);
+      if (nested !== null) return nested;
+      return JSON.stringify(obj.value, null, 2);
+    }
+  }
   return null;
 }
 
-function asString(v: unknown): string | undefined {
+export function asString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined;
 }
 
@@ -305,6 +362,12 @@ export function buildShadowFilePath(
   if (type === 'MSAG') {
     return `${srv}/MSAG/${name}${lang ? `.${lang}` : ''}.msag.json`;
   }
+  if (type === 'UI5') {
+    const fileSeg = spec.includeType
+      ? spec.includeType.split('/').map((s) => sanitizeSegment(s)).join('/')
+      : 'app.json';
+    return `${srv}/UI5/${name}/${fileSeg}`;
+  }
   const ext = type.toLowerCase();
   if (JSON_METADATA_TYPES.has(type)) {
     return `${srv}/${type}/${name}.${ext}.json`;
@@ -397,6 +460,15 @@ export function buildReadCalls(
   } else if (type === 'DEVC') {
     hyperCalls.push({ rawToolName: 'SAP', args: { action: 'read', target: `DEVC ${name}` } });
     expertCalls.push({ rawToolName: 'GetPackage', args: { package_name: name } });
+  } else if (type === 'UI5') {
+    if (spec.includeType) {
+      expertCalls.push({
+        rawToolName: 'UI5GetFileContent',
+        args: { app_name: name, file_path: spec.includeType },
+      });
+    } else {
+      expertCalls.push({ rawToolName: 'UI5GetApp', args: { app_name: name } });
+    }
   }
 
   const combined = preferHyperfocused ? [...hyperCalls, ...expertCalls] : [...expertCalls, ...hyperCalls];
@@ -425,16 +497,23 @@ function makeTargetSpec(
     parent?: string;
     methodName?: string;
     language?: string;
+    packageName?: string;
     objectUrl?: string;
     fallbackSource?: string;
     autoActivated?: boolean;
     transport?: string;
+    opKind?: 'edit' | 'create' | 'delete';
   },
   preferHyperfocused: boolean,
   withReads = true,
 ): ObjectTargetSpec {
   const normalizedType = normalizeObjectType(spec.objectType);
-  const inc = spec.includeType && spec.includeType !== 'main' ? spec.includeType.toLowerCase() : undefined;
+  const inc =
+    normalizedType === 'UI5'
+      ? spec.includeType?.replace(/\\/g, '/').replace(/^\/+/, '')
+      : spec.includeType && spec.includeType !== 'main'
+        ? spec.includeType.toLowerCase()
+        : undefined;
   const normalized = {
     objectType: normalizedType,
     objectName: spec.objectName.toUpperCase(),
@@ -451,6 +530,7 @@ function makeTargetSpec(
     parent: normalized.parent,
     methodName: spec.methodName,
     language: spec.language,
+    packageName: spec.packageName?.toUpperCase(),
     objectUrl: spec.objectUrl,
     filePath: buildShadowFilePath(serverName, normalized),
     readCall: reads.readCall,
@@ -458,6 +538,7 @@ function makeTargetSpec(
     fallbackSource: spec.fallbackSource,
     autoActivated: spec.autoActivated ?? false,
     transport: spec.transport,
+    opKind: spec.opKind,
   };
 }
 
@@ -1020,6 +1101,238 @@ function buildSetTextElementsIntent(
   };
 }
 
+function resolveObjectIdentity(args: Record<string, unknown>): ParsedAdtUrl | null {
+  const url = asString(args.object_url) ?? asString(args.url);
+  if (url) {
+    const parsed = parseAdtUrl(url);
+    if (parsed) return parsed;
+  }
+  const rawType = asString(args.object_type) ?? asString(args.type);
+  const rawName = asString(args.name) ?? asString(args.object_name) ?? asString(args.old_name);
+  if (rawType && rawName) {
+    return {
+      objectType: normalizeObjectType(rawType),
+      objectName: rawName.toUpperCase(),
+      includeType: asString(args.include)?.toLowerCase(),
+      parent: asString(args.parent)?.toUpperCase(),
+    };
+  }
+  return null;
+}
+
+function buildCloneObjectIntent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const objType = normalizeObjectType(asString(args.object_type) ?? 'OBJ');
+  const targetName = (asString(args.target_name) ?? asString(args.new_name) ?? '').toUpperCase();
+  if (objType === 'OBJ' || !targetName) return null;
+  return {
+    kind: 'create',
+    rawToolName,
+    targets: [
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: objType,
+          objectName: targetName,
+          parent: asString(args.parent)?.toUpperCase(),
+          fallbackSource: '',
+          autoActivated: false,
+          transport: asString(args.transport),
+          opKind: 'create',
+        },
+        preferHyperfocused,
+      ),
+    ],
+  };
+}
+
+function buildMoveObjectIntent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const id = resolveObjectIdentity(args);
+  if (!id) return null;
+  const targetPkg = asString(args.target_package) ?? asString(args.package);
+  return {
+    kind: 'edit',
+    rawToolName,
+    packageName: targetPkg,
+    targets: [
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: id.objectType,
+          objectName: id.objectName,
+          includeType: id.includeType,
+          parent: id.parent,
+          objectUrl: asString(args.object_url),
+          autoActivated: true,
+          transport: asString(args.transport),
+        },
+        preferHyperfocused,
+      ),
+    ],
+  };
+}
+
+function buildRenameObjectIntent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const oldId = resolveObjectIdentity(args);
+  const newName = (asString(args.new_name) ?? asString(args.target_name) ?? '').toUpperCase();
+  if (!oldId && !newName) return null;
+
+  const objType = oldId?.objectType ?? normalizeObjectType(asString(args.object_type) ?? 'OBJ');
+  if (objType === 'OBJ') return null;
+  const transport = asString(args.transport);
+  const targets: ObjectTargetSpec[] = [];
+
+  if (oldId) {
+    targets.push(
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: oldId.objectType,
+          objectName: oldId.objectName,
+          includeType: oldId.includeType,
+          parent: oldId.parent,
+          objectUrl: asString(args.object_url),
+          transport,
+          opKind: 'delete',
+        },
+        preferHyperfocused,
+      ),
+    );
+  }
+  if (newName) {
+    targets.push(
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: objType,
+          objectName: newName,
+          includeType: oldId?.includeType,
+          parent: oldId?.parent,
+          fallbackSource: '',
+          autoActivated: true,
+          transport,
+          opKind: 'create',
+        },
+        preferHyperfocused,
+      ),
+    );
+  }
+  if (targets.length === 0) return null;
+  return {
+    kind: 'edit',
+    rawToolName,
+    targets,
+  };
+}
+
+function buildPrettyPrintIntent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const id = resolveObjectIdentity(args);
+  if (!id) return null;
+  return {
+    kind: 'edit',
+    rawToolName,
+    targets: [
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: id.objectType,
+          objectName: id.objectName,
+          includeType: id.includeType,
+          parent: id.parent,
+          objectUrl: asString(args.object_url),
+          fallbackSource: asString(args.source),
+          autoActivated: false,
+          transport: asString(args.transport),
+        },
+        preferHyperfocused,
+      ),
+    ],
+  };
+}
+
+function buildImportFromFileIntent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const filePath = asString(args.file_path) ?? asString(args.path);
+  const parsedFromFile = filePath ? parseAbapGitFilename(filePath) : null;
+  const id = resolveObjectIdentity(args) ?? parsedFromFile;
+  if (!id) return null;
+  return {
+    kind: 'edit',
+    rawToolName,
+    targets: [
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: id.objectType,
+          objectName: id.objectName,
+          includeType: id.includeType,
+          parent: id.parent,
+          autoActivated: Boolean(args.activate),
+          transport: asString(args.transport),
+        },
+        preferHyperfocused,
+      ),
+    ],
+  };
+}
+
+function buildUi5Intent(
+  serverName: string,
+  rawToolName: string,
+  args: Record<string, unknown>,
+  kind: 'create' | 'edit' | 'delete',
+  preferHyperfocused: boolean,
+): WriteIntent | null {
+  const appName = (asString(args.app_name) ?? asString(args.name) ?? '').toUpperCase();
+  if (!appName) return null;
+  const relFile = asString(args.file_path) ?? asString(args.path);
+  const content = asString(args.content) ?? asString(args.source);
+  return {
+    kind,
+    rawToolName,
+    targets: [
+      makeTargetSpec(
+        serverName,
+        {
+          objectType: 'UI5',
+          objectName: appName,
+          includeType: relFile,
+          fallbackSource:
+            kind === 'delete'
+              ? undefined
+              : content ?? JSON.stringify({ app_name: appName, ...args }, null, 2),
+          autoActivated: true,
+          transport: asString(args.transport),
+        },
+        preferHyperfocused,
+      ),
+    ],
+  };
+}
+
 function resolveHyperfocusedSapIntent(
   serverName: string,
   args: Record<string, unknown>,
@@ -1066,7 +1379,7 @@ function resolveHyperfocusedSapIntent(
         kind: 'activate-package',
         rawToolName: 'SAP:edit:ACTIVATE_PACKAGE',
         targets: [],
-        packageName: asString(params.package),
+        packageName: (asString(params.package) ?? asString(params.package_name) ?? tName)?.toUpperCase(),
       };
     }
     const pType = asString(params.type)?.toLowerCase();
@@ -1183,32 +1496,21 @@ function resolveHyperfocusedSapIntent(
       );
     }
     if (tKind === 'CLONE') {
-      const objType = normalizeObjectType(asString(params.object_type) ?? 'OBJ');
-      const targetName = asString(params.target_name)?.toUpperCase();
-      if (objType === 'OBJ' || !targetName) return null;
-      return {
-        kind: 'create',
-        rawToolName: 'SAP:create:CLONE',
-        targets: [
-          makeTargetSpec(
-            serverName,
-            {
-              objectType: objType,
-              objectName: targetName,
-              fallbackSource: '',
-              autoActivated: false,
-              transport: asString(params.transport),
-            },
-            true,
-          ),
-        ],
-      };
+      return buildCloneObjectIntent(serverName, 'SAP:create:CLONE', params, true);
     }
     return null;
   }
 
   if (action === 'delete') {
-    if (tKind === 'UI5_FILE' || tKind === 'UI5_APP') return null;
+    if (tKind === 'UI5_FILE' || tKind === 'UI5_APP') {
+      return buildUi5Intent(
+        serverName,
+        `SAP:delete:${tKind}`,
+        { ...params, app_name: tName ?? params.app_name },
+        'delete',
+        true,
+      );
+    }
     if (tKind === 'OBJECT') {
       return buildDeleteObjectIntent(serverName, 'SAP:delete:OBJECT', params, true);
     }
@@ -1257,13 +1559,44 @@ function resolveHyperfocusedSapIntent(
   }
 
   if (action === 'system') {
-    if (asString(params.type)?.toLowerCase() === 'deploy_from_file' || tKind === 'DEPLOY_FROM_FILE') {
+    const pType = asString(params.type)?.toLowerCase();
+    if (pType === 'deploy_from_file' || tKind === 'DEPLOY_FROM_FILE') {
       return buildDeployFromFileIntent(serverName, 'SAP:system:deploy_from_file', params, true);
+    }
+    if (pType === 'import_from_file' || tKind === 'IMPORT_FROM_FILE') {
+      return buildImportFromFileIntent(serverName, 'SAP:system:import_from_file', params, true);
+    }
+    if (pType === 'rename' || tKind === 'RENAME') {
+      return buildRenameObjectIntent(serverName, 'SAP:system:rename', params, true);
+    }
+    if (pType === 'move' || tKind === 'MOVE') {
+      return buildMoveObjectIntent(serverName, 'SAP:system:move', params, true);
+    }
+    if (pType === 'pretty_print' || tKind === 'PRETTY_PRINT') {
+      return buildPrettyPrintIntent(serverName, 'SAP:system:pretty_print', params, true);
     }
     return null;
   }
 
   return null;
+}
+
+function extractPackageName(args: Record<string, unknown>): string | undefined {
+  return (asString(args.package) ?? asString(args.package_name) ?? asString(args.target_package))?.toUpperCase();
+}
+
+function finalizeIntent(intent: WriteIntent | null, args: Record<string, unknown>): WriteIntent | null {
+  if (!intent) return null;
+  const pkg = intent.packageName?.toUpperCase() ?? extractPackageName(args);
+  const disableAutoActivate = args.activate === false || args.activate === 'false';
+  for (const t of intent.targets) {
+    if (!t.packageName && pkg) t.packageName = pkg;
+    if (disableAutoActivate && t.autoActivated) t.autoActivated = false;
+  }
+  if (!intent.packageName && pkg) {
+    intent.packageName = pkg;
+  }
+  return intent;
 }
 
 export function resolveWriteIntent(
@@ -1273,53 +1606,102 @@ export function resolveWriteIntent(
 ): WriteIntent | null {
   const args = (rawArgs && typeof rawArgs === 'object' ? rawArgs : {}) as Record<string, unknown>;
 
+  if (rawToolName === 'SAP') {
+    const params = (args.params && typeof args.params === 'object' ? args.params : {}) as Record<string, unknown>;
+    return finalizeIntent(resolveHyperfocusedSapIntent(serverName, args), params);
+  }
+
+  let intent: WriteIntent | null = null;
   switch (rawToolName) {
-    case 'SAP':
-      return resolveHyperfocusedSapIntent(serverName, args);
     case 'EditSource':
-      return buildEditSourceIntent(serverName, rawToolName, args, false, true, false);
+      intent = buildEditSourceIntent(serverName, rawToolName, args, false, true, false);
+      break;
     case 'UpdateSource':
-      return buildEditSourceIntent(serverName, rawToolName, args, false, false, true);
+      intent = buildEditSourceIntent(serverName, rawToolName, args, false, false, true);
+      break;
     case 'WriteSource':
-      return buildWriteSourceIntent(serverName, rawToolName, args, false, true);
+      intent = buildWriteSourceIntent(serverName, rawToolName, args, false, true);
+      break;
     case 'WriteProgram':
-      return buildWriteProgramIntent(serverName, rawToolName, args, false, false);
+      intent = buildWriteProgramIntent(serverName, rawToolName, args, false, false);
+      break;
     case 'CreateAndActivateProgram':
-      return buildWriteProgramIntent(serverName, rawToolName, args, false, true);
+      intent = buildWriteProgramIntent(serverName, rawToolName, args, false, true);
+      break;
     case 'WriteClass':
-      return buildWriteClassIntent(serverName, rawToolName, args, false, true);
+      intent = buildWriteClassIntent(serverName, rawToolName, args, false, true);
+      break;
     case 'CreateClassWithTests':
-      return buildCreateClassWithTestsIntent(serverName, rawToolName, args, false, true);
+      intent = buildCreateClassWithTestsIntent(serverName, rawToolName, args, false, true);
+      break;
     case 'UpdateClassInclude':
-      return buildClassIncludeIntent(serverName, rawToolName, args, false, false);
+      intent = buildClassIncludeIntent(serverName, rawToolName, args, false, false);
+      break;
     case 'CreateTestInclude':
-      return buildClassIncludeIntent(serverName, rawToolName, args, false, true);
+      intent = buildClassIncludeIntent(serverName, rawToolName, args, false, true);
+      break;
     case 'CreateObject':
-      return buildCreateObjectIntent(serverName, rawToolName, args, false);
+      intent = buildCreateObjectIntent(serverName, rawToolName, args, false);
+      break;
     case 'DeleteObject':
-      return buildDeleteObjectIntent(serverName, rawToolName, args, false);
+      intent = buildDeleteObjectIntent(serverName, rawToolName, args, false);
+      break;
     case 'WriteMessageClassTexts':
-      return buildWriteMessageClassTextsIntent(serverName, rawToolName, args, false);
+      intent = buildWriteMessageClassTextsIntent(serverName, rawToolName, args, false);
+      break;
     case 'CreateTable':
-      return buildCreateTableIntent(serverName, rawToolName, args, false);
+      intent = buildCreateTableIntent(serverName, rawToolName, args, false);
+      break;
     case 'CreatePackage':
-      return buildCreatePackageIntent(serverName, rawToolName, args, false);
+      intent = buildCreatePackageIntent(serverName, rawToolName, args, false);
+      break;
     case 'SetTextElements':
-      return buildSetTextElementsIntent(serverName, rawToolName, args, false, false);
+      intent = buildSetTextElementsIntent(serverName, rawToolName, args, false, false);
+      break;
     case 'Activate':
-      return buildActivateIntent(serverName, rawToolName, args, false);
+      intent = buildActivateIntent(serverName, rawToolName, args, false);
+      break;
     case 'ActivateMultiple':
-      return buildActivateMultipleIntent(serverName, rawToolName, args, false);
+      intent = buildActivateMultipleIntent(serverName, rawToolName, args, false);
+      break;
     case 'ActivatePackage':
-      return {
+      intent = {
         kind: 'activate-package',
         rawToolName,
         targets: [],
-        packageName: asString(args.package),
+        packageName: (asString(args.package) ?? asString(args.package_name))?.toUpperCase(),
       };
+      break;
     case 'DeployFromFile':
-      return buildDeployFromFileIntent(serverName, rawToolName, args, false);
+      intent = buildDeployFromFileIntent(serverName, rawToolName, args, false);
+      break;
+    case 'ImportFromFile':
+      intent = buildImportFromFileIntent(serverName, rawToolName, args, false);
+      break;
+    case 'CloneObject':
+      intent = buildCloneObjectIntent(serverName, rawToolName, args, false);
+      break;
+    case 'MoveObject':
+      intent = buildMoveObjectIntent(serverName, rawToolName, args, false);
+      break;
+    case 'RenameObject':
+      intent = buildRenameObjectIntent(serverName, rawToolName, args, false);
+      break;
+    case 'PrettyPrint':
+      intent = buildPrettyPrintIntent(serverName, rawToolName, args, false);
+      break;
+    case 'UI5CreateApp':
+      intent = buildUi5Intent(serverName, rawToolName, args, 'create', false);
+      break;
+    case 'UI5UploadFile':
+      intent = buildUi5Intent(serverName, rawToolName, args, 'edit', false);
+      break;
+    case 'UI5DeleteFile':
+    case 'UI5DeleteApp':
+      intent = buildUi5Intent(serverName, rawToolName, args, 'delete', false);
+      break;
     default:
-      return null;
+      intent = null;
   }
+  return finalizeIntent(intent, args);
 }

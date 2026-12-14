@@ -28,6 +28,8 @@ export function HeaderPill({ dshSessionId: _dshSessionId, onOpenPanel }: HeaderP
   const recording = Boolean(state?.recording);
   const autoStart = Boolean(state?.settings?.autoStart);
   const count = state?.activeSummary?.filesCount ?? 0;
+  const inactiveCount = state?.activeSummary?.inactiveCount ?? 0;
+  const runningMcpCount = state?.runningMcpCount ?? 0;
 
   const toggle = async () => {
     if (busy) return;
@@ -49,7 +51,7 @@ export function HeaderPill({ dshSessionId: _dshSessionId, onOpenPanel }: HeaderP
       <button
         type="button"
         disabled={busy}
-        className={`abap-header-pill-btn ${recording ? 'recording' : ''}`}
+        className={`abap-header-pill-btn ${recording ? 'recording' : autoStart ? 'auto' : ''}`}
         onClick={() => void toggle()}
         title={
           recording
@@ -68,9 +70,30 @@ export function HeaderPill({ dshSessionId: _dshSessionId, onOpenPanel }: HeaderP
         type="button"
         className="abap-header-pill-btn"
         onClick={onOpenPanel}
-        title="打开 ABAP Diff 对比面板"
+        title="打开 ABAP Diff 与 MCP 行为监控面板"
       >
-        Diff
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+          <circle cx="4" cy="4" r="1.7" />
+          <circle cx="4" cy="12" r="1.7" />
+          <circle cx="12" cy="6" r="1.7" />
+          <path d="M4 5.7v4.6M12 7.7c0 2.4-2.4 2.6-8 2.6" />
+        </svg>
+        <span>Diff</span>
+        {inactiveCount > 0 && (
+          <span
+            style={{ color: '#f59e0b', fontWeight: 700 }}
+            title={`当前有 ${inactiveCount} 个未激活的 ABAP 对象`}
+          >
+            ⚠{inactiveCount}
+          </span>
+        )}
+        {runningMcpCount > 0 && (
+          <span
+            className="abap-diff-dot pulse"
+            style={{ color: '#3b82f6' }}
+            title={`当前有 ${runningMcpCount} 个 MCP 工具调用正在执行`}
+          />
+        )}
       </button>
     </div>
   );

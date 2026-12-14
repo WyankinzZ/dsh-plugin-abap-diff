@@ -3,8 +3,15 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildSplitRows, buildUnifiedRows, tokenizeAbapLine } from '../client/diff-engine.ts';
+import {
+  buildSplitRows,
+  buildUnifiedRows,
+  detectAbapContextLabel,
+  mergeTokensWithHighlights,
+  tokenizeAbapLine,
+} from '../client/diff-engine.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
+import { analyzeMcpBehavior } from './mcp-monitor.ts';
 import { Config as AbapDiffConfigSchema, createConnectionGate } from './index.ts';
 import { createAbapDiffHttpHandler } from './routes.ts';
 import { SessionStore } from './session-store.ts';
@@ -16,6 +23,7 @@ import {
 } from '../shared/session-filter.ts';
 import type { TrackingSessionSummary } from '../shared/types.ts';
 import {
+  detectToolOutputError,
   hasActivationFailure,
   parseAdtUrl,
   parseMcpToolName,
@@ -828,7 +836,12 @@ describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions,
         readHostConfig: () => ({ autoStart: hostAutoStart, maxSessions: hostMaxSessions }),
       });
       await store.init();
-      assert.deepEqual(store.getSettings(), { autoStart: false, maxSessions: 50 });
+      assert.deepEqual(store.getSettings(), {
+        autoStart: false,
+        maxSessions: 50,
+        monitorMcp: true,
+        maxMcpEvents: 300,
+      });
 
       // Update settings via HTTP routes + verify fail-closed gate
       const makeReq = (method: string, urlPath: string, body?: unknown) => {
@@ -866,12 +879,22 @@ describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions,
         postSettings.res,
       );
       assert.equal(postSettings.read().status, 200);
-      assert.deepEqual(postSettings.read().json.settings, { autoStart: true, maxSessions: 2 });
+      assert.deepEqual(postSettings.read().json.settings, {
+        autoStart: true,
+        maxSessions: 2,
+        monitorMcp: true,
+        maxMcpEvents: 300,
+      });
 
       // Settings persist into fresh SessionStore
       const storeReloaded = new SessionStore(tmpDir, git);
       await storeReloaded.init();
-      assert.deepEqual(storeReloaded.getSettings(), { autoStart: true, maxSessions: 2 });
+      assert.deepEqual(storeReloaded.getSettings(), {
+        autoStart: true,
+        maxSessions: 2,
+        monitorMcp: true,
+        maxMcpEvents: 300,
+      });
 
       // Auto-start triggers on write intent (not read-only)
       const sapSources = new Map<string, string>([['PROG:ZAUTO', 'REPORT zauto.\n']]);
@@ -926,7 +949,12 @@ describe('item-3 & item-4: multi-conversation isolation, autoStart, maxSessions,
       // Volatile host config change propagates
       hostAutoStart = false;
       hostMaxSessions = 10;
-      assert.deepEqual(store.getSettings(), { autoStart: false, maxSessions: 10 });
+      assert.deepEqual(store.getSettings(), {
+        autoStart: false,
+        maxSessions: 10,
+        monitorMcp: true,
+        maxMcpEvents: 300,
+      });
 
       detach();
     } finally {
@@ -1002,5 +1030,365 @@ describe('session-filter and activation helper', () => {
     assert.equal(hasActivationFailure('activation failed: syntax error'), true);
     assert.equal(hasActivationFailure('{"activated": false}'), true);
     assert.equal(hasActivationFailure('激活失败：对象存在语法错误'), true);
+  });
+});
+
+describe('v0.3.0 diff-engine upgrades', () => {
+  it('computes intraline spans, merges ABAP/RAP/CDS tokens, expands single gaps, and detects method context', () => {
+    const lines = [
+      'CLASS zcl_demo IMPLEMENTATION.',
+      '  METHOD get_items.',
+      '    DATA(lt_res) = REDUCE #( INIT s = 0 FOR ls IN lt_in NEXT s = s + 1 ).',
+      '    lv_msg = |Count: { lt_res }|.',
+      '    " filler 1',
+      '    " filler 2',
+      '    " filler 3',
+      '    " filler 4',
+      '    " filler 5',
+      '    lv_flag = abap_false.',
+      '  ENDMETHOD.',
+      'ENDCLASS.',
+    ];
+    const before = lines.join('\n') + '\n';
+    const afterLines = [...lines];
+    afterLines[9] = '    lv_flag = abap_true.';
+    const after = afterLines.join('\n') + '\n';
+
+    const split = buildSplitRows(before, after, { contextLines: 1 });
+    const gap = split.find((r) => r.kind === 'gap');
+    assert.ok(gap?.gapId);
+    assert.equal(gap?.contextLabel, 'METHOD get_items');
+
+    const changedRow = split.find((r) => r.leftKind === 'del' && r.rightKind === 'add');
+    assert.ok(changedRow?.leftHighlights?.some((h) => h.changed && h.text.includes('abap_false')));
+    assert.ok(changedRow?.rightHighlights?.some((h) => h.changed && h.text.includes('abap_true')));
+    assert.equal(changedRow?.hunkStart, 1);
+
+    const merged = mergeTokensWithHighlights(changedRow!.rightText, changedRow!.rightHighlights);
+    assert.ok(merged.some((m) => m.kind === 'keyword' && m.changed && m.text === 'abap_true'));
+
+    // Selective gap expansion only opens the targeted gap while keeping other gaps collapsed
+    const gaps = split.filter((r) => r.kind === 'gap');
+    assert.equal(gaps.length, 2);
+    const expanded = buildSplitRows(before, after, {
+      contextLines: 1,
+      expandedGapIds: new Set([gaps[0].gapId!]),
+    });
+    assert.ok(!expanded.some((r) => r.gapId === gaps[0].gapId));
+    assert.ok(expanded.some((r) => r.gapId === gaps[1].gapId));
+
+    const modernTokens = tokenizeAbapLine('  DATA(lt) = REDUCE #( FOR ls IN lt_in ).');
+    assert.ok(modernTokens.some((t) => t.kind === 'keyword' && t.text === 'REDUCE'));
+    assert.ok(modernTokens.some((t) => t.kind === 'keyword' && t.text === 'FOR'));
+    assert.equal(detectAbapContextLabel(lines.map((text) => ({ text })), 8), 'METHOD get_items');
+
+    const bdefLines = [
+      'managed implementation in class zbp_po unique;',
+      'define behavior for ZI_PO alias PurchaseOrder',
+      '{',
+      '  action approve result [1] $self;',
+      '  determination calc_total on modify { field netpr; }',
+      '  validation check_qty on save { create; update; }',
+      '  mapping for ekpo',
+      '  {',
+      '    PurchaseOrder = ebeln;',
+      '  }',
+      '}',
+    ].map((text) => ({ text }));
+    assert.equal(detectAbapContextLabel(bdefLines, 4), 'DETERMINATION calc_total');
+    assert.equal(detectAbapContextLabel(bdefLines, 5), 'VALIDATION check_qty');
+    assert.equal(detectAbapContextLabel(bdefLines, 8), 'MAPPING ekpo');
+    assert.equal(
+      detectAbapContextLabel(
+        [{ text: 'CLASS zcl_a DEFINITION.' }, { text: '  PUBLIC SECTION.' }, { text: '    DATA mv_x TYPE i.' }],
+        2,
+      ),
+      'PUBLIC SECTION',
+    );
+  });
+});
+
+describe('v0.3.0 tool-registry, MCP behavior monitor, split store, export & SSE', () => {
+  it('resolves CloneObject, RenameObject, PrettyPrint, UI5UploadFile and detects soft errors', () => {
+    const cloneIntent = resolveWriteIntent('abap-adt', 'CloneObject', {
+      object_type: 'PROG',
+      source_name: 'ZOLD',
+      target_name: 'ZNEW',
+      transport: 'DS4K900200',
+    });
+    assert.equal(cloneIntent?.kind, 'create');
+    assert.equal(cloneIntent?.targets[0].filePath, 'abap-adt/PROG/ZNEW.prog.abap');
+
+    const renameIntent = resolveWriteIntent('abap-adt', 'RenameObject', {
+      object_url: '/sap/bc/adt/programs/programs/zold_rep',
+      new_name: 'ZNEW_REP',
+    });
+    assert.equal(renameIntent?.targets.length, 2);
+    assert.equal(renameIntent?.targets[0].opKind, 'delete');
+    assert.equal(renameIntent?.targets[1].opKind, 'create');
+
+    const ui5Intent = resolveWriteIntent('abap-adt', 'UI5UploadFile', {
+      app_name: 'zdemo_ui5',
+      file_path: 'webapp/controller/App.controller.js',
+      content: 'sap.ui.define([], function() {});',
+    });
+    assert.equal(ui5Intent?.kind, 'edit');
+    assert.equal(ui5Intent?.targets[0].filePath, 'abap-adt/UI5/ZDEMO_UI5/webapp/controller/App.controller.js');
+
+    assert.equal(detectToolOutputError({ isError: false }, '{"success": false, "message": "Locked"}'), 'Locked');
+    assert.equal(detectToolOutputError({ isError: false }, 'REPORT zok.\nWRITE 1.'), null);
+  });
+
+  it('analyzes ABAP and external MCP tool purposes and redacts secrets', () => {
+    const writeIntent = resolveWriteIntent('abap-adt-130', 'EditSource', {
+      object_url: '/sap/bc/adt/oo/classes/zcl_order/source/main',
+      old_string: 'a',
+      new_string: 'b',
+      transport: 'DS4K900333',
+    });
+    const abapBehavior = analyzeMcpBehavior({
+      serverName: 'abap-adt-130',
+      rawToolName: 'EditSource',
+      args: {
+        object_url: '/sap/bc/adt/oo/classes/zcl_order/source/main',
+        transport: 'DS4K900333',
+        apiKey: 'super-secret-value',
+      },
+      isAbapServer: true,
+      writeIntent,
+    });
+    assert.equal(abapBehavior.category, 'write');
+    assert.equal(abapBehavior.readOnly, false);
+    assert.ok(abapBehavior.purpose.includes('CLAS ZCL_ORDER'));
+    assert.ok(abapBehavior.argsSummary.includes('[REDACTED]'));
+    assert.ok(!abapBehavior.argsSummary.includes('super-secret-value'));
+
+    const externalBehavior = analyzeMcpBehavior({
+      serverName: 'context7',
+      rawToolName: 'query-docs',
+      args: { libraryName: 'react', query: 'useEffect cleanup' },
+      isAbapServer: false,
+      writeIntent: null,
+    });
+    assert.equal(externalBehavior.category, 'search');
+    assert.equal(externalBehavior.readOnly, true);
+    assert.ok(externalBehavior.purpose.includes('[context7]'));
+  });
+
+  it('monitors all MCP calls, supports split storage migration, export, storage GC, and SSE admission', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-abap-diff-v3-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+
+      // Seed legacy sessions.json to test transparent migration to split storage
+      await git.ensureRepo();
+      const head = await git.getHead();
+      await fs.writeFile(
+        path.join(tmpDir, 'sessions.json'),
+        JSON.stringify({
+          activeSessionId: null,
+          sessions: [
+            {
+              id: 'legacy-1',
+              title: 'Legacy Session',
+              status: 'closed',
+              startedAt: '2026-12-01T10:00:00Z',
+              stoppedAt: '2026-12-01T10:10:00Z',
+              baseCommit: head,
+              headCommit: head,
+              turns: [],
+              files: {},
+              failedCalls: [],
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+      assert.equal((await store.listSessions()).length, 1);
+
+      const listeners = new Map<string, Set<(...args: any[]) => any>>();
+      const registeredTools = new Map<string, any>();
+      const sapSources = new Map<string, string>([
+        ['PROG:ZMON', 'REPORT zmon.\nWRITE \'OLD\'.\n'],
+      ]);
+
+      registeredTools.set('mcp__abap-adt__GetSource', {
+        execute: async (args: any) => ({
+          content: [{ type: 'text', text: sapSources.get(`${args.object_type}:${args.name}`) ?? '' }],
+        }),
+      });
+
+      const ctx: any = {
+        on(ev: string, fn: (...args: any[]) => any) {
+          if (!listeners.has(ev)) listeners.set(ev, new Set());
+          listeners.get(ev)!.add(fn);
+          return () => listeners.get(ev)?.delete(fn);
+        },
+        tools: {
+          get: (name: string) => registeredTools.get(name),
+          view: () => ({ knownNames: new Set(registeredTools.keys()) }),
+        },
+        logger: { warn() {}, error() {} },
+      };
+
+      const emitWaterfall = async (eventName: string, ...args: any[]) => {
+        const set = [...(listeners.get(eventName) ?? [])];
+        let idx = 0;
+        const runNext = async (): Promise<any> => {
+          if (idx >= set.length) return {};
+          return set[idx++](...args, runNext);
+        };
+        return runNext();
+      };
+
+      const simulate = async (callId: string, name: string, args: Record<string, unknown>, impl: () => Promise<any>) => {
+        const exec = { callId, name, arguments: args };
+        for (const fn of listeners.get('session/event') ?? []) {
+          fn({ id: 'conv-mon' }, { type: 'tool/call', data: { callId, name } });
+        }
+        await emitWaterfall('tools/pre-execute', exec);
+        const res = await impl();
+        await emitWaterfall('tools/post-execute', exec, res);
+        return res;
+      };
+
+      const detach = attachAbapInterceptor(ctx, git, store);
+
+      // Even BEFORE starting Diff tracking, MCP monitor records external & read calls!
+      for (const fn of listeners.get('session/event') ?? []) {
+        fn({ id: 'conv-mon' }, { type: 'user/message', data: { content: '先检查 ZMON 再修改' } });
+      }
+      await simulate('m1', 'mcp__abap-adt__GetSource', { object_type: 'PROG', name: 'ZMON' }, async () => ({
+        content: [{ type: 'text', text: sapSources.get('PROG:ZMON') }],
+      }));
+      await simulate('m2', 'mcp__context7__query-docs', { libraryName: 'react', query: 'hooks' }, async () => ({
+        content: [{ type: 'text', text: 'React hooks docs...' }],
+      }));
+
+      const preStartEvents = await store.listMcpEvents();
+      assert.equal(preStartEvents.length, 2);
+      assert.equal(preStartEvents[0].serverName, 'context7');
+      assert.equal(preStartEvents[0].status, 'success');
+      assert.equal(preStartEvents[1].serverName, 'abap-adt');
+      assert.equal(preStartEvents[1].category, 'read');
+
+      // Now start tracking and perform an edit
+      const sess = await store.startSession('监控联动会话');
+      await simulate(
+        'm3',
+        'mcp__abap-adt__EditSource',
+        { object_url: '/sap/bc/adt/programs/programs/zmon', old_string: 'OLD', new_string: 'NEW', transport: 'DS4K900888' },
+        async () => {
+          sapSources.set('PROG:ZMON', "REPORT zmon.\nWRITE 'NEW'.\n");
+          return { content: [{ type: 'text', text: 'Edited' }] };
+        },
+      );
+
+      const allEvents = await store.listMcpEvents();
+      assert.equal(allEvents[0].rawToolName, 'EditSource');
+      assert.equal(allEvents[0].diffChanged, true);
+      assert.equal(allEvents[0].linkedFilePath, 'abap-adt/PROG/ZMON.prog.abap');
+      assert.equal(allEvents[0].trackingSessionId, sess.id);
+
+      // Export Markdown & Patch + Storage GC via HTTP routes
+      const handler = createAbapDiffHttpHandler(store, { admitRequest: () => undefined });
+      const callRoute = async (method: string, urlPath: string) => {
+        const chunks: Buffer[] = [];
+        let statusCode = 200;
+        const headers: Record<string, string> = {};
+        const req: any = {
+          method,
+          url: urlPath,
+          headers: { host: '127.0.0.1:3000' },
+          socket: {},
+          on() { return this; },
+        };
+        const res: any = {
+          destroyed: false,
+          writableEnded: false,
+          writeHead(code: number, h: Record<string, string>) {
+            statusCode = code;
+            Object.assign(headers, h);
+          },
+          write(c: Buffer | string) {
+            chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+          },
+          end(c?: Buffer | string) {
+            if (c) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+            this.writableEnded = true;
+          },
+          on() { return this; },
+        };
+        await handler(req, res);
+        const body = Buffer.concat(chunks).toString('utf8');
+        return { statusCode, headers, body, json: body.startsWith('{') ? JSON.parse(body) : null };
+      };
+
+      const mdRes = await callRoute('GET', `/dsh-abap-diff/sessions/${sess.id}/export?format=markdown`);
+      assert.equal(mdRes.statusCode, 200);
+      assert.ok(mdRes.json.content.includes('ZMON'));
+      assert.ok(mdRes.json.content.includes('DS4K900888'));
+
+      const patchRes = await callRoute('GET', `/dsh-abap-diff/sessions/${sess.id}/export?format=patch`);
+      assert.equal(patchRes.statusCode, 200);
+      assert.ok(patchRes.json.content.includes('-WRITE \'OLD\'.'));
+      assert.ok(patchRes.json.content.includes('+WRITE \'NEW\'.'));
+
+      const mcpRes = await callRoute('GET', '/dsh-abap-diff/mcp-events?category=write');
+      assert.equal(mcpRes.statusCode, 200);
+      assert.equal(mcpRes.json.events.length, 1);
+
+      const gcRes = await callRoute('POST', '/dsh-abap-diff/storage/gc');
+      assert.equal(gcRes.statusCode, 200);
+      assert.ok(gcRes.json.stats.commitsCount >= 2);
+
+      // Verify split storage files exist
+      const idxRaw = await fs.readFile(path.join(tmpDir, 'sessions-index.json'), 'utf8');
+      assert.ok(JSON.parse(idxRaw).sessionIds.includes(sess.id));
+
+      // Verify diffVersion did not change during read-only MCP call, while mcpVersion did
+      const beforeReadState = await store.getStateSummary();
+      await simulate('m4', 'mcp__abap-adt__GetClass', { class_name: 'ZCL_ANY' }, async () => ({
+        content: [{ type: 'text', text: 'CLASS zcl_any DEFINITION. ENDCLASS.' }],
+      }));
+      const afterReadState = await store.getStateSummary();
+      assert.equal(afterReadState.diffVersion, beforeReadState.diffVersion);
+      assert.ok(afterReadState.mcpVersion > beforeReadState.mcpVersion);
+
+      // Verify per-file concurrency lock serializes overlapping edits on the same object
+      sapSources.set('PROG:ZCONC', 'REPORT zconc.\nDATA a VALUE 1.\nDATA b VALUE 1.\n');
+      const timeline: string[] = [];
+      const runCall = (callId: string, oldStr: string, newStr: string, delayMs: number) =>
+        (async () => {
+          const exec = {
+            callId,
+            name: 'mcp__abap-adt__EditSource',
+            arguments: { object_url: '/sap/bc/adt/programs/programs/zconc', old_string: oldStr, new_string: newStr },
+          };
+          await emitWaterfall('tools/pre-execute', exec);
+          timeline.push(`${callId}:exec-start`);
+          await new Promise((r) => setTimeout(r, delayMs));
+          sapSources.set('PROG:ZCONC', sapSources.get('PROG:ZCONC')!.replace(oldStr, newStr));
+          timeline.push(`${callId}:exec-end`);
+          await emitWaterfall('tools/post-execute', exec, { content: [{ type: 'text', text: 'ok' }] });
+        })();
+
+      await Promise.all([
+        runCall('p1', 'DATA a VALUE 1.', 'DATA a VALUE 2.', 40),
+        runCall('p2', 'DATA b VALUE 1.', 'DATA b VALUE 2.', 10),
+      ]);
+      // p1 holds per-file lock until its post-execute completes, so p2 starts only after p1 finishes
+      assert.deepEqual(timeline, ['p1:exec-start', 'p1:exec-end', 'p2:exec-start', 'p2:exec-end']);
+      const concDiff = await store.getDiffDetail(sess.id, 'abap-adt/PROG/ZCONC.prog.abap', 'all');
+      assert.ok(concDiff?.afterText.includes('DATA a VALUE 2.'));
+      assert.ok(concDiff?.afterText.includes('DATA b VALUE 2.'));
+
+      detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 });

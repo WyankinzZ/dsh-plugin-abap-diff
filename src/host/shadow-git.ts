@@ -18,6 +18,7 @@ export interface GitNumStatEntry {
 export class ShadowGitRepo {
   readonly repoDir: string;
   private lock: Promise<void> = Promise.resolve();
+  private gcBarrier: Promise<void> = Promise.resolve();
   private initialized = false;
 
   constructor(repoDir: string) {
@@ -31,6 +32,10 @@ export class ShadowGitRepo {
       release = r;
     });
     return prev.then(fn).finally(() => release());
+  }
+
+  private async waitForGc(): Promise<void> {
+    await this.gcBarrier;
   }
 
   private resolveSafePath(relPath: string): { absPath: string; gitPath: string } {
@@ -156,6 +161,7 @@ export class ShadowGitRepo {
 
   async getRangeNumStat(baseCommit: string, headCommit: string): Promise<GitNumStatEntry[]> {
     if (!baseCommit || !headCommit || baseCommit === headCommit) return [];
+    await this.waitForGc();
 
     const [statusRes, numstatRes] = await Promise.all([
       this.git(['diff', '--name-status', '--no-renames', baseCommit, headCommit], true),
@@ -192,25 +198,46 @@ export class ShadowGitRepo {
   }
 
   async showAtCommit(commitHash: string, relPath: string): Promise<string | null> {
+    await this.waitForGc();
     const { gitPath } = this.resolveSafePath(relPath);
     const res = await this.git(['show', `${commitHash}:${gitPath}`], true);
     if (res.code !== 0) return null;
     return normalizeNewlines(res.stdout);
   }
 
+  private countPatchStats(unifiedPatch: string): { additions: number; deletions: number } {
+    if (!unifiedPatch) return { additions: 0, deletions: 0 };
+    let additions = 0;
+    let deletions = 0;
+    let inHunk = false;
+    for (const line of unifiedPatch.split(/\r?\n/)) {
+      if (line.startsWith('@@ ')) {
+        inHunk = true;
+        continue;
+      }
+      if (!inHunk) continue;
+      if (line.startsWith('diff --git ')) {
+        inHunk = false;
+        continue;
+      }
+      if (line.startsWith('+')) additions++;
+      else if (line.startsWith('-')) deletions++;
+    }
+    return { additions, deletions };
+  }
+
   async getFileDiff(baseCommit: string, headCommit: string, relPath: string): Promise<DiffDetailResponse> {
+    await this.waitForGc();
     const { gitPath } = this.resolveSafePath(relPath);
-    const [beforeRaw, afterRaw, diffRes, stats] = await Promise.all([
+    const [beforeRaw, afterRaw, diffRes] = await Promise.all([
       this.showAtCommit(baseCommit, gitPath),
       this.showAtCommit(headCommit, gitPath),
       this.git(['diff', '-U3', '--no-renames', baseCommit, headCommit, '--', gitPath], true),
-      this.getRangeNumStat(baseCommit, headCommit),
     ]);
 
-    const stat = stats.find((s) => s.filePath === gitPath);
     const changeKind: ChangeKind =
-      stat?.changeKind ??
-      (beforeRaw === null ? (afterRaw === null ? 'D' : 'A') : afterRaw === null ? 'D' : 'M');
+      beforeRaw === null ? (afterRaw === null ? 'D' : 'A') : afterRaw === null ? 'D' : 'M';
+    const { additions, deletions } = this.countPatchStats(diffRes.stdout);
 
     return {
       filePath: gitPath,
@@ -219,9 +246,60 @@ export class ShadowGitRepo {
       changeKind,
       beforeText: beforeRaw ?? '',
       afterText: afterRaw ?? '',
-      additions: stat?.additions ?? 0,
-      deletions: stat?.deletions ?? 0,
+      additions,
+      deletions,
       unifiedPatch: diffRes.stdout,
     };
+  }
+
+  private async computeDirBytes(dir: string): Promise<number> {
+    if (!existsSync(dir)) return 0;
+    let total = 0;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        total += await this.computeDirBytes(full);
+      } else if (entry.isFile()) {
+        const st = await fs.stat(full).catch(() => null);
+        if (st) total += st.size;
+      }
+    }
+    return total;
+  }
+
+  async getRepoStats(): Promise<{ repoBytes: number; commitsCount: number; objectsCount: number }> {
+    return this.withLock(async () => {
+      await this.ensureRepoUnlocked();
+      const [repoBytes, countRes, lsRes] = await Promise.all([
+        this.computeDirBytes(this.repoDir),
+        this.git(['rev-list', '--count', 'HEAD'], true),
+        this.git(['ls-files'], true),
+      ]);
+      const commitsCount = Number.parseInt(countRes.stdout.trim(), 10) || 0;
+      const objectsCount = lsRes.stdout
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0).length;
+      return { repoBytes, commitsCount, objectsCount };
+    });
+  }
+
+  async runGc(): Promise<{ beforeBytes: number; afterBytes: number }> {
+    return this.withLock(async () => {
+      await this.ensureRepoUnlocked();
+      const beforeBytes = await this.computeDirBytes(this.repoDir);
+      let releaseGc!: () => void;
+      const barrier = new Promise<void>((r) => {
+        releaseGc = r;
+      });
+      this.gcBarrier = barrier;
+      try {
+        await this.git(['gc', '--prune=now'], true);
+      } finally {
+        releaseGc();
+      }
+      const afterBytes = await this.computeDirBytes(this.repoDir);
+      return { beforeBytes, afterBytes };
+    });
   }
 }
