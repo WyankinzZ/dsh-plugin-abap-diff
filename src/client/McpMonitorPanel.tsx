@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { explainSapError } from '../shared/sap-error-hints.ts';
 import type { McpBehaviorCategory, McpBehaviorEvent } from '../shared/types.ts';
 import { abapDiffApi, refreshTrackerState } from './api.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
@@ -73,6 +74,8 @@ export function McpMonitorPanel({
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [onlySlow, setOnlySlow] = useState(false);
+  const [compactMode, setCompactMode] = useState(true);
+  const [expandedBatches, setExpandedBatches] = useState<Set<string>>(() => new Set());
   const [searchText, setSearchText] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -275,7 +278,7 @@ export function McpMonitorPanel({
 
   const serverOptions = useMemo<CustomSelectOption[]>(
     () => [
-      { value: 'all', label: `全部 MCP 服务`, badge: String(servers.length) },
+      { value: 'all', label: `全部系统`, badge: String(servers.length) },
       ...servers.map((srv) => ({ value: srv, label: srv })),
     ],
     [servers],
@@ -283,7 +286,7 @@ export function McpMonitorPanel({
 
   const categoryOptions = useMemo<CustomSelectOption[]>(
     () => [
-      { value: 'all', label: '全部目的类别' },
+      { value: 'all', label: '全部操作' },
       ...Object.entries(CATEGORY_LABEL).map(([key, label]) => ({ value: key, label })),
     ],
     [],
@@ -375,13 +378,19 @@ export function McpMonitorPanel({
                 </button>
               )}
               {ev.durationMs !== undefined && (
-                <span className={`abap-diff-meta-pill ${isSlow ? 'active-warn' : ''}`}>
-                  {isSlow ? '🐢 ' : ''}
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontFamily: 'var(--abap-mono)',
+                    color: isSlow ? 'var(--abap-warn)' : 'var(--abap-text-3)',
+                    fontWeight: isSlow ? 600 : 400,
+                  }}
+                >
                   {ev.durationMs} ms
                 </span>
               )}
-              <span style={{ fontSize: 11, opacity: 0.65 }}>{formatTime(ev.startedAt)}</span>
-              <span style={{ fontSize: 10, opacity: 0.55 }}>{expanded ? '▲' : '▼'}</span>
+              <span style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>{formatTime(ev.startedAt)}</span>
+              <span style={{ fontSize: 10, color: 'var(--abap-text-3)' }}>{expanded ? '▾' : '▸'}</span>
             </div>
           </div>
 
@@ -419,6 +428,16 @@ export function McpMonitorPanel({
                 <pre className={`abap-mcp-pre ${ev.errorMessage ? 'is-error' : ''}`}>
                   {ev.errorMessage || ev.resultSummary}
                 </pre>
+                {ev.errorMessage && (() => {
+                  const hint = explainSapError(ev.errorMessage);
+                  if (!hint) return null;
+                  return (
+                    <div className="abap-sap-hint-inline" style={{ marginTop: 6 }}>
+                      <strong>{hint.title}</strong>
+                      <span>{hint.advice}</span>
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
@@ -431,44 +450,62 @@ export function McpMonitorPanel({
     <div className="abap-mcp-root">
       {/* Summary & Filters Bar */}
       <div className="abap-mcp-header">
-        <div className="abap-mcp-stats-row">
-          <div className="abap-mcp-stat-card">
-            <span className="abap-mcp-stat-label">监控调用</span>
-            <span className="abap-mcp-stat-num">{stats.total}</span>
+        <div className="abap-mcp-metrics-bar">
+          <div className="abap-mcp-metrics-left">
+            <span className="abap-mcp-metric-item">
+              <strong>{stats.total}</strong> 调用
+            </span>
+            <span className="abap-mcp-metric-item">
+              <strong style={{ color: 'var(--abap-accent)' }}>{stats.reads}</strong> 只读
+            </span>
+            <span className="abap-mcp-metric-item">
+              <strong style={{ color: 'var(--abap-warn)' }}>{stats.writes}</strong> 写入
+            </span>
+            {stats.slow > 0 && (
+              <span className="abap-mcp-metric-item">
+                <strong style={{ color: '#9333ea' }}>{stats.slow}</strong> 慢调用
+              </span>
+            )}
+            {stats.errors > 0 && (
+              <span className="abap-mcp-metric-item">
+                <strong style={{ color: 'var(--abap-err)' }}>{stats.errors}</strong> 失败
+              </span>
+            )}
           </div>
-          <div className="abap-mcp-stat-card">
-            <span className="abap-mcp-stat-label">只读检索</span>
-            <span className="abap-mcp-stat-num" style={{ color: '#3b82f6' }}>{stats.reads}</span>
-          </div>
-          <div className="abap-mcp-stat-card">
-            <span className="abap-mcp-stat-label">写入 / 激活</span>
-            <span className="abap-mcp-stat-num" style={{ color: '#f59e0b' }}>{stats.writes}</span>
-          </div>
-          <div className="abap-mcp-stat-card">
-            <span className="abap-mcp-stat-label">慢调用 (&ge;1s)</span>
-            <span className="abap-mcp-stat-num" style={{ color: '#a855f7' }}>{stats.slow}</span>
-          </div>
-          <div className="abap-mcp-stat-card">
-            <span className="abap-mcp-stat-label">失败</span>
-            <span className="abap-mcp-stat-num" style={{ color: '#ef4444' }}>{stats.errors}</span>
+
+          <div style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}>
+            <button
+              type="button"
+              disabled={busy}
+              className={`abap-diff-btn sm ${monitorEnabled ? 'ghost' : 'primary'}`}
+              onClick={() => void handleToggleMonitor()}
+            >
+              {monitorEnabled ? '暂停监控' : '开启监控'}
+            </button>
+            <button
+              type="button"
+              disabled={busy || events.length === 0}
+              className={`abap-diff-btn sm ${confirmClear ? 'danger' : 'ghost'}`}
+              onClick={() => void handleClear()}
+            >
+              {confirmClear ? '确认清空?' : '清空'}
+            </button>
           </div>
         </div>
 
         {hotspots.length > 0 && (
           <div className="abap-mcp-hotspot-bar">
-            <span style={{ fontWeight: 600, fontSize: 11.5 }}>
-              ⚠ 疑似高频试错 / 反复失败对象：
-            </span>
+            <span style={{ fontWeight: 500 }}>高频试错:</span>
             {hotspots.slice(0, 4).map((h) => (
               <button
                 key={h.key}
                 type="button"
                 className="abap-mcp-hotspot-chip"
                 onClick={() => setSearchText(h.label)}
-                title="点击筛选此对象的调用链路"
+                title="筛选此对象的调用链路"
               >
                 <span>{h.label}</span>
-                <span style={{ opacity: 0.8 }}>
+                <span style={{ opacity: 0.78 }}>
                   {h.totalCalls}次{h.errorCalls > 0 ? ` · ${h.errorCalls}错` : ''}
                 </span>
               </button>
@@ -483,18 +520,18 @@ export function McpMonitorPanel({
               className={`abap-diff-seg-btn ${layoutMode === 'timeline' ? 'active' : ''}`}
               onClick={() => setLayoutMode('timeline')}
             >
-              时间线列表
+              时间线
             </button>
             <button
               type="button"
               className={`abap-diff-seg-btn ${layoutMode === 'waterfall' ? 'active' : ''}`}
               onClick={() => setLayoutMode('waterfall')}
             >
-              按 Turn 瀑布流
+              瀑布流
             </button>
           </div>
 
-          <div className="abap-diff-search-wrap" style={{ width: 215 }}>
+          <div className="abap-diff-search-wrap" style={{ width: 200 }}>
             <span className="abap-diff-search-icon">
               <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
                 <circle cx="7" cy="7" r="4.5" />
@@ -504,7 +541,7 @@ export function McpMonitorPanel({
             <input
               type="text"
               className="abap-diff-search"
-              placeholder="搜索工具名 / 调用目的 / 对象…"
+              placeholder="搜索工具 / 对象…"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
             />
@@ -525,9 +562,9 @@ export function McpMonitorPanel({
               options={conversationOptions}
               value={convFilter}
               onChange={setConvFilter}
-              maxTriggerWidth={210}
-              menuMinWidth={280}
-              title="按对话筛选 MCP 监控日志"
+              maxTriggerWidth={200}
+              menuMinWidth={260}
+              title="按对话筛选"
             />
           )}
 
@@ -535,21 +572,21 @@ export function McpMonitorPanel({
             options={serverOptions}
             value={serverFilter}
             onChange={setServerFilter}
-            menuMinWidth={200}
+            menuMinWidth={180}
           />
 
           <CustomSelect
             options={categoryOptions}
             value={categoryFilter}
             onChange={setCategoryFilter}
-            menuMinWidth={160}
+            menuMinWidth={145}
           />
 
           <CustomSelect
             options={statusOptions}
             value={statusFilter}
             onChange={setStatusFilter}
-            menuMinWidth={140}
+            menuMinWidth={130}
           />
 
           <button
@@ -558,27 +595,19 @@ export function McpMonitorPanel({
             onClick={() => setOnlySlow((v) => !v)}
             title="仅显示耗时 >= 1000ms 的调用"
           >
-            仅慢调用
+            慢调用
           </button>
 
-          <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+          {layoutMode === 'waterfall' && (
             <button
               type="button"
-              disabled={busy}
-              className={`abap-diff-btn sm ${monitorEnabled ? '' : 'primary'}`}
-              onClick={() => void handleToggleMonitor()}
+              className={`abap-diff-btn sm ${compactMode ? 'active' : ''}`}
+              onClick={() => setCompactMode((v) => !v)}
+              title="折叠连续的只读调用"
             >
-              {monitorEnabled ? '暂停监控' : '开启监控'}
+              折叠只读
             </button>
-            <button
-              type="button"
-              disabled={busy || events.length === 0}
-              className={`abap-diff-btn sm ${confirmClear ? 'danger' : ''}`}
-              onClick={() => void handleClear()}
-            >
-              {confirmClear ? '确认清空?' : '清空日志'}
-            </button>
-          </div>
+          )}
         </div>
       </div>
 
@@ -626,7 +655,74 @@ export function McpMonitorPanel({
                 </div>
               </div>
               <div className="abap-mcp-waterfall-steps">
-                {grp.events.map((ev, idx) => renderEventCard(ev, idx + 1))}
+                {(() => {
+                  const canFold =
+                    compactMode && !searchText.trim() && statusFilter === 'all' && !onlySlow;
+                  if (!canFold) {
+                    return grp.events.map((ev, idx) => renderEventCard(ev, idx + 1));
+                  }
+                  const nodes: React.ReactNode[] = [];
+                  let i = 0;
+                  while (i < grp.events.length) {
+                    const cur = grp.events[i];
+                    if (cur.readOnly && cur.status === 'success') {
+                      let j = i;
+                      while (
+                        j < grp.events.length &&
+                        grp.events[j].readOnly &&
+                        grp.events[j].status === 'success'
+                      ) {
+                        j++;
+                      }
+                      const runLen = j - i;
+                      const batchKey = `${grp.key}:batch:${i}`;
+                      if (runLen >= 2 && !expandedBatches.has(batchKey)) {
+                        const batchEvents = grp.events.slice(i, j);
+                        const batchMs = batchEvents.reduce((s, e) => s + (e.durationMs ?? 0), 0);
+                        const tools = [...new Set(batchEvents.map((e) => e.rawToolName))];
+                        nodes.push(
+                          <div
+                            key={batchKey}
+                            className="abap-mcp-compact-card"
+                            onClick={() =>
+                              setExpandedBatches((prev) => {
+                                const next = new Set(prev);
+                                next.add(batchKey);
+                                return next;
+                              })
+                            }
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setExpandedBatches((prev) => {
+                                  const next = new Set(prev);
+                                  next.add(batchKey);
+                                  return next;
+                                });
+                              }
+                            }}
+                          >
+                            <span>
+                              折叠 <strong>{runLen}</strong> 条只读调用（
+                              {tools.slice(0, 3).join(', ')}
+                              {tools.length > 3 ? ' 等' : ''}）
+                            </span>
+                            <span style={{ color: 'var(--abap-text-3)', fontSize: 11 }}>
+                              {batchMs} ms · 展开
+                            </span>
+                          </div>,
+                        );
+                        i = j;
+                        continue;
+                      }
+                    }
+                    nodes.push(renderEventCard(cur, i + 1));
+                    i++;
+                  }
+                  return nodes;
+                })()}
               </div>
             </div>
           ))

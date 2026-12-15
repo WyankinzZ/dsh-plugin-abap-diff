@@ -289,7 +289,7 @@ export function parseAdtUrl(rawUrl: string): ParsedAdtUrl | null {
   if ((m = /\/ddic\/srvd\/sources\/([^/]+)(?:\/source\/main)?$/i.exec(cleaned))) {
     return { objectType: 'SRVD', objectName: decode(m[1]) };
   }
-  if ((m = /\/ddic\/srvb\/bindings\/([^/]+)$/i.exec(cleaned))) {
+  if ((m = /\/(?:ddic\/srvb|businessservices)\/bindings\/([^/]+)$/i.exec(cleaned))) {
     return { objectType: 'SRVB', objectName: decode(m[1]) };
   }
   // DDIC views / tables / structures / domains / data elements
@@ -317,7 +317,7 @@ export function parseAdtUrl(rawUrl: string): ParsedAdtUrl | null {
     return { objectType: 'DEVC', objectName: decode(m[1]) };
   }
   // Message class
-  if ((m = /\/messages\/([^/]+)$/i.exec(cleaned))) {
+  if ((m = /\/(?:messages|messageclass)\/([^/]+)$/i.exec(cleaned))) {
     return { objectType: 'MSAG', objectName: decode(m[1]) };
   }
 
@@ -331,6 +331,56 @@ export function parseAdtUrl(rawUrl: string): ParsedAdtUrl | null {
     };
   }
   return null;
+}
+
+/**
+ * Strip `/source/main` or `/includes/<inc>` from an ADT URL so object-level checks
+ * (ATC, ABAP Unit, FindReferences) receive the root object URI rather than an include subpath.
+ */
+export function stripSourceSubpath(rawUrl?: string): string | undefined {
+  if (!rawUrl || !rawUrl.trim()) return undefined;
+  return rawUrl
+    .trim()
+    .replace(/(?:\/includes\/[^/?#]+|\/source\/main)(?:[?#].*)?$/i, '')
+    .replace(/\/+$/, '') || undefined;
+}
+
+export function buildAdtObjectUrl(spec: {
+  objectType: string;
+  objectName: string;
+  includeType?: string;
+  parent?: string;
+  objectUrl?: string;
+}): string | undefined {
+  if (spec.objectUrl && spec.objectUrl.trim()) return spec.objectUrl.trim();
+  const type = normalizeObjectType(spec.objectType);
+  const name = encodeURIComponent(String(spec.objectName || '').trim().toLowerCase());
+  if (!name) return undefined;
+  const inc = spec.includeType && spec.includeType !== 'main' ? spec.includeType.toLowerCase() : undefined;
+  const parent = spec.parent ? encodeURIComponent(spec.parent.trim().toLowerCase()) : undefined;
+
+  if (type === 'PROG') return `/sap/bc/adt/programs/programs/${name}`;
+  if (type === 'INCL') return `/sap/bc/adt/programs/includes/${name}`;
+  if (type === 'CLAS') {
+    return inc
+      ? `/sap/bc/adt/oo/classes/${name}/includes/${encodeURIComponent(inc)}`
+      : `/sap/bc/adt/oo/classes/${name}`;
+  }
+  if (type === 'INTF') return `/sap/bc/adt/oo/interfaces/${name}`;
+  if (type === 'FUNC' && parent) {
+    return `/sap/bc/adt/functions/groups/${parent}/fmodules/${name}`;
+  }
+  if (type === 'FUGR') return `/sap/bc/adt/functions/groups/${name}`;
+  if (type === 'DDLS') return `/sap/bc/adt/ddic/ddl/sources/${name}`;
+  if (type === 'BDEF') return `/sap/bc/adt/bo/behaviordefinitions/${name}`;
+  if (type === 'SRVD') return `/sap/bc/adt/ddic/srvd/sources/${name}`;
+  if (type === 'SRVB') return `/sap/bc/adt/businessservices/bindings/${name}`;
+  if (type === 'TABL') return `/sap/bc/adt/ddic/tables/${name}`;
+  if (type === 'STRU') return `/sap/bc/adt/ddic/structures/${name}`;
+  if (type === 'DOMA') return `/sap/bc/adt/ddic/domains/${name}`;
+  if (type === 'DTEL') return `/sap/bc/adt/ddic/dataelements/${name}`;
+  if (type === 'MSAG') return `/sap/bc/adt/messageclass/${name}`;
+  return undefined;
 }
 
 export function buildShadowFilePath(

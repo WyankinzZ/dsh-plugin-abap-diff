@@ -2,6 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { extractTextFromToolOutput, type ObjectTargetSpec } from './tool-registry.ts';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function hasMcpTool(ctx: any, publicName: string): boolean {
+  try {
+    return Boolean(ctx.tools?.get?.(publicName));
+  } catch {
+    return false;
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function invokeReadTool(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,

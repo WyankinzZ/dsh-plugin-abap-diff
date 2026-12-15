@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
   AbapDiffSettings,
+  ActiveRunningMcpItem,
   ChangeKind,
   ConversationSummary,
   DiffDetailResponse,
@@ -13,6 +14,9 @@ import type {
   ObjectSyncStatus,
   QualityCheckBadge,
   QualityCheckKind,
+  SapEnvTag,
+  SapSystemInfoSnapshot,
+  ServerProfile,
   StorageStats,
   TouchedObjectRecord,
   TrackerStateSummary,
@@ -132,6 +136,34 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   return int;
 }
 
+const VALID_ENV_TAGS = new Set<SapEnvTag>(['dev', 'qas', 'prd', 'sandbox', 'custom']);
+const SAFE_SERVER_NAME_RE = /^[A-Za-z0-9_.-]+$/;
+
+export function normalizeServerProfiles(
+  raw: unknown,
+): Record<string, ServerProfile> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, ServerProfile> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const trimmedKey = key.trim();
+    if (!trimmedKey || !SAFE_SERVER_NAME_RE.test(trimmedKey)) continue;
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    const prof: ServerProfile = {};
+    if (typeof rec.envTag === 'string' && VALID_ENV_TAGS.has(rec.envTag as SapEnvTag)) {
+      prof.envTag = rec.envTag as SapEnvTag;
+    }
+    if (typeof rec.label === 'string' && rec.label.trim()) {
+      prof.label = rec.label.trim().slice(0, 40);
+    }
+    if (typeof rec.readOnlyLock === 'boolean') {
+      prof.readOnlyLock = rec.readOnlyLock;
+    }
+    out[trimmedKey] = prof;
+  }
+  return Object.keys(out).length > 0 ? out : {};
+}
+
 function normalizeSettings(
   raw: unknown,
   base: AbapDiffSettings = {
@@ -143,6 +175,10 @@ function normalizeSettings(
 ): AbapDiffSettings {
   if (!raw || typeof raw !== 'object') return { ...base };
   const obj = raw as Record<string, unknown>;
+  const serverProfiles =
+    obj.serverProfiles !== undefined
+      ? normalizeServerProfiles(obj.serverProfiles)
+      : base.serverProfiles;
   return {
     autoStart: typeof obj.autoStart === 'boolean' ? obj.autoStart : base.autoStart,
     maxSessions:
@@ -154,6 +190,7 @@ function normalizeSettings(
       obj.maxMcpEvents !== undefined
         ? clampInt(obj.maxMcpEvents, 10, 2000, base.maxMcpEvents)
         : base.maxMcpEvents,
+    ...(serverProfiles !== undefined ? { serverProfiles } : {}),
   };
 }
 
@@ -225,6 +262,7 @@ export class SessionStore {
   private initPromise: Promise<void> | null = null;
   private startPromise: Promise<TrackingSession> | null = null;
   private serversDetected = new Set<string>();
+  private serverInfos = new Map<string, SapSystemInfoSnapshot>();
   private latestPrompts = new Map<string, string>();
   private openTurnByDshSession = new Map<string, number>();
   private saveQueue: Promise<void> = Promise.resolve();
@@ -621,6 +659,10 @@ export class SessionStore {
     if (patch.maxMcpEvents !== undefined) {
       next.maxMcpEvents = clampInt(patch.maxMcpEvents, 10, 2000, next.maxMcpEvents);
     }
+    if (patch.serverProfiles !== undefined) {
+      const normalized = normalizeServerProfiles(patch.serverProfiles);
+      if (normalized !== undefined) next.serverProfiles = normalized;
+    }
 
     this.settings = next;
     let mcpTrimmed = false;
@@ -652,6 +694,30 @@ export class SessionStore {
       }
     }
     if (changed) this.bumpVersion('diff');
+  }
+
+  getDetectedServers(): string[] {
+    return [...this.serversDetected].sort();
+  }
+
+  setServerInfo(serverName: string, info: SapSystemInfoSnapshot): void {
+    const srv = serverName.trim();
+    if (!srv) return;
+    this.serversDetected.add(srv);
+    this.serverInfos.set(srv, info);
+    this.bumpVersion('diff');
+  }
+
+  getServerInfos(): Record<string, SapSystemInfoSnapshot> {
+    const out: Record<string, SapSystemInfoSnapshot> = {};
+    for (const [k, v] of this.serverInfos.entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
+
+  isServerReadOnlyLocked(serverName: string): boolean {
+    return Boolean(this.settings.serverProfiles?.[serverName]?.readOnlyLock);
   }
 
   getVersion(): number {
@@ -1107,6 +1173,15 @@ export class SessionStore {
       };
     }
 
+    const runningEvents = this.mcpEvents.filter((e) => e.status === 'running');
+    const activeRunningMcp: ActiveRunningMcpItem[] = runningEvents.map((e) => ({
+      id: e.id,
+      serverName: e.serverName,
+      rawToolName: e.rawToolName,
+      ...(e.targetLabel ? { targetLabel: e.targetLabel } : {}),
+      startedAt: e.startedAt,
+    }));
+
     return {
       recording: active !== null,
       activeSessionId: active?.id ?? null,
@@ -1117,7 +1192,9 @@ export class SessionStore {
       serversDetected: [...this.serversDetected].sort(),
       settings,
       mcpEventsCount: this.mcpEvents.length,
-      runningMcpCount: this.mcpEvents.filter((e) => e.status === 'running').length,
+      runningMcpCount: runningEvents.length,
+      activeRunningMcp,
+      serverInfos: this.serverInfos.size > 0 ? this.getServerInfos() : undefined,
       activeSummary,
     };
   }
@@ -1191,6 +1268,20 @@ export class SessionStore {
     return ref ? this.git.getFileDiff(ref.baseCommit, ref.endCommit, filePath) : null;
   }
 
+  async getFileHistory(filePath: string, limit = 50) {
+    await this.init();
+    return this.git.getFileHistory(filePath, limit);
+  }
+
+  async getCommitPairDiff(
+    filePath: string,
+    baseCommit: string,
+    headCommit: string,
+  ): Promise<DiffDetailResponse> {
+    await this.init();
+    return this.git.getFileDiff(baseCommit, headCommit, filePath);
+  }
+
   async getSessionFileEndCommits(sessionId: string): Promise<Map<string, string>> {
     await this.init();
     const map = new Map<string, string>();
@@ -1249,7 +1340,29 @@ export class SessionStore {
     await this.init();
     const active = this.getActiveSessionInternal();
     if (!active) return false;
+    return this.applyQualityCheckToSession(active, serverName, target, kind, badge);
+  }
 
+  async recordQualityCheckForSession(
+    sessionId: string,
+    serverName: string,
+    target: { filePath?: string; objectType?: string; objectName?: string; includeType?: string },
+    kind: QualityCheckKind,
+    badge: QualityCheckBadge,
+  ): Promise<boolean> {
+    await this.init();
+    const sess = this.sessions.find((s) => s.id === sessionId);
+    if (!sess) return false;
+    return this.applyQualityCheckToSession(sess, serverName, target, kind, badge);
+  }
+
+  private async applyQualityCheckToSession(
+    sess: InternalSession,
+    serverName: string,
+    target: { filePath?: string; objectType?: string; objectName?: string; includeType?: string },
+    kind: QualityCheckKind,
+    badge: QualityCheckBadge,
+  ): Promise<boolean> {
     const targetType = target.objectType?.toUpperCase();
     const targetName = target.objectName?.toUpperCase();
     const expandClassIncludes =
@@ -1289,17 +1402,17 @@ export class SessionStore {
       }
     };
 
-    applyMap(active.files);
-    for (const convMap of Object.values(active.conversationFiles ?? {})) {
+    applyMap(sess.files);
+    for (const convMap of Object.values(sess.conversationFiles ?? {})) {
       applyMap(convMap);
     }
-    for (const turn of active.turns) {
+    for (const turn of sess.turns) {
       applyMap(turn.files);
     }
 
     if (updated) {
       this.bumpVersion('diff');
-      await this.scheduleSaveSession(active);
+      await this.scheduleSaveSession(sess);
     }
     return updated;
   }

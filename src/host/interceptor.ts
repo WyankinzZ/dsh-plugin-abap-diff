@@ -206,6 +206,69 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
           ? resolveWriteIntent(parsedName.serverName, parsedName.rawName, exec?.arguments)
           : null;
 
+        if (abapServer && store.isServerReadOnlyLocked(parsedName.serverName)) {
+          const analyzed = analyzeMcpBehavior({
+            serverName: parsedName.serverName,
+            rawToolName: parsedName.rawName,
+            args: exec?.arguments,
+            isAbapServer: abapServer,
+            writeIntent: intent,
+          });
+          if (intent !== null || !analyzed.readOnly) {
+            const blockMsg = `READONLY_LOCKED: 系统 ${parsedName.serverName} 已开启只读保护锁定，已拦截写操作 ${parsedName.rawName}（${analyzed.purpose}）。如需解除，请在 ABAP Diff 设置中关闭该系统的只读锁定。`;
+            if (store.getSettings().monitorMcp) {
+              const blockedId = `mcp-${Date.now()}-${randomUUID().slice(0, 6)}`;
+              const nowIso = new Date().toISOString();
+              await store.recordMcpCallStart({
+                id: blockedId,
+                callId: String(exec?.callId ?? blockedId),
+                serverName: parsedName.serverName,
+                rawToolName: parsedName.rawName,
+                publicName,
+                isAbapServer: true,
+                category: analyzed.category,
+                readOnly: false,
+                purpose: `只读锁定已拦截 · ${analyzed.purpose}`,
+                targetLabel: analyzed.targetLabel,
+                objectType: analyzed.objectType,
+                objectName: analyzed.objectName,
+                transport: analyzed.transport,
+                argsSummary: analyzed.argsSummary,
+                status: 'running',
+                startedAt: nowIso,
+                dshSessionId,
+                promptSummary: store.getLatestPrompt(dshSessionId),
+                trackingSessionId: store.getActiveSessionId() ?? undefined,
+                turnIndex: store.getActiveTurnIndex(dshSessionId),
+              });
+              await store.recordMcpCallEnd(blockedId, {
+                status: 'error',
+                endedAt: nowIso,
+                durationMs: 0,
+                errorMessage: blockMsg,
+                resultSummary: blockMsg,
+              });
+            }
+            if (store.isRecording()) {
+              const target0 = intent?.targets?.[0];
+              const objKey = target0
+                ? `${target0.serverName}/${target0.objectType}/${target0.objectName}`
+                : analyzed.targetLabel || parsedName.serverName;
+              await store.recordFailedCall(
+                parsedName.rawName,
+                objKey,
+                blockMsg,
+                dshSessionId,
+              );
+            }
+            return {
+              isError: true,
+              error: { message: blockMsg },
+              content: [{ type: 'text', text: blockMsg }],
+            };
+          }
+        }
+
         if (abapServer && intent && !store.isRecording()) {
           const canAutoStart =
             store.getSettings().autoStart &&

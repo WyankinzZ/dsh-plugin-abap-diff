@@ -1,9 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { explainSapError } from '../shared/sap-error-hints.ts';
 import type {
   ConversationSummary,
   DiffDetailResponse,
   QualityCheckBadge,
   QualityCheckKind,
+  SapEnvTag,
+  SapObjectRef,
+  ServerProfile,
   StorageStats,
   TouchedObjectRecord,
   TrackingSession,
@@ -25,6 +29,15 @@ import {
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { DiffViewer } from './DiffViewer.tsx';
 import { McpMonitorPanel } from './McpMonitorPanel.tsx';
+import {
+  buildAddUnitTestsPrompt,
+  buildBatchActivatePrompt,
+  buildFixQualityPrompt,
+  buildTsChecklistPrompt,
+  readDefaultTransportPref,
+  writeDefaultTransportPref,
+} from './prompt-templates.ts';
+import { SapExplorerPanel } from './SapExplorerPanel.tsx';
 import { ensureAbapDiffStyles } from './styles.ts';
 
 interface SelectionKey {
@@ -33,7 +46,7 @@ interface SelectionKey {
 }
 
 type GroupMode = 'turns' | 'server' | 'transport' | 'type';
-type WorkbenchTab = 'diff' | 'mcp';
+type WorkbenchTab = 'diff' | 'explorer' | 'mcp';
 
 const ONLY_CHANGED_STORAGE_KEY = 'abap-diff:only-changed-sessions';
 
@@ -128,6 +141,8 @@ export function AbapDiffWorkbench() {
   const [onlyInactive, setOnlyInactive] = useState(false);
   const [onlyQualityIssue, setOnlyQualityIssue] = useState(false);
   const [focusMcpEventId, setFocusMcpEventId] = useState<string | null>(null);
+  const [explorerTarget, setExplorerTarget] = useState<(SapObjectRef & { serverName?: string }) | null>(null);
+  const [defaultTransport, setDefaultTransport] = useState<string>(readDefaultTransportPref);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<TrackingSession | null>(null);
   const [selectedConversationId, setSelectedConversationId] = useState<string>('all');
@@ -140,13 +155,21 @@ export function AbapDiffWorkbench() {
   const [busyAction, setBusyAction] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [reconcileNotice, setReconcileNotice] = useState<string | null>(null);
+  const [qualityBusy, setQualityBusy] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [promptMenuOpen, setPromptMenuOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState(false);
   const [copiedRepo, setCopiedRepo] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const qualityMenuRef = useRef<HTMLDivElement | null>(null);
+  const promptMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [showSettings, setShowSettings] = useState(false);
   const [maxSessionsInput, setMaxSessionsInput] = useState('50');
   const [maxMcpEventsInput, setMaxMcpEventsInput] = useState('300');
+  const [probingServers, setProbingServers] = useState(false);
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
@@ -547,6 +570,7 @@ export function AbapDiffWorkbench() {
 
   const handleExport = async (format: 'markdown' | 'patch') => {
     if (!sessionDetail) return;
+    setExportMenuOpen(false);
     setBusyAction(true);
     setExportNotice(null);
     try {
@@ -560,6 +584,56 @@ export function AbapDiffWorkbench() {
     } finally {
       setBusyAction(false);
     }
+  };
+
+  useEffect(() => {
+    if (!qualityMenuOpen && !promptMenuOpen && !exportMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (qualityMenuOpen && qualityMenuRef.current && !qualityMenuRef.current.contains(e.target as Node)) {
+        setQualityMenuOpen(false);
+      }
+      if (promptMenuOpen && promptMenuRef.current && !promptMenuRef.current.contains(e.target as Node)) {
+        setPromptMenuOpen(false);
+      }
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [qualityMenuOpen, promptMenuOpen, exportMenuOpen]);
+
+  const handleQualityCheck = async (kinds: QualityCheckKind[], filePath?: string) => {
+    if (!sessionDetail || qualityBusy) return;
+    setQualityBusy(true);
+    setQualityMenuOpen(false);
+    setReconcileNotice(null);
+    try {
+      const res = await abapDiffApi.runQualityCheck(sessionDetail.id, {
+        kinds,
+        ...(filePath ? { filePath } : {}),
+      });
+      setSessionDetail(res.session);
+      const s = res.summary;
+      setReconcileNotice(
+        `质检完成：${s.checkedCount} 项（通过 ${s.passedCount}，告警 ${s.warnCount}，失败 ${s.failCount}${s.skippedCount ? `，跳过 ${s.skippedCount}` : ''}）`,
+      );
+      setTimeout(() => setReconcileNotice(null), 5000);
+      await refreshTrackerState();
+      await reloadSessions();
+    } catch (err) {
+      setReconcileNotice(`质检失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setQualityBusy(false);
+    }
+  };
+
+  const copyPromptTemplate = (label: string, text: string) => {
+    setPromptMenuOpen(false);
+    void navigator.clipboard?.writeText(text).then(() => {
+      setExportNotice(`✓ 已复制：${label}`);
+      setTimeout(() => setExportNotice(null), 2200);
+    });
   };
 
   const handleToggleAutoStart = async (checked: boolean) => {
@@ -587,6 +661,45 @@ export function AbapDiffWorkbench() {
       setSettingsNotice(err instanceof Error ? err.message : '保存失败');
     } finally {
       setSettingsBusy(false);
+    }
+  };
+
+  const handleSaveServerProfile = async (
+    serverName: string,
+    patch: Partial<ServerProfile>,
+  ) => {
+    setSettingsBusy(true);
+    setSettingsNotice(null);
+    try {
+      const current = state?.settings?.serverProfiles ?? {};
+      const nextProfiles: Record<string, ServerProfile> = {
+        ...current,
+        [serverName]: {
+          ...(current[serverName] ?? {}),
+          ...patch,
+        },
+      };
+      await abapDiffApi.updateSettings({ serverProfiles: nextProfiles });
+      await refreshTrackerState();
+      setSettingsNotice('已更新系统策略');
+    } catch (err) {
+      setSettingsNotice(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSettingsBusy(false);
+    }
+  };
+
+  const handleProbeServers = async () => {
+    setProbingServers(true);
+    setSettingsNotice(null);
+    try {
+      await abapDiffApi.probeServers();
+      await refreshTrackerState();
+      setSettingsNotice('已完成 SAP 系统探测');
+    } catch (err) {
+      setSettingsNotice(err instanceof Error ? err.message : '探测失败');
+    } finally {
+      setProbingServers(false);
     }
   };
 
@@ -727,6 +840,26 @@ export function AbapDiffWorkbench() {
     setFocusMcpEventId(null);
   }, []);
 
+  const handleOpenInExplorer = useCallback(
+    (ref: SapObjectRef, serverName?: string) => {
+      setExplorerTarget({ ...ref, ...(serverName ? { serverName } : {}) });
+      setActiveTab('explorer');
+    },
+    [],
+  );
+
+  const handleConsumeExplorerTarget = useCallback(() => {
+    setExplorerTarget(null);
+  }, []);
+
+  const handleSetDefaultTransport = useCallback((tr: string) => {
+    writeDefaultTransportPref(tr);
+    const cleaned = tr.trim().toUpperCase();
+    setDefaultTransport(cleaned);
+    setExportNotice(cleaned ? `✓ 已设为默认 TR：${cleaned}` : '✓ 已清除默认 TR');
+    setTimeout(() => setExportNotice(null), 2200);
+  }, []);
+
   const totalAdds = effectiveSessionFiles.reduce((s, f) => s + f.additions, 0);
   const totalDels = effectiveSessionFiles.reduce((s, f) => s + f.deletions, 0);
   const visibleTurnsCount =
@@ -739,8 +872,8 @@ export function AbapDiffWorkbench() {
       visibleSessions.map((s) => ({
         value: s.id,
         label: s.title,
-        badge: `${s.filesCount} 对象 · +${s.additions}/-${s.deletions}`,
-        dotColor: s.status === 'recording' ? '#22c55e' : undefined,
+        badge: `${s.filesCount} · +${s.additions}/-${s.deletions}`,
+        dotColor: s.status === 'recording' ? '#16a34a' : undefined,
       })),
     [visibleSessions],
   );
@@ -750,12 +883,12 @@ export function AbapDiffWorkbench() {
       {
         value: 'all',
         label: '全部对话',
-        badge: `${conversations.length} 个`,
+        badge: `${conversations.length}`,
       },
       ...conversations.map((c) => ({
         value: c.dshSessionId,
         label: c.title,
-        badge: `${c.filesCount} 对象 · +${c.additions}/-${c.deletions}`,
+        badge: `${c.filesCount} · +${c.additions}/-${c.deletions}`,
       })),
     ],
     [conversations],
@@ -785,7 +918,7 @@ export function AbapDiffWorkbench() {
               {state?.recording
                 ? '追踪中'
                 : state?.settings?.autoStart
-                  ? '自动待命'
+                  ? '自动'
                   : '未启动'}
             </span>
           </div>
@@ -796,10 +929,17 @@ export function AbapDiffWorkbench() {
               className={`abap-diff-seg-btn ${activeTab === 'diff' ? 'active' : ''}`}
               onClick={() => setActiveTab('diff')}
             >
-              <span>代码 Diff</span>
+              <span>Diff</span>
               {effectiveSessionFiles.length > 0 && (
                 <span className="abap-diff-count-pill">{effectiveSessionFiles.length}</span>
               )}
+            </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${activeTab === 'explorer' ? 'active' : ''}`}
+              onClick={() => setActiveTab('explorer')}
+            >
+              <span>速查</span>
             </button>
             <button
               type="button"
@@ -807,9 +947,9 @@ export function AbapDiffWorkbench() {
               onClick={() => setActiveTab('mcp')}
             >
               {(state?.runningMcpCount ?? 0) > 0 && (
-                <span className="abap-diff-dot pulse" style={{ color: '#3b82f6' }} />
+                <span className="abap-diff-dot pulse" style={{ color: '#2563eb' }} />
               )}
-              <span>MCP 行为监控</span>
+              <span>MCP</span>
               <span className="abap-diff-count-pill">{state?.mcpEventsCount ?? 0}</span>
             </button>
           </div>
@@ -822,7 +962,7 @@ export function AbapDiffWorkbench() {
             className={`abap-diff-btn ${state?.recording ? 'danger' : 'primary'}`}
             onClick={() => void handleToggleTracking()}
           >
-            {state?.recording ? '关闭追踪' : '启动追踪'}
+            {state?.recording ? '停止追踪' : '启动追踪'}
           </button>
 
           {activeTab === 'diff' && visibleSessions.length > 0 ? (
@@ -831,16 +971,16 @@ export function AbapDiffWorkbench() {
               value={selectedSessionId ?? ''}
               onChange={(val) => setSelectedSessionId(val || null)}
               align="right"
-              maxTriggerWidth={300}
-              menuMinWidth={340}
+              maxTriggerWidth={260}
+              menuMinWidth={300}
               title={
                 onlyChangedSessions && emptyClosedCount > 0
-                  ? `切换查看追踪会话（已隐藏 ${emptyClosedCount} 条 0 修改空记录）`
-                  : '切换查看当前或历史追踪会话'
+                  ? `切换追踪会话（已隐藏 ${emptyClosedCount} 条空记录）`
+                  : '切换追踪会话'
               }
             />
           ) : activeTab === 'diff' && emptyClosedCount > 0 ? (
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, opacity: 0.78 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--abap-text-3)' }}>
               <span>已隐藏 {emptyClosedCount} 条空记录</span>
               <button
                 type="button"
@@ -852,11 +992,15 @@ export function AbapDiffWorkbench() {
             </span>
           ) : null}
 
+          {activeTab !== 'diff' && exportNotice && (
+            <span style={{ fontSize: 11.5, color: 'var(--abap-ok)', fontWeight: 500 }}>{exportNotice}</span>
+          )}
+
           {activeTab === 'diff' && sessionDetail && sessionDetail.status === 'closed' && (
             <button
               type="button"
               disabled={busyAction}
-              className={`abap-diff-btn ${confirmDeleteSession ? 'danger' : ''}`}
+              className={`abap-diff-btn ${confirmDeleteSession ? 'danger' : 'ghost'}`}
               onClick={() => void handleDeleteSession()}
               title="删除此历史记录"
             >
@@ -866,12 +1010,12 @@ export function AbapDiffWorkbench() {
 
           <button
             type="button"
-            className={`abap-diff-btn ${showSettings ? 'active' : ''}`}
+            className={`abap-diff-btn ${showSettings ? 'active' : 'ghost'}`}
             onClick={() => {
               setSettingsNotice(null);
               setShowSettings((v) => !v);
             }}
-            title="插件设置（自动追踪、MCP 行为监控与存储清理）"
+            title="插件设置"
           >
             {(state?.settings?.autoStart || state?.settings?.monitorMcp) && (
               <span className="abap-diff-settings-dot" />
@@ -881,11 +1025,12 @@ export function AbapDiffWorkbench() {
 
           <button
             type="button"
-            className="abap-diff-btn"
+            className="abap-diff-btn ghost"
             onClick={() => {
               void refreshTrackerState();
               void reloadSessions();
             }}
+            title="刷新会话与状态"
           >
             刷新
           </button>
@@ -902,34 +1047,34 @@ export function AbapDiffWorkbench() {
                 className={`abap-diff-seg-btn ${groupMode === 'turns' ? 'active' : ''}`}
                 onClick={() => setGroupMode('turns')}
               >
-                按轮次
+                轮次
               </button>
               <button
                 type="button"
                 className={`abap-diff-seg-btn ${groupMode === 'server' ? 'active' : ''}`}
                 onClick={() => setGroupMode('server')}
               >
-                按系统
+                系统
               </button>
               <button
                 type="button"
                 className={`abap-diff-seg-btn ${groupMode === 'transport' ? 'active' : ''}`}
                 onClick={() => setGroupMode('transport')}
               >
-                按 TR
+                TR
               </button>
               <button
                 type="button"
                 className={`abap-diff-seg-btn ${groupMode === 'type' ? 'active' : ''}`}
                 onClick={() => setGroupMode('type')}
               >
-                按类型
+                类型
               </button>
             </div>
 
             {sessionDetail && (
-              <span style={{ fontSize: 12, opacity: 0.78 }}>
-                {visibleTurnsCount} 轮 · {effectiveSessionFiles.length} 个对象 ·{' '}
+              <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)', fontVariantNumeric: 'tabular-nums' }}>
+                {visibleTurnsCount} 轮 · {effectiveSessionFiles.length} 对象 ·{' '}
                 <span className="abap-diff-stats">
                   <span className="abap-diff-stat-add">+{totalAdds}</span>
                   <span className="abap-diff-stat-del">-{totalDels}</span>
@@ -942,8 +1087,8 @@ export function AbapDiffWorkbench() {
             {reconcileNotice && (
               <span
                 style={{
-                  fontSize: 12,
-                  color: reconcileNotice.startsWith('校验失败') ? '#ef4444' : '#3b82f6',
+                  fontSize: 11.5,
+                  color: reconcileNotice.startsWith('校验失败') || reconcileNotice.startsWith('质检失败') ? 'var(--abap-err)' : 'var(--abap-accent)',
                   fontWeight: 500,
                 }}
               >
@@ -951,7 +1096,7 @@ export function AbapDiffWorkbench() {
               </span>
             )}
             {exportNotice && (
-              <span style={{ fontSize: 12, color: '#22c55e', fontWeight: 500 }}>{exportNotice}</span>
+              <span style={{ fontSize: 11.5, color: 'var(--abap-ok)', fontWeight: 500 }}>{exportNotice}</span>
             )}
             {sessionDetail && effectiveSessionFiles.length > 0 && (
               <>
@@ -960,11 +1105,11 @@ export function AbapDiffWorkbench() {
                   disabled={reconciling}
                   className="abap-diff-btn sm"
                   onClick={() => void handleReconcile()}
-                  title="只读拉取 SAP 线上激活状态与最新源码，检查是否漏激活或被外部修改"
+                  title="拉取 SAP 线上激活状态与最新源码，检查差异"
                 >
                   <svg
-                    width="12"
-                    height="12"
+                    width="11.5"
+                    height="11.5"
                     viewBox="0 0 16 16"
                     fill="none"
                     stroke="currentColor"
@@ -975,26 +1120,161 @@ export function AbapDiffWorkbench() {
                     <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7" strokeLinecap="round" />
                     <path d="M13.5 2.5v3h-3" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>
-                  <span>{reconciling ? '校验中…' : '校验线上状态'}</span>
+                  <span>{reconciling ? '同步中…' : '同步线上'}</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  className="abap-diff-btn sm"
-                  onClick={() => void handleExport('markdown')}
-                  title="导出当前会话的 Markdown 变更报告"
-                >
-                  导出报告 (.md)
-                </button>
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  className="abap-diff-btn sm"
-                  onClick={() => void handleExport('patch')}
-                  title="导出当前会话全部修改的 Unified Patch"
-                >
-                  导出 Patch
-                </button>
+                <div ref={qualityMenuRef} className="abap-diff-menu-wrap">
+                  <button
+                    type="button"
+                    disabled={qualityBusy}
+                    className="abap-diff-btn sm"
+                    onClick={() => setQualityMenuOpen((v) => !v)}
+                    title="运行 Syntax / ATC / ABAP Unit 检查"
+                  >
+                    <span>{qualityBusy ? '质检中…' : '质检'}</span>
+                    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                      <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  {qualityMenuOpen && (
+                    <div className="abap-diff-menu-popover">
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleQualityCheck(['syntax', 'atc', 'unitTest'])}
+                      >
+                        <span>全量质检</span>
+                        <span className="abap-diff-menu-hint">All</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleQualityCheck(['syntax'])}
+                      >
+                        <span>语法检查</span>
+                        <span className="abap-diff-menu-hint">Syntax</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleQualityCheck(['atc'])}
+                      >
+                        <span>ATC 检查</span>
+                        <span className="abap-diff-menu-hint">ATC</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleQualityCheck(['unitTest'])}
+                      >
+                        <span>ABAP Unit</span>
+                        <span className="abap-diff-menu-hint">Unit</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div ref={promptMenuRef} className="abap-diff-menu-wrap">
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm"
+                    onClick={() => setPromptMenuOpen((v) => !v)}
+                    title="复制常用指令模板发给 AI"
+                  >
+                    <span>指令</span>
+                    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                      <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  {promptMenuOpen && (
+                    <div className="abap-diff-menu-popover" style={{ minWidth: 190 }}>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() =>
+                          copyPromptTemplate(
+                            '批量激活指令',
+                            buildBatchActivatePrompt(effectiveSessionFiles, defaultTransport),
+                          )
+                        }
+                      >
+                        <span>激活未激活对象</span>
+                        <span className="abap-diff-menu-hint">Activate</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() =>
+                          copyPromptTemplate(
+                            '修复质检问题',
+                            buildFixQualityPrompt(effectiveSessionFiles),
+                          )
+                        }
+                      >
+                        <span>修复质检问题</span>
+                        <span className="abap-diff-menu-hint">Fix</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() =>
+                          copyPromptTemplate(
+                            '补写单元测试',
+                            buildAddUnitTestsPrompt(effectiveSessionFiles),
+                          )
+                        }
+                      >
+                        <span>补写单元测试</span>
+                        <span className="abap-diff-menu-hint">Unit</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() =>
+                          copyPromptTemplate(
+                            'TS 变更清单',
+                            buildTsChecklistPrompt(sessionDetail.title, effectiveSessionFiles, defaultTransport),
+                          )
+                        }
+                      >
+                        <span>生成 TS 清单</span>
+                        <span className="abap-diff-menu-hint">TS</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <div ref={exportMenuRef} className="abap-diff-menu-wrap">
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    className="abap-diff-btn sm"
+                    onClick={() => setExportMenuOpen((v) => !v)}
+                    title="导出变更报告或 Patch"
+                  >
+                    <span>导出</span>
+                    <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                      <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  {exportMenuOpen && (
+                    <div className="abap-diff-menu-popover">
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleExport('markdown')}
+                      >
+                        <span>变更报告</span>
+                        <span className="abap-diff-menu-hint">.md</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() => void handleExport('patch')}
+                      >
+                        <span>Unified Patch</span>
+                        <span className="abap-diff-menu-hint">.patch</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </>
             )}
           </div>
@@ -1106,6 +1386,120 @@ export function AbapDiffWorkbench() {
               )}
             </div>
           </div>
+
+          <div className="abap-diff-settings-card" style={{ gridColumn: '1 / -1' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div className="abap-diff-settings-card-title" style={{ marginBottom: 0 }}>
+                SAP 系统标识与只读保护
+              </div>
+              <button
+                type="button"
+                disabled={probingServers || settingsBusy}
+                className="abap-diff-btn sm"
+                onClick={() => void handleProbeServers()}
+                title="拉取各系统 SID 与 Client"
+              >
+                {probingServers ? '探测中…' : '探测 SID'}
+              </button>
+            </div>
+            {(() => {
+              const allServers = [...new Set([
+                ...(state?.serversDetected ?? []),
+                ...Object.keys(state?.settings?.serverProfiles ?? {}),
+              ])].sort();
+              if (allServers.length === 0) {
+                return (
+                  <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)' }}>
+                    未检测到 SAP MCP Server。
+                  </div>
+                );
+              }
+              return (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {allServers.map((srv) => {
+                    const prof = state?.settings?.serverProfiles?.[srv] ?? {};
+                    const info = state?.serverInfos?.[srv];
+                    return (
+                      <div
+                        key={srv}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          flexWrap: 'wrap',
+                          padding: '6px 10px',
+                          borderRadius: 6,
+                          border: '1px solid var(--abap-border)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 12, fontFamily: 'var(--abap-mono)' }}>{srv}</strong>
+                          {prof.envTag && (
+                            <span className={`abap-env-badge ${prof.envTag}`}>
+                              {prof.envTag.toUpperCase()}
+                            </span>
+                          )}
+                          {info?.sid && (
+                            <span className="abap-tr-pill muted">
+                              {info.sid}
+                              {info.client ? `/${info.client}` : ''}
+                              {info.user ? ` · ${info.user}` : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                          <select
+                            className="abap-diff-settings-number"
+                            style={{ width: 92 }}
+                            disabled={settingsBusy}
+                            value={prof.envTag ?? ''}
+                            onChange={(e) =>
+                              void handleSaveServerProfile(srv, {
+                                envTag: (e.target.value || undefined) as SapEnvTag | undefined,
+                              })
+                            }
+                          >
+                            <option value="">未分类</option>
+                            <option value="dev">DEV</option>
+                            <option value="qas">QAS</option>
+                            <option value="prd">PRD</option>
+                            <option value="sandbox">SANDBOX</option>
+                            <option value="custom">自定义</option>
+                          </select>
+                          <input
+                            type="text"
+                            className="abap-diff-search"
+                            style={{ width: 118, height: 24, padding: '0 8px' }}
+                            disabled={settingsBusy}
+                            placeholder="备注名"
+                            defaultValue={prof.label ?? ''}
+                            onBlur={(e) => {
+                              const nextLabel = e.target.value.trim();
+                              if (nextLabel !== (prof.label ?? '')) {
+                                void handleSaveServerProfile(srv, {
+                                  label: nextLabel || undefined,
+                                });
+                              }
+                            }}
+                          />
+                          <ToggleSwitch
+                            checked={Boolean(prof.readOnlyLock)}
+                            disabled={settingsBusy}
+                            label="只读锁"
+                            onChange={(checked) =>
+                              void handleSaveServerProfile(srv, { readOnlyLock: checked })
+                            }
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+          </div>
         </div>
       )}
 
@@ -1119,6 +1513,18 @@ export function AbapDiffWorkbench() {
           focusEventId={focusMcpEventId}
           onConsumeFocusEvent={handleConsumeFocusEvent}
           onJumpToDiff={handleJumpToDiff}
+        />
+      ) : activeTab === 'explorer' ? (
+        <SapExplorerPanel
+          servers={state?.serversDetected ?? []}
+          serverProfiles={state?.settings?.serverProfiles}
+          serverInfos={state?.serverInfos}
+          touchedObjects={effectiveSessionFiles}
+          initialTarget={explorerTarget}
+          onConsumeInitialTarget={handleConsumeExplorerTarget}
+          defaultTransport={defaultTransport}
+          onSetDefaultTransport={handleSetDefaultTransport}
+          onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
         />
       ) : (
         <div className="abap-diff-body">
@@ -1162,28 +1568,41 @@ export function AbapDiffWorkbench() {
                 )}
               </div>
 
-              {inactiveCount > 0 && (
-                <button
-                  type="button"
-                  className={`abap-diff-inactive-banner ${onlyInactive ? 'active' : ''}`}
-                  onClick={() => setOnlyInactive((v) => !v)}
-                  title="点击切换仅显示未激活的 ABAP 对象"
-                >
-                  <span>⚠ {inactiveCount} 个对象未激活</span>
-                  <span style={{ fontSize: 11 }}>{onlyInactive ? '显示全部' : '点击筛选'}</span>
-                </button>
-              )}
-
-              {qualityIssueCount > 0 && (
-                <button
-                  type="button"
-                  className={`abap-diff-quality-banner ${onlyQualityIssue ? 'active' : ''}`}
-                  onClick={() => setOnlyQualityIssue((v) => !v)}
-                  title="点击切换仅显示语法/ATC/单测存在失败、告警或已过期的对象"
-                >
-                  <span>⚑ {qualityIssueCount} 个对象存在检查风险/过期</span>
-                  <span style={{ fontSize: 11 }}>{onlyQualityIssue ? '显示全部' : '点击筛选'}</span>
-                </button>
+              {(inactiveCount > 0 || qualityIssueCount > 0) && (
+                <div className="abap-diff-filter-chips">
+                  <button
+                    type="button"
+                    className={`abap-diff-filter-chip ${!onlyInactive && !onlyQualityIssue ? 'active' : ''}`}
+                    onClick={() => {
+                      setOnlyInactive(false);
+                      setOnlyQualityIssue(false);
+                    }}
+                  >
+                    全部 {effectiveSessionFiles.length}
+                  </button>
+                  {inactiveCount > 0 && (
+                    <button
+                      type="button"
+                      className={`abap-diff-filter-chip warn ${onlyInactive ? 'active' : ''}`}
+                      onClick={() => setOnlyInactive((v) => !v)}
+                      title="仅显示未激活的 ABAP 对象"
+                    >
+                      <span className="abap-diff-dot" style={{ color: 'var(--abap-warn)' }} />
+                      <span>未激活 {inactiveCount}</span>
+                    </button>
+                  )}
+                  {qualityIssueCount > 0 && (
+                    <button
+                      type="button"
+                      className={`abap-diff-filter-chip err ${onlyQualityIssue ? 'active' : ''}`}
+                      onClick={() => setOnlyQualityIssue((v) => !v)}
+                      title="仅显示存在语法/ATC/单测风险或待重检的对象"
+                    >
+                      <span className="abap-diff-dot" style={{ color: 'var(--abap-err)' }} />
+                      <span>待处理 {qualityIssueCount}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1246,38 +1665,123 @@ export function AbapDiffWorkbench() {
                     : '当前筛选下没有匹配的 ABAP 代码修改。'}
                 </div>
               ) : (
-                groupedSessionFiles.map(([grp, files]) => (
-                  <div key={grp} className="abap-diff-group-card">
-                    <div className="abap-diff-group-header">
-                      <span>{grp}</span>
-                      <span>{files.length}</span>
+                groupedSessionFiles.map(([grp, files]) => {
+                  const isTrMode = groupMode === 'transport';
+                  const inactiveN = files.filter((f) => f.active === false).length;
+                  const driftN = files.filter((f) => f.syncStatus?.drifted === true).length;
+                  const riskN = files.filter((f) => {
+                    const q = f.quality;
+                    if (!q) return false;
+                    return [q.syntax, q.atc, q.unitTest].some(
+                      (b) => b && (b.status === 'fail' || b.status === 'error' || b.status === 'warn'),
+                    );
+                  }).length;
+                  const staleN = files.filter((f) => {
+                    const q = f.quality;
+                    if (!q) return false;
+                    return Boolean(q.syntax?.stale || q.atc?.stale || q.unitTest?.stale);
+                  }).length;
+                  const anyChecked = files.some((f) => f.quality && (f.quality.syntax || f.quality.atc || f.quality.unitTest));
+                  const isLocalOrUnassigned = isTrMode && (grp === '$TMP' || grp.includes('未指定'));
+
+                  return (
+                    <div key={grp} className="abap-diff-group-card">
+                      <div className="abap-diff-group-header" style={{ flexWrap: 'wrap', gap: 6 }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <span>{grp}</span>
+                          {groupMode === 'server' && (() => {
+                            const prof = state?.settings?.serverProfiles?.[grp];
+                            const info = state?.serverInfos?.[grp];
+                            return (
+                              <>
+                                {prof?.envTag && (
+                                  <span className={`abap-env-badge ${prof.envTag}`}>
+                                    {prof.envTag.toUpperCase()}
+                                  </span>
+                                )}
+                                {info?.sid && (
+                                  <span className="abap-tr-pill muted">
+                                    {info.sid}
+                                    {info.client ? `/${info.client}` : ''}
+                                  </span>
+                                )}
+                                {prof?.readOnlyLock && (
+                                  <span className="abap-env-badge prd">只读</span>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </span>
+                        {isTrMode && (
+                          <span className="abap-tr-gate-row">
+                            <span className={`abap-tr-pill ${inactiveN === 0 ? 'ok' : 'warn'}`}>
+                              {inactiveN === 0 ? '已激活' : `${inactiveN} 未激活`}
+                            </span>
+                            <span
+                              className={`abap-tr-pill ${
+                                riskN > 0 ? 'fail' : staleN > 0 ? 'warn' : anyChecked ? 'ok' : 'muted'
+                              }`}
+                            >
+                              {riskN > 0
+                                ? `${riskN} 风险`
+                                : staleN > 0
+                                  ? `${staleN} 待重检`
+                                  : anyChecked
+                                    ? '质检通过'
+                                    : '待检'}
+                            </span>
+                            {driftN > 0 && <span className="abap-tr-pill warn">{driftN} 线上变更</span>}
+                            {isLocalOrUnassigned && (
+                              <span className="abap-tr-pill warn" title="本地或未指定 TR，上线前需挂入传输请求">
+                                本地 $TMP
+                              </span>
+                            )}
+                          </span>
+                        )}
+                        <span>{files.length}</span>
+                      </div>
+                      {files.map((f) => {
+                        const isSel =
+                          selection?.filePath === f.filePath && selection?.turn === 'all';
+                        return (
+                          <FileRow
+                            key={f.filePath}
+                            record={f}
+                            selected={isSel}
+                            onSelect={() => setSelection({ filePath: f.filePath, turn: 'all' })}
+                          />
+                        );
+                      })}
                     </div>
-                    {files.map((f) => {
-                      const isSel =
-                        selection?.filePath === f.filePath && selection?.turn === 'all';
-                      return (
-                        <FileRow
-                          key={f.filePath}
-                          record={f}
-                          selected={isSel}
-                          onSelect={() => setSelection({ filePath: f.filePath, turn: 'all' })}
-                        />
-                      );
-                    })}
-                  </div>
-                ))
+                  );
+                })
               )}
 
               {visibleFailedCalls.length > 0 && (
                 <div className="abap-diff-failed-box">
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#ef4444', marginBottom: 4 }}>
-                    失败写入记录 ({visibleFailedCalls.length})
+                  <div className="abap-diff-failed-title">
+                    <span>写入失败</span>
+                    <span>{visibleFailedCalls.length}</span>
                   </div>
-                  {visibleFailedCalls.slice(-5).map((fc, idx) => (
-                    <div key={idx} style={{ fontSize: 11, opacity: 0.85, marginBottom: 3, lineHeight: 1.4 }}>
-                      <code>{fc.toolName}</code> {fc.objectKey}: {fc.error}
-                    </div>
-                  ))}
+                  {visibleFailedCalls.slice(-5).map((fc, idx) => {
+                    const hint = explainSapError(fc.error);
+                    const shortKey = fc.objectKey.split('/').slice(-1)[0] || fc.objectKey;
+                    return (
+                      <div key={idx} className="abap-diff-failed-item" title={`${fc.toolName} ${fc.objectKey}\n${fc.error}`}>
+                        <div className="abap-diff-failed-head">
+                          <strong>{shortKey}</strong>
+                          <span style={{ color: 'var(--abap-text-3)' }}>· {fc.toolName}</span>
+                        </div>
+                        <div className="abap-diff-failed-msg">{fc.error}</div>
+                        {hint && (
+                          <div className="abap-sap-hint-inline">
+                            <strong>{hint.title}</strong>
+                            <span>{hint.advice}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1292,7 +1796,9 @@ export function AbapDiffWorkbench() {
               loading={diffLoading}
               error={diffError}
               onReconcileFile={(fp) => handleReconcile(fp)}
+              onQualityCheckFile={(fp) => handleQualityCheck(['syntax', 'atc', 'unitTest'], fp)}
               onInspectMcpEvent={handleInspectMcpEvent}
+              onOpenInExplorer={(ref) => handleOpenInExplorer(ref, selectedRecord.serverName)}
             />
           ) : (
             <div className="abap-diff-empty">
@@ -1304,19 +1810,19 @@ export function AbapDiffWorkbench() {
                   <path d="M4 5.75v4.5M12 7.75c0 2.5-2.5 2.75-8 2.75" />
                 </svg>
               </div>
-              <div style={{ fontSize: 15, fontWeight: 600 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--abap-text)' }}>
                 {state?.recording
-                  ? 'ABAP 变更追踪运行中'
+                  ? '追踪运行中'
                   : state?.settings?.autoStart
-                    ? 'ABAP 自动追踪已就绪'
-                    : '准备好追踪 AI 对 SAP ABAP 的修改'}
+                    ? '自动追踪已就绪'
+                    : '未启动追踪'}
               </div>
-              <div style={{ maxWidth: 460, lineHeight: 1.65, fontSize: 12.5 }}>
+              <div style={{ maxWidth: 380, lineHeight: 1.6, fontSize: 12 }}>
                 {state?.recording
-                  ? '插件正在只读监听所有 abap-adt* / SAP MCP 写操作。每当 AI 修改、创建、删除或激活 ABAP 对象时，会自动拉取 SAP 基线并生成本地 Git Diff。'
+                  ? '等待 AI 修改或激活 ABAP 对象，变更将自动生成 Diff。'
                   : state?.settings?.autoStart
-                    ? '当前已启用「写入 ABAP 时自动开启追踪」。只要 AI 开始执行 ABAP 修改、创建或删除工具，插件会自动创建追踪会话并记录完整对比。'
-                    : '点击右上角「启动追踪」开始录制，随时查看每一轮对话与每个对象的精确 Diff；切换到「MCP 行为监控」可实时查看 AI 调用了哪些工具与调用目的。'}
+                    ? '检测到 ABAP MCP 写操作时将自动开始记录。'
+                    : '点击右上角「启动追踪」开始记录代码变更。'}
               </div>
               {!state?.recording && (
                 <button
@@ -1324,7 +1830,7 @@ export function AbapDiffWorkbench() {
                   className="abap-diff-btn primary"
                   onClick={() => void handleToggleTracking()}
                 >
-                  立即启动追踪
+                  启动追踪
                 </button>
               )}
             </div>
@@ -1336,20 +1842,31 @@ export function AbapDiffWorkbench() {
       <div className="abap-diff-footer-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, overflow: 'hidden' }}>
           <span style={{ whiteSpace: 'nowrap' }}>
-            已识别 MCP:{' '}
+            MCP:{' '}
             {state?.serversDetected?.length
               ? state.serversDetected.join(', ')
-              : '等待 abap-adt 工具注册'}
+              : '未连接'}
           </span>
         </div>
         {state?.repoPath && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 360 }}>
-              本地影子 Git: <code>{state.repoPath}</code>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <span
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                maxWidth: 320,
+                fontFamily: 'var(--abap-mono)',
+                fontSize: 10.5,
+              }}
+              title={state.repoPath}
+            >
+              {state.repoPath}
             </span>
             <button
               type="button"
-              className="abap-diff-btn sm"
+              className="abap-diff-btn sm ghost"
+              style={{ height: 20, padding: '0 6px', fontSize: 10.5 }}
               onClick={() => {
                 void navigator.clipboard?.writeText(state.repoPath).then(() => {
                   setCopiedRepo(true);
@@ -1357,7 +1874,7 @@ export function AbapDiffWorkbench() {
                 });
               }}
             >
-              {copiedRepo ? '✓ 已复制' : '复制路径'}
+              {copiedRepo ? '已复制' : '复制'}
             </button>
           </div>
         )}

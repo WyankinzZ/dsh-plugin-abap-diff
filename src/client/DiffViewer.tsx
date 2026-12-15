@@ -3,17 +3,25 @@ import type {
   DiffDetailResponse,
   QualityCheckBadge,
   QualityCheckKind,
+  SapObjectRef,
   TouchedObjectRecord,
 } from '../shared/types.ts';
+import { CodeOutlineBar } from './CodeOutlineBar.tsx';
 import {
   buildRawDiffLines,
   buildSplitRowsFromRaw,
   buildUnifiedRowsFromRaw,
   detectDiffLanguage,
+  extractCodeOutline,
   mergeTokensWithHighlights,
   type DiffLanguage,
   type InlineSpan,
 } from './diff-engine.ts';
+import { ObjectHistoryDrawer } from './ObjectHistoryDrawer.tsx';
+import {
+  buildAddUnitTestsPrompt,
+  buildFixQualityPrompt,
+} from './prompt-templates.ts';
 
 import { abapDiffApi } from './api.ts';
 
@@ -24,18 +32,23 @@ interface DiffViewerProps {
   loading: boolean;
   error: string | null;
   onReconcileFile?: (filePath: string) => Promise<void>;
+  onQualityCheckFile?: (filePath: string) => Promise<void>;
   onInspectMcpEvent?: (mcpEventId: string) => void;
+  onOpenInExplorer?: (ref: SapObjectRef) => void;
 }
+
+type ViewerMode = 'split' | 'unified' | 'source';
 
 const VIEW_MODE_KEY = 'abap-diff:view-mode';
 const WRAP_LINES_KEY = 'abap-diff:wrap-lines';
 const INITIAL_RENDER_LIMIT = 400;
 const RENDER_CHUNK_STEP = 400;
 
-function readViewModePref(): 'split' | 'unified' {
+function readViewModePref(): ViewerMode {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      return window.localStorage.getItem(VIEW_MODE_KEY) === 'unified' ? 'unified' : 'split';
+      const saved = window.localStorage.getItem(VIEW_MODE_KEY);
+      if (saved === 'unified' || saved === 'source' || saved === 'split') return saved;
     }
   } catch {
     // ignore storage errors
@@ -132,9 +145,11 @@ export function DiffViewer({
   loading,
   error,
   onReconcileFile,
+  onQualityCheckFile,
   onInspectMcpEvent,
+  onOpenInExplorer,
 }: DiffViewerProps) {
-  const [viewMode, setViewMode] = useState<'split' | 'unified'>(readViewModePref);
+  const [viewMode, setViewMode] = useState<ViewerMode>(readViewModePref);
   const [wrapLines, setWrapLines] = useState<boolean>(readWrapLinesPref);
   const [showAll, setShowAll] = useState(false);
   const [expandedGapIds, setExpandedGapIds] = useState<Set<string>>(() => new Set());
@@ -149,42 +164,132 @@ export function DiffViewer({
   const [liveDriftLoading, setLiveDriftLoading] = useState(false);
   const [liveDriftError, setLiveDriftError] = useState<string | null>(null);
   const [reconcilingFile, setReconcilingFile] = useState(false);
+  const [checkingQuality, setCheckingQuality] = useState(false);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyPair, setHistoryPair] = useState<{ from: string; to: string; label: string } | null>(null);
+  const [historyDiff, setHistoryDiff] = useState<DiffDetailResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [impactOpen, setImpactOpen] = useState(false);
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactError, setImpactError] = useState<string | null>(null);
+  const [impactData, setImpactData] = useState<{
+    references: SapObjectRef[];
+    rawText: string;
+    toolUsed: string;
+  } | null>(null);
+  const [highlightedLineNo, setHighlightedLineNo] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
+  const impactMenuRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollHunkRef = useRef<number | null>(null);
+  const pendingScrollLineRef = useRef<number | null>(null);
   const language = useMemo(() => detectDiffLanguage(record.filePath), [record.filePath]);
 
   useEffect(() => {
-    if (!copyMenuOpen) return;
+    if (!copyMenuOpen && !impactOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (copyMenuRef.current && !copyMenuRef.current.contains(e.target as Node)) {
+      if (copyMenuOpen && copyMenuRef.current && !copyMenuRef.current.contains(e.target as Node)) {
         setCopyMenuOpen(false);
+      }
+      if (impactOpen && impactMenuRef.current && !impactMenuRef.current.contains(e.target as Node)) {
+        setImpactOpen(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
     return () => document.removeEventListener('mousedown', onPointerDown);
-  }, [copyMenuOpen]);
+  }, [copyMenuOpen, impactOpen]);
 
-  const activeDiff = liveDriftMode ? liveDriftDiff : diff;
-  const activeLoading = liveDriftMode ? liveDriftLoading : loading;
-  const activeError = liveDriftMode ? liveDriftError : error;
+  const activeDiff = liveDriftMode ? liveDriftDiff : historyPair ? historyDiff : diff;
+  const activeLoading = liveDriftMode
+    ? liveDriftLoading
+    : historyPair
+      ? historyLoading
+      : loading;
+  const activeError = liveDriftMode ? liveDriftError : historyPair ? historyError : error;
 
-  const diffIdentity = `${record.filePath}:${liveDriftMode ? 'live' : 'session'}:${activeDiff?.baseCommit ?? ''}:${activeDiff?.headCommit ?? ''}`;
+  const diffIdentity = `${record.filePath}:${liveDriftMode ? 'live' : historyPair ? `hist-${historyPair.from}-${historyPair.to}` : 'session'}:${activeDiff?.baseCommit ?? ''}:${activeDiff?.headCommit ?? ''}`;
   useEffect(() => {
     setExpandedGapIds(new Set());
     setRenderLimit(INITIAL_RENDER_LIMIT);
     setActiveHunk(0);
     setActiveFindIdx(0);
+    setHighlightedLineNo(null);
     pendingScrollHunkRef.current = null;
+    pendingScrollLineRef.current = null;
   }, [diffIdentity]);
 
   useEffect(() => {
     setLiveDriftMode(false);
     setLiveDriftDiff(null);
     setLiveDriftError(null);
+    setHistoryOpen(false);
+    setHistoryPair(null);
+    setHistoryDiff(null);
+    setHistoryError(null);
+    setImpactOpen(false);
+    setImpactData(null);
+    setImpactError(null);
   }, [sessionId, record.filePath]);
+
+  const handleSelectHistoryPair = async (fromCommit: string, toCommit: string, label: string) => {
+    setLiveDriftMode(false);
+    setHistoryPair({ from: fromCommit, to: toCommit, label });
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const res = await abapDiffApi.getHistoryDiff(record.filePath, fromCommit, toCommit);
+      setHistoryDiff(res.diff);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleClearHistoryDiff = () => {
+    setHistoryPair(null);
+    setHistoryDiff(null);
+    setHistoryError(null);
+  };
+
+  const handleToggleImpact = async () => {
+    if (impactOpen) {
+      setImpactOpen(false);
+      return;
+    }
+    setImpactOpen(true);
+    if (impactData || impactLoading) return;
+    setImpactLoading(true);
+    setImpactError(null);
+    try {
+      const parentMatch = /^[^/]+\/FUGR\/([^/]+)\/[^/]+\.func\.abap$/i.exec(record.filePath);
+      const res = await abapDiffApi.getObjectImpact({
+        serverName: record.serverName,
+        objectType: record.objectType,
+        objectName: record.objectName,
+        objectUrl: record.objectUrl,
+        parent: parentMatch ? decodeURIComponent(parentMatch[1]) : undefined,
+      });
+      setImpactData(res);
+    } catch (err) {
+      setImpactError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImpactLoading(false);
+    }
+  };
+
+  const handleQualitySingle = async () => {
+    if (!onQualityCheckFile || checkingQuality) return;
+    setCheckingQuality(true);
+    try {
+      await onQualityCheckFile(record.filePath);
+    } finally {
+      setCheckingQuality(false);
+    }
+  };
 
   const toggleLiveDrift = async () => {
     if (liveDriftMode) {
@@ -219,7 +324,7 @@ export function DiffViewer({
     }
   };
 
-  const changeViewMode = (mode: 'split' | 'unified') => {
+  const changeViewMode = (mode: ViewerMode) => {
     setViewMode(mode);
     setActiveFindIdx(0);
     try {
@@ -250,6 +355,28 @@ export function DiffViewer({
     return buildRawDiffLines(activeDiff.beforeText, activeDiff.afterText);
   }, [activeDiff]);
 
+  const isDeletedSourceFallback = Boolean(activeDiff?.changeKind === 'D' && !liveDriftMode);
+  const pureSourceText = useMemo(() => {
+    if (!activeDiff) return '';
+    return isDeletedSourceFallback ? activeDiff.beforeText : activeDiff.afterText;
+  }, [activeDiff, isDeletedSourceFallback]);
+
+  const sourceLines = useMemo(() => {
+    if (!pureSourceText) return [];
+    const normalized = pureSourceText.replace(/\r\n/g, '\n');
+    const arr = normalized.split('\n');
+    if (arr.length > 0 && arr[arr.length - 1] === '') arr.pop();
+    return arr;
+  }, [pureSourceText]);
+
+  const outlineItems = useMemo(() => {
+    if (!pureSourceText) return [];
+    return extractCodeOutline(
+      pureSourceText,
+      viewMode === 'source' || isDeletedSourceFallback ? undefined : rawLines,
+    );
+  }, [pureSourceText, viewMode, isDeletedSourceFallback, rawLines]);
+
   const splitRows = useMemo(() => {
     if (!activeDiff || viewMode !== 'split') return [];
     return buildSplitRowsFromRaw(rawLines, {
@@ -268,11 +395,16 @@ export function DiffViewer({
     });
   }, [activeDiff, viewMode, rawLines, showAll, expandedGapIds]);
 
-  const activeRows = viewMode === 'split' ? splitRows : unifiedRows;
+  const activeRowsCount =
+    viewMode === 'source'
+      ? sourceLines.length
+      : viewMode === 'split'
+        ? splitRows.length
+        : unifiedRows.length;
   const searchQueryLower = findOpen ? findQuery.trim().toLowerCase() : '';
 
   // If searching in a huge file, auto-expand render window so matches aren't hidden
-  const effectiveLimit = searchQueryLower ? activeRows.length : renderLimit;
+  const effectiveLimit = searchQueryLower ? activeRowsCount : renderLimit;
   const visibleSplitRows = useMemo(
     () => splitRows.slice(0, effectiveLimit),
     [splitRows, effectiveLimit],
@@ -281,15 +413,21 @@ export function DiffViewer({
     () => unifiedRows.slice(0, effectiveLimit),
     [unifiedRows, effectiveLimit],
   );
-  const hiddenRowCount = Math.max(0, activeRows.length - effectiveLimit);
+  const visibleSourceLines = useMemo(
+    () => sourceLines.slice(0, effectiveLimit),
+    [sourceLines, effectiveLimit],
+  );
+  const hiddenRowCount = Math.max(0, activeRowsCount - effectiveLimit);
 
   const totalHunks = useMemo(() => {
+    if (viewMode === 'source') return 0;
+    const rows = viewMode === 'split' ? splitRows : unifiedRows;
     let maxHunk = 0;
-    for (const row of activeRows) {
+    for (const row of rows) {
       if (row.hunkStart && row.hunkStart > maxHunk) maxHunk = row.hunkStart;
     }
     return maxHunk;
-  }, [activeRows]);
+  }, [viewMode, splitRows, unifiedRows]);
 
   const expandGap = (gapId?: string) => {
     if (!gapId) {
@@ -303,8 +441,71 @@ export function DiffViewer({
     });
   };
 
+  const jumpToLine = (lineNo: number) => {
+    setHighlightedLineNo(lineNo);
+    pendingScrollLineRef.current = lineNo;
+    if (viewMode !== 'source' && !showAll) {
+      setShowAll(true);
+    }
+    if (viewMode === 'source') {
+      if (lineNo > effectiveLimit) setRenderLimit(lineNo + 120);
+    } else if (viewMode === 'split') {
+      const idx = splitRows.findIndex(
+        (r) => r.kind === 'row' && (r.rightLineNo === lineNo || r.leftLineNo === lineNo),
+      );
+      if (idx >= effectiveLimit) setRenderLimit(idx + 120);
+      else if (idx === -1 && lineNo > effectiveLimit) setRenderLimit(lineNo + 120);
+    } else {
+      const idx = unifiedRows.findIndex(
+        (r) => r.kind !== 'gap' && (r.newLineNo === lineNo || r.oldLineNo === lineNo),
+      );
+      if (idx >= effectiveLimit) setRenderLimit(idx + 120);
+      else if (idx === -1 && lineNo > effectiveLimit) setRenderLimit(lineNo + 120);
+    }
+  };
+
+  useEffect(() => {
+    const targetLine = pendingScrollLineRef.current;
+    if (targetLine === null) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const el = container.querySelector(`[data-line-no="${targetLine}"]`);
+    if (el && typeof (el as HTMLElement).scrollIntoView === 'function') {
+      pendingScrollLineRef.current = null;
+      (el as HTMLElement).scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const timer = setTimeout(() => {
+        setHighlightedLineNo((cur) => (cur === targetLine ? null : cur));
+      }, 1300);
+      return () => clearTimeout(timer);
+    }
+    if (viewMode === 'split' && showAll) {
+      const idx = splitRows.findIndex(
+        (r) => r.kind === 'row' && (r.rightLineNo === targetLine || r.leftLineNo === targetLine),
+      );
+      if (idx >= renderLimit) setRenderLimit(idx + 120);
+    } else if (viewMode === 'unified' && showAll) {
+      const idx = unifiedRows.findIndex(
+        (r) => r.kind !== 'gap' && (r.newLineNo === targetLine || r.oldLineNo === targetLine),
+      );
+      if (idx >= renderLimit) setRenderLimit(idx + 120);
+    } else if (viewMode === 'source' && targetLine > renderLimit) {
+      setRenderLimit(targetLine + 120);
+    }
+  }, [
+    visibleSplitRows,
+    visibleUnifiedRows,
+    visibleSourceLines,
+    splitRows,
+    unifiedRows,
+    viewMode,
+    renderLimit,
+    showAll,
+    highlightedLineNo,
+  ]);
+
   const jumpToHunk = (direction: -1 | 1) => {
     if (totalHunks === 0) return;
+    const activeRows = viewMode === 'split' ? splitRows : unifiedRows;
     const next =
       activeHunk === 0
         ? direction > 0
@@ -344,7 +545,11 @@ export function DiffViewer({
   const findHitsCount = useMemo(() => {
     if (!searchQueryLower) return 0;
     let count = 0;
-    if (viewMode === 'split') {
+    if (viewMode === 'source') {
+      for (const line of visibleSourceLines) {
+        if (line.toLowerCase().includes(searchQueryLower)) count++;
+      }
+    } else if (viewMode === 'split') {
       for (const r of visibleSplitRows) {
         if (r.kind === 'gap') continue;
         if (r.leftText.toLowerCase().includes(searchQueryLower)) count++;
@@ -357,7 +562,7 @@ export function DiffViewer({
       }
     }
     return count;
-  }, [searchQueryLower, viewMode, visibleSplitRows, visibleUnifiedRows]);
+  }, [searchQueryLower, viewMode, visibleSplitRows, visibleUnifiedRows, visibleSourceLines]);
 
   useEffect(() => {
     const container = scrollRef.current;
@@ -367,7 +572,7 @@ export function DiffViewer({
       if (i === activeFindIdx) m.classList.add('active');
       else m.classList.remove('active');
     });
-  }, [activeFindIdx, searchQueryLower, visibleSplitRows, visibleUnifiedRows]);
+  }, [activeFindIdx, searchQueryLower, visibleSplitRows, visibleUnifiedRows, visibleSourceLines]);
 
   const jumpToFindHit = (direction: -1 | 1) => {
     const container = scrollRef.current;
@@ -427,13 +632,13 @@ export function DiffViewer({
           </span>
           <span className="abap-diff-meta-pill">{record.serverName}</span>
           {record.active === true && (
-            <span className="abap-diff-meta-pill active-ok">● 已激活</span>
+            <span className="abap-diff-meta-pill active-ok">已激活</span>
           )}
           {record.active === false && (
-            <span className="abap-diff-meta-pill active-warn">⚠ 未激活</span>
+            <span className="abap-diff-meta-pill active-warn">未激活</span>
           )}
           {record.transport && (
-            <span className="abap-diff-meta-pill">TR: {record.transport}</span>
+            <span className="abap-diff-meta-pill">{record.transport}</span>
           )}
           {record.externalPreEdit && (
             <span
@@ -448,15 +653,15 @@ export function DiffViewer({
               className="abap-diff-meta-pill drift"
               title={`上次校验: ${record.syncStatus.checkedAt}，SAP 线上源码与 AI 终版存在差异`}
             >
-              ⚠ SAP 线上已变 (+{record.syncStatus.driftAdditions ?? 0}/-{record.syncStatus.driftDeletions ?? 0})
+              线上已变 (+{record.syncStatus.driftAdditions ?? 0}/-{record.syncStatus.driftDeletions ?? 0})
             </span>
           )}
           {record.syncStatus?.drifted === false && (
             <span
               className="abap-diff-meta-pill active-ok"
-              title={`上次校验: ${record.syncStatus.checkedAt}，与 SAP 线上版本完全一致`}
+              title={`上次校验: ${record.syncStatus.checkedAt}，与 SAP 线上版本一致`}
             >
-              ✓ 与线上一致
+              与线上一致
             </span>
           )}
           {(
@@ -582,6 +787,87 @@ export function DiffViewer({
             >
               行内
             </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${viewMode === 'source' ? 'active' : ''}`}
+              onClick={() => changeViewMode('source')}
+              title="纯净查看最新源码"
+            >
+              源码
+            </button>
+          </div>
+
+          <div className="abap-diff-pill-group">
+            <button
+              type="button"
+              className={`abap-diff-group-btn ${historyOpen ? 'active' : ''}`}
+              onClick={() => setHistoryOpen((v) => !v)}
+              title="查看该对象的跨会话版本变更编年史与历史对比"
+            >
+              历史
+            </button>
+            {sessionId && record.changeKind !== 'D' && onQualityCheckFile && (
+              <button
+                type="button"
+                disabled={checkingQuality}
+                className="abap-diff-group-btn"
+                onClick={() => void handleQualitySingle()}
+                title="原地只读重跑 Syntax / ATC / ABAP Unit 检查"
+              >
+                {checkingQuality ? '重检中…' : '重检'}
+              </button>
+            )}
+            <div ref={impactMenuRef} className="abap-diff-menu-wrap">
+              <button
+                type="button"
+                className={`abap-diff-group-btn ${impactOpen ? 'active' : ''}`}
+                onClick={() => void handleToggleImpact()}
+                title="只读查询 SAP Where-Used / CDS 依赖影响面"
+              >
+                影响面
+              </button>
+              {impactOpen && (
+                <div className="abap-diff-menu-popover" style={{ minWidth: 270, maxWidth: 360, padding: 8 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 6, display: 'flex', justifyContent: 'space-between' }}>
+                    <span>影响面与依赖 ({impactData?.references.length ?? 0})</span>
+                    {impactData?.toolUsed && (
+                      <span style={{ opacity: 0.6, fontWeight: 400 }}>{impactData.toolUsed}</span>
+                    )}
+                  </div>
+                  {impactLoading ? (
+                    <div style={{ fontSize: 12, opacity: 0.72, padding: '6px 2px' }}>正在查询 SAP 引用关系…</div>
+                  ) : impactError ? (
+                    <div style={{ fontSize: 12, color: '#ef4444', padding: '4px 2px' }}>{impactError}</div>
+                  ) : !impactData || impactData.references.length === 0 ? (
+                    <div style={{ fontSize: 12, opacity: 0.72, padding: '4px 2px' }}>
+                      {impactData?.rawText?.trim() ? impactData.rawText.slice(0, 240) : '未检索到外部引用对象。'}
+                    </div>
+                  ) : (
+                    <div style={{ maxHeight: 240, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {impactData.references.map((r, i) => (
+                        <button
+                          key={`${r.objectType}:${r.objectName}:${i}`}
+                          type="button"
+                          className="abap-diff-menu-item"
+                          onClick={() => {
+                            onOpenInExplorer?.(r);
+                            setImpactOpen(false);
+                          }}
+                          title="在「SAP 速查」中打开查看源码"
+                        >
+                          <span style={{ fontFamily: 'ui-monospace, monospace', fontWeight: 600 }}>
+                            {r.objectType} {r.objectName}
+                          </span>
+                          <span className="abap-diff-menu-hint">
+                            {r.description ? r.description.slice(0, 22) : r.packageName || '查看'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="abap-diff-pill-group">
@@ -593,18 +879,20 @@ export function DiffViewer({
             >
               {wrapLines ? '折行' : '不折行'}
             </button>
-            <button
-              type="button"
-              className={`abap-diff-group-btn ${showAll ? 'active' : ''}`}
-              onClick={() => {
-                setShowAll((v) => !v);
-                setExpandedGapIds(new Set());
-                setRenderLimit(INITIAL_RENDER_LIMIT);
-              }}
-              title={showAll ? '切换回仅显示变更附近上下文' : '展开全部未修改上下文代码'}
-            >
-              {showAll ? '仅变更' : '全览'}
-            </button>
+            {viewMode !== 'source' && (
+              <button
+                type="button"
+                className={`abap-diff-group-btn ${showAll ? 'active' : ''}`}
+                onClick={() => {
+                  setShowAll((v) => !v);
+                  setExpandedGapIds(new Set());
+                  setRenderLimit(INITIAL_RENDER_LIMIT);
+                }}
+                title={showAll ? '切换回仅显示变更附近上下文' : '展开全部未修改上下文代码'}
+              >
+                {showAll ? '仅变更' : '全览'}
+              </button>
+            )}
             <button
               type="button"
               className={`abap-diff-group-btn ${findOpen ? 'active' : ''}`}
@@ -633,7 +921,7 @@ export function DiffViewer({
                   copiedLabel && copiedLabel !== 'review' ? 'copied' : ''
                 }`}
                 onClick={() => setCopyMenuOpen((v) => !v)}
-                title="复制旧源码、新源码或 Unified Patch"
+                title="复制旧源码、新源码、Patch 或质量修复指令"
               >
                 <span>
                   {copiedLabel === 'before'
@@ -642,7 +930,11 @@ export function DiffViewer({
                       ? '✓ 新源码'
                       : copiedLabel === 'patch'
                         ? '✓ Patch'
-                        : '复制'}
+                        : copiedLabel === 'unit'
+                          ? '✓ 单测指令'
+                          : copiedLabel === 'fix'
+                            ? '✓ 修复指令'
+                            : '复制'}
                 </span>
                 <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
                   <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
@@ -689,6 +981,37 @@ export function DiffViewer({
                       <span className="abap-diff-menu-hint">.patch</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="abap-diff-menu-item"
+                    onClick={() => {
+                      const changedMethods = outlineItems
+                        .filter((it) => it.additions > 0 || it.deletions > 0)
+                        .map((it) => it.label);
+                      copyText(
+                        buildAddUnitTestsPrompt([record], {
+                          methodNames: changedMethods,
+                          unifiedPatch: activeDiff?.unifiedPatch,
+                        }),
+                        'unit',
+                      );
+                      setCopyMenuOpen(false);
+                    }}
+                  >
+                    <span>补写单测指令</span>
+                    <span className="abap-diff-menu-hint">Prompt</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="abap-diff-menu-item"
+                    onClick={() => {
+                      copyText(buildFixQualityPrompt([record]), 'fix');
+                      setCopyMenuOpen(false);
+                    }}
+                  >
+                    <span>修复质检指令</span>
+                    <span className="abap-diff-menu-hint">Prompt</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -709,6 +1032,45 @@ export function DiffViewer({
           )}
         </div>
       </div>
+
+      {historyOpen && (
+        <ObjectHistoryDrawer
+          filePath={record.filePath}
+          activePair={historyPair ? { from: historyPair.from, to: historyPair.to } : null}
+          onSelectDiffPair={(from, to, label) => void handleSelectHistoryPair(from, to, label)}
+          onClearHistoryDiff={handleClearHistoryDiff}
+          onClose={() => setHistoryOpen(false)}
+        />
+      )}
+
+      {historyPair && (
+        <div
+          className="abap-diff-findbar"
+          style={{
+            justifyContent: 'space-between',
+          }}
+        >
+          <span style={{ color: 'var(--abap-accent)', fontWeight: 500 }}>
+            历史对比 · {historyPair.label}
+          </span>
+          <button
+            type="button"
+            className="abap-diff-btn sm"
+            onClick={handleClearHistoryDiff}
+          >
+            返回当前
+          </button>
+        </div>
+      )}
+
+      {outlineItems.length > 0 && (
+        <CodeOutlineBar
+          items={outlineItems}
+          isDiffMode={viewMode !== 'source'}
+          highlightedLineNo={highlightedLineNo}
+          onJumpToLine={jumpToLine}
+        />
+      )}
 
       {findOpen && (
         <div className="abap-diff-findbar">
@@ -779,13 +1141,12 @@ export function DiffViewer({
           <div
             className="abap-diff-findbar"
             style={{
-              background: 'rgba(16, 185, 129, 0.08)',
-              borderColor: 'rgba(16, 185, 129, 0.25)',
-              color: '#047857',
               justifyContent: 'space-between',
             }}
           >
-            <span>✓ 与 SAP 线上源码完全一致，无外部修改</span>
+            <span style={{ color: 'var(--abap-ok)', fontWeight: 500 }}>
+              与 SAP 线上版本一致，无外部差异
+            </span>
             <button
               type="button"
               className="abap-diff-btn sm"
@@ -795,6 +1156,33 @@ export function DiffViewer({
             </button>
           </div>
         )}
+
+      {viewMode === 'source' && activeDiff && !activeLoading && !activeError && (
+        <div
+          className="abap-diff-findbar"
+          style={{ justifyContent: 'space-between' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className={`abap-diff-meta-pill ${liveDriftMode ? 'active-ok' : ''}`}>
+              {liveDriftMode ? 'SAP 线上最新' : '本地追踪版'}
+            </span>
+            {isDeletedSourceFallback && (
+              <span style={{ fontSize: 11.5, color: 'var(--abap-warn)', fontWeight: 500 }}>
+                对象已删除，当前展示删除前源码
+              </span>
+            )}
+          </div>
+          {sessionId && record.changeKind !== 'D' && (
+            <button
+              type="button"
+              className={`abap-diff-btn sm ${liveDriftMode ? 'active' : ''}`}
+              onClick={() => void toggleLiveDrift()}
+            >
+              {liveDriftMode ? '切回本地版' : '同步 SAP 最新'}
+            </button>
+          )}
+        </div>
+      )}
 
       {activeLoading && !activeDiff ? (
         <div className="abap-diff-empty">
@@ -806,6 +1194,73 @@ export function DiffViewer({
         </div>
       ) : !activeDiff ? (
         <div className="abap-diff-empty">未找到变更内容。</div>
+      ) : viewMode === 'source' ? (
+        <div
+          ref={scrollRef}
+          className={`abap-diff-code-scroll ${wrapLines ? 'wrap-on' : 'wrap-off'}`}
+        >
+          <table className={`abap-diff-table ${wrapLines ? 'wrap-on' : 'wrap-off'}`}>
+            <colgroup>
+              <col style={{ width: 54 }} />
+              <col />
+            </colgroup>
+            <thead>
+              <tr className="abap-diff-colhead">
+                <th style={{ textAlign: 'center' }}>行号</th>
+                <th>
+                  {liveDriftMode
+                    ? `${record.objectType} ${record.objectName} · SAP 实时最新源码`
+                    : `${record.objectType} ${record.objectName} · 纯净源码视图`}
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleSourceLines.map((line, idx) => {
+                const lineNo = idx + 1;
+                const isFlashed = highlightedLineNo === lineNo;
+                return (
+                  <tr
+                    key={lineNo}
+                    data-line-no={lineNo}
+                    className={isFlashed ? 'abap-diff-line-flash' : undefined}
+                  >
+                    <td className="abap-diff-ln">{lineNo}</td>
+                    <td className="abap-diff-code-cell">
+                      <AbapHighlightedText
+                        text={line}
+                        sideKind="context"
+                        searchQueryLower={searchQueryLower}
+                        language={language}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+
+          {hiddenRowCount > 0 && (
+            <div className="abap-diff-chunk-bar">
+              <span>
+                已渲染前 {effectiveLimit} 行，还有 {hiddenRowCount} 行未渲染（大文件性能优化）
+              </span>
+              <button
+                type="button"
+                className="abap-diff-btn sm"
+                onClick={() => setRenderLimit((n) => n + RENDER_CHUNK_STEP)}
+              >
+                再加载 {Math.min(RENDER_CHUNK_STEP, hiddenRowCount)} 行
+              </button>
+              <button
+                type="button"
+                className="abap-diff-btn sm"
+                onClick={() => setRenderLimit(activeRowsCount)}
+              >
+                全部渲染
+              </button>
+            </div>
+          )}
+        </div>
       ) : viewMode === 'split' ? (
         <div
           ref={scrollRef}
@@ -864,8 +1319,16 @@ export function DiffViewer({
                       ? 'abap-diff-line-empty'
                       : '';
 
+                const targetLn = row.rightLineNo ?? row.leftLineNo ?? undefined;
+                const isFlashed = Boolean(targetLn && highlightedLineNo === targetLn);
+
                 return (
-                  <tr key={idx} data-hunk={row.hunkStart ?? undefined}>
+                  <tr
+                    key={idx}
+                    data-hunk={row.hunkStart ?? undefined}
+                    data-line-no={targetLn}
+                    className={isFlashed ? 'abap-diff-line-flash' : undefined}
+                  >
                     <td className={`abap-diff-ln ${leftCls}`}>{row.leftLineNo ?? ''}</td>
                     <td className={`abap-diff-code-cell abap-diff-split-divider ${leftCls}`}>
                       {row.leftKind === 'empty' ? (
@@ -915,7 +1378,7 @@ export function DiffViewer({
               <button
                 type="button"
                 className="abap-diff-btn sm"
-                onClick={() => setRenderLimit(activeRows.length)}
+                onClick={() => setRenderLimit(activeRowsCount)}
               >
                 全部渲染
               </button>
@@ -973,8 +1436,16 @@ export function DiffViewer({
                       : '';
                 const sign = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
 
+                const targetLn = row.newLineNo ?? row.oldLineNo ?? undefined;
+                const isFlashed = Boolean(targetLn && highlightedLineNo === targetLn);
+
                 return (
-                  <tr key={idx} className={rowCls} data-hunk={row.hunkStart ?? undefined}>
+                  <tr
+                    key={idx}
+                    className={`${rowCls}${isFlashed ? ' abap-diff-line-flash' : ''}`}
+                    data-hunk={row.hunkStart ?? undefined}
+                    data-line-no={targetLn}
+                  >
                     <td className={`abap-diff-ln ${rowCls}`}>{row.oldLineNo ?? ''}</td>
                     <td className={`abap-diff-ln ${rowCls}`}>{row.newLineNo ?? ''}</td>
                     <td className="abap-diff-sign">{sign}</td>
@@ -1008,7 +1479,7 @@ export function DiffViewer({
               <button
                 type="button"
                 className="abap-diff-btn sm"
-                onClick={() => setRenderLimit(activeRows.length)}
+                onClick={() => setRenderLimit(activeRowsCount)}
               >
                 全部渲染
               </button>

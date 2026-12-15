@@ -8,10 +8,17 @@
 
 ## 核心特性
 
+- **代码大纲与纯净源码阅读（v0.3.2 新增）**：`DiffViewer` 新增「最新源码」纯代码阅读视图；自动解析 `CLASS / METHOD / FORM / FUNCTION / SECTION / DEFINE` 大纲并统计各块增删行数，点击 1.3s 高亮闪烁定位。
+- **本地影子 Git 版本编年史（v0.3.2 新增）**：支持打开任意对象的完整本地 Git 提交历史（`基线` / `AI 修改` / `人工外部`），支持任意两个历史提交 A↔B 跨版本 Diff 对比。
+- **主动一键质检与影响面洞察（v0.3.2 新增）**：工作台支持「一键质检（全套 / 仅语法 / 仅 ATC / 仅单测）」、单文件「重检」以及 `/abap-diff check [syntax|atc|ut]` 命令（同时兼容进行中与已关闭会话）；Diff 头部支持一键「影响面」只读检索引用方/CDS 依赖并直达源码查看。
+- **TR 交付门禁红绿灯与快捷指令模板（v0.3.2 新增）**：按 TR 分组自动展示激活/质检/漂移/本地 `$TMP` 交付红绿灯徽标；内置「批量激活 / 修复质量 / 补写单测 / 生成 TS 变更清单」快捷提示词一键复制。
+- **SAP 速查工作台（v0.3.2 新增）**：全新独立标签页整合四大只读看板——**对象源码**（`SearchObject` + 类 Include 切换 + `TABL` 前 20 行数据预览 + 最近查看/AI 接触）、**我的 TR**（含设为默认 TR）、**ST22 Dump 雷达**（含 AI 排查提示词）与**全局未激活对象清单**。
+- **多系统环境标识与只读保护锁（v0.3.2 新增）**：设置抽屉支持为各 SAP MCP Server 探测 SID/Client、打标 `DEV / QAS / PRD` 环境徽章并开启**只读保护锁**（命中写/激活/高危调用时直接在拦截层阻断并记录原因，绝不透传 SAP）。
+- **实时耗时指示、智能报错解读与读流折叠（v0.3.2 新增）**：顶部快捷胶囊实时展示正在执行的 MCP 工具与秒级耗时；失败记录与 MCP 日志自动匹配 SM12 锁冲突/缺失 TR/SU53 权限/412 ETag/ST22 等中文排障建议；瀑布流自动折叠连续成功只读探索。
 - **AI MCP 行为实时监控（v0.3.0 新增）**：独立监听所有 `mcp__*__*` 工具调用（涵盖 `abap-adt*` 与外部 MCP 服务），自动解析调用意图与目的（读取/修改/新建/删除/激活/检索/检查单测/TR管理/调试等）、识别高危非只读工具、参数与字符串级凭据脱敏并记录耗时与结果；支持与代码 Diff 一键跳转联动。
 - **SAP 线上只读校验与实时对比（v0.3.0 新增）**：一键或按单对象只读拉取 `GetInactiveObjects` 与 SAP 线上最新源码，识别漏激活、外部人工改动与源码差异，支持功能模块（`FUNC`）函数组上下文回读与线上对比切换，绝不向 SAP 逆向写回。
 - **代码质量门禁徽章（v0.3.0 新增）**：自动解析 `SyntaxCheck`、`RunATCCheck`、`RunUnitTests` 与 `SAP(action="test"|"check")` 结果，在文件列表与 Diff 头部挂载状态徽章、二改后自动标旧并支持跳转 MCP 详情，Markdown 报告同步输出质量汇总与风险提示。
-- **零写回风险（纯只读追踪）**：仅监听 `tools/pre-execute` 与 `tools/post-execute`，绝不修改或阻塞 AI 的 SAP 工具调用，也不包含危险的逆向写回操作。
+- **零写回风险（纯只读追踪）**：仅监听 `tools/pre-execute` 与 `tools/post-execute`，绝不会主动向 SAP 写入代码；仅当用户主动开启某系统的「只读保护锁」时才会对 AI 写操作执行安全拦截。
 - **同时兼容 `expert` 与 `hyperfocused` 模式**：既支持独立工具名（`EditSource`、`WriteSource`、`CloneObject`、`MoveObject`、`RenameObject`、`PrettyPrint`、`ImportFromFile`、`UI5*` 等），也完整支持 `vsp` 单入口工具 `SAP(action, target, params)`。
 - **按需懒加载基线 + 智能回读**：在 AI 修改某个 ABAP 对象前按需拉取其 SAP 当前版本作为 Git 基线；修改成功后回读最新源码落盘，并增强软错误识别与非激活版本回读兜底。
 - **自动隔离人工外部改动**：若同一对象在两次 AI 对话之间被开发者在 SAP GUI / Eclipse ADT 中手工修改过，插件会先自动记录一条 `[external]` 提交，避免把人工改动混入 AI 的 Diff。
@@ -27,8 +34,8 @@
   - **SSE 实时推送**（轮询兜底）、会话按文件拆包存储（`sessions-index.json` + `sessions/*.json`）与设置面板 **Git GC 仓库压缩**
 - **原生融入 DSH 界面与版本兼容**：
   - 兼容 **DSH `0.2.2+` 与最新 DSH `0.3.0-rc.1`（DSH NEXT 2.0.27-next）**，同时适配 `ToolsService.getAll()` 与 `view()` 服务扫描及 `connection.requestRejection` / `connection.admit` 准入鉴权
-  - 对话顶部快捷状态胶囊（显示追踪状态、未激活提醒与实时 MCP 调用指示）
-  - 左侧导航 `ABAP Diff` 全宽工作台，支持 `/abap-diff start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | report | gc`
+  - 对话顶部快捷状态胶囊（显示追踪状态、未激活提醒、只读锁标志与实时 MCP 耗时计数）
+  - 左侧导航 `ABAP Diff` 全宽工作台，支持 `/abap-diff start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | check [syntax|atc|ut] | report | gc`
 
 ---
 

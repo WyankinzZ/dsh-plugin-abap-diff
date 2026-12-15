@@ -1,8 +1,19 @@
 import type {
   AbapDiffSettings,
   DiffDetailResponse,
+  FileCommitHistoryItem,
   McpBehaviorEvent,
+  QualityCheckKind,
+  QualityRunSummary,
   ReconcileSummary,
+  SapDumpDetail,
+  SapDumpSummary,
+  SapInactiveItem,
+  SapObjectRef,
+  SapSearchHit,
+  SapSourceResponse,
+  SapSystemInfoSnapshot,
+  SapTransportItem,
   StorageStats,
   TrackerStateSummary,
   TrackingSession,
@@ -61,6 +72,96 @@ export const abapDiffApi = {
   getLiveDrift: (id: string, filePath: string) =>
     fetchJson<{ diff: DiffDetailResponse }>(
       `${API_BASE}/sessions/${encodeURIComponent(id)}/live-drift?file=${encodeURIComponent(filePath)}`,
+    ),
+  getFileHistory: (filePath: string, limit = 50) =>
+    fetchJson<{ commits: FileCommitHistoryItem[] }>(
+      `${API_BASE}/history?file=${encodeURIComponent(filePath)}&limit=${limit}`,
+    ),
+  getHistoryDiff: (filePath: string, fromCommit: string, toCommit: string) =>
+    fetchJson<{ diff: DiffDetailResponse }>(
+      `${API_BASE}/history/diff?file=${encodeURIComponent(filePath)}&from=${encodeURIComponent(fromCommit)}&to=${encodeURIComponent(toCommit)}`,
+    ),
+  runQualityCheck: (
+    id: string,
+    opts: { kinds?: QualityCheckKind[]; filePath?: string } = {},
+  ) =>
+    fetchJson<{ summary: QualityRunSummary; session: TrackingSession }>(
+      `${API_BASE}/sessions/${encodeURIComponent(id)}/quality-check`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      },
+    ),
+  getObjectImpact: (query: {
+    serverName: string;
+    objectType: string;
+    objectName: string;
+    objectUrl?: string;
+    parent?: string;
+  }) => {
+    const params = new URLSearchParams({
+      server: query.serverName,
+      objectType: query.objectType,
+      objectName: query.objectName,
+    });
+    if (query.objectUrl) params.set('objectUrl', query.objectUrl);
+    if (query.parent) params.set('parent', query.parent);
+    return fetchJson<{ references: SapObjectRef[]; rawText: string; toolUsed: string }>(
+      `${API_BASE}/sap/impact?${params.toString()}`,
+    );
+  },
+  searchSapObjects: (serverName: string, query: string, limit = 30) =>
+    fetchJson<{ hits: SapSearchHit[] }>(
+      `${API_BASE}/sap/search?server=${encodeURIComponent(serverName)}&q=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
+  readSapObjectSource: (query: {
+    serverName: string;
+    objectType: string;
+    objectName: string;
+    includeType?: string;
+    parent?: string;
+    objectUrl?: string;
+    previewRows?: number;
+  }) => {
+    const params = new URLSearchParams({
+      server: query.serverName,
+      objectType: query.objectType,
+      objectName: query.objectName,
+    });
+    if (query.includeType) params.set('includeType', query.includeType);
+    if (query.parent) params.set('parent', query.parent);
+    if (query.objectUrl) params.set('objectUrl', query.objectUrl);
+    if (typeof query.previewRows === 'number' && query.previewRows > 0) {
+      params.set('previewRows', String(query.previewRows));
+    }
+    return fetchJson<SapSourceResponse>(`${API_BASE}/sap/source?${params.toString()}`);
+  },
+  listSapTransports: (serverName: string, user?: string) =>
+    fetchJson<{ transports: SapTransportItem[] }>(
+      `${API_BASE}/sap/transports?server=${encodeURIComponent(serverName)}${user ? `&user=${encodeURIComponent(user)}` : ''}`,
+    ),
+  listSapDumps: (serverName: string, opts: { user?: string; program?: string; limit?: number } = {}) => {
+    const params = new URLSearchParams({ server: serverName });
+    if (opts.user) params.set('user', opts.user);
+    if (opts.program) params.set('program', opts.program);
+    if (opts.limit) params.set('limit', String(opts.limit));
+    return fetchJson<{ dumps: SapDumpSummary[] }>(`${API_BASE}/sap/dumps?${params.toString()}`);
+  },
+  getSapDumpDetail: (serverName: string, dumpId: string) =>
+    fetchJson<SapDumpDetail>(
+      `${API_BASE}/sap/dumps/${encodeURIComponent(dumpId)}?server=${encodeURIComponent(serverName)}`,
+    ),
+  listSapInactiveObjects: (serverName: string) =>
+    fetchJson<{ items: SapInactiveItem[] }>(
+      `${API_BASE}/sap/inactive?server=${encodeURIComponent(serverName)}`,
+    ),
+  probeServers: (serverName?: string) =>
+    fetchJson<{ serverInfos: Record<string, SapSystemInfoSnapshot> }>(
+      `${API_BASE}/servers/probe`,
+      {
+        method: 'POST',
+        body: JSON.stringify(serverName ? { serverName } : {}),
+      },
     ),
   exportSession: (
     id: string,

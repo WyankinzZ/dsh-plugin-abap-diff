@@ -5,7 +5,18 @@ import z from '@deepseek-ai/schemastery';
 import type { AbapDiffSettings } from '../shared/types.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
 import { createAbapDiffHttpHandler, ROUTE_PREFIX, type AdmissionGate } from './routes.ts';
+import {
+  getObjectImpact,
+  getSapDumpDetail,
+  listSapDumps,
+  listSapInactiveObjects,
+  listSapTransports,
+  readSapObjectSource,
+  searchSapObjects,
+} from './sap-explorer.ts';
+import { runSessionQualityChecks } from './sap-quality-runner.ts';
 import { getLiveDriftDiff, reconcileSession } from './sap-reconcile.ts';
+import { probeAllServers } from './sap-system-info.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
 
@@ -178,6 +189,15 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           admitRequest,
           reconcileSession: (sessionId, opts) => reconcileSession(ctx, git, store, sessionId, opts),
           getLiveDriftDiff: (sessionId, filePath) => getLiveDriftDiff(ctx, git, store, sessionId, filePath),
+          runQualityCheck: (sessionId, opts) => runSessionQualityChecks(ctx, git, store, sessionId, opts),
+          getObjectImpact: (query) => getObjectImpact(ctx, query),
+          searchSapObjects: (query) => searchSapObjects(ctx, query),
+          readSapObjectSource: (query) => readSapObjectSource(ctx, query),
+          listSapTransports: (query) => listSapTransports(ctx, query),
+          listSapDumps: (query) => listSapDumps(ctx, query),
+          getSapDumpDetail: (query) => getSapDumpDetail(ctx, query),
+          listSapInactiveObjects: (query) => listSapInactiveObjects(ctx, query),
+          probeServers: (serverName) => probeAllServers(ctx, store, serverName),
         }),
       }),
     'abap-diff: http routes',
@@ -199,8 +219,8 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
     if (!commands || typeof commands.register !== 'function') return () => {};
     return commands.register({
       name: 'abap-diff',
-      description: '控制 ABAP 变更追踪与 MCP 行为监控：start | stop | status | auto | monitor | mcp | inactive | sync | report | gc',
-      input: { hint: '[start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | report | gc]' },
+      description: '控制 ABAP 变更追踪与 MCP 行为监控：start | stop | status | auto | monitor | mcp | inactive | sync | check | report | gc',
+      input: { hint: '[start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | check | report | gc]' },
       handler: async ({ rawInput }: { rawInput: string }) => {
         const sub = rawInput.trim().toLowerCase() || 'status';
         if (sub === 'start') {
@@ -287,6 +307,27 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           return {
             kind: 'success',
             text: `SAP 只读对账完成：检查 ${s.driftChecked} 个对象，更新激活 ${s.activatedUpdated} 个（反向未激活 ${s.deactivatedUpdated} 个），发现源码漂移 ${s.driftedCount} 个。`,
+          };
+        }
+        if (sub === 'check' || sub.startsWith('check ')) {
+          const arg = sub.slice('check'.length).trim();
+          const kinds: Array<'syntax' | 'atc' | 'unitTest'> =
+            arg === 'syntax'
+              ? ['syntax']
+              : arg === 'atc'
+                ? ['atc']
+                : arg === 'ut' || arg === 'unit' || arg === 'unittest'
+                  ? ['unitTest']
+                  : ['syntax', 'atc', 'unitTest'];
+          const state = await store.getStateSummary();
+          const sid = state.activeSessionId ?? (await store.listSessions())[0]?.id;
+          if (!sid) return { kind: 'success', text: '暂无可质检的追踪会话。' };
+          const res = await runSessionQualityChecks(ctx, git, store, sid, { kinds });
+          if (!res) return { kind: 'success', text: '未找到追踪会话。' };
+          const s = res.summary;
+          return {
+            kind: 'success',
+            text: `ABAP 只读质检完成（${s.kinds.join('/')}）：共检查 ${s.checkedCount} 项（通过 ${s.passedCount}，告警 ${s.warnCount}，失败 ${s.failCount}，跳过 ${s.skippedCount}）。`,
           };
         }
         if (sub === 'gc') {

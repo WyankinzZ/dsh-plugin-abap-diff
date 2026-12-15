@@ -1,10 +1,35 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { DiffDetailResponse, ReconcileSummary, TrackingSession } from '../shared/types.ts';
+import type {
+  DiffDetailResponse,
+  QualityCheckKind,
+  QualityRunSummary,
+  ReconcileSummary,
+  SapDumpDetail,
+  SapDumpSummary,
+  SapInactiveItem,
+  SapSearchHit,
+  SapSourceResponse,
+  SapSystemInfoSnapshot,
+  SapTransportItem,
+  ServerProfile,
+  TrackingSession,
+} from '../shared/types.ts';
+import type {
+  ObjectImpactQuery,
+  ObjectImpactResult,
+  SapDumpsQuery,
+  SapSearchQuery,
+  SapSourceQuery,
+  SapTransportQuery,
+} from './sap-explorer.ts';
+import type { QualityRunOptions } from './sap-quality-runner.ts';
 import type { ReconcileOptions } from './sap-reconcile.ts';
-import type { SessionStore } from './session-store.ts';
+import { normalizeServerProfiles, type SessionStore } from './session-store.ts';
 
 export const ROUTE_PREFIX = '/dsh-abap-diff';
 const MAX_BODY_BYTES = 1024 * 1024;
+const COMMIT_HASH_RE = /^[0-9a-f]{7,40}$/i;
+const SAFE_SERVER_RE = /^[A-Za-z0-9_.-]+$/;
 
 export type AdmissionGate = (req: IncomingMessage) => number | undefined;
 
@@ -15,6 +40,18 @@ export interface AbapDiffHttpHandlerOptions {
     options: ReconcileOptions,
   ) => Promise<{ summary: ReconcileSummary; session: TrackingSession } | null>;
   getLiveDriftDiff?: (sessionId: string, filePath: string) => Promise<DiffDetailResponse | null>;
+  runQualityCheck?: (
+    sessionId: string,
+    options: QualityRunOptions,
+  ) => Promise<{ summary: QualityRunSummary; session: TrackingSession } | null>;
+  getObjectImpact?: (query: ObjectImpactQuery) => Promise<ObjectImpactResult>;
+  searchSapObjects?: (query: SapSearchQuery) => Promise<SapSearchHit[]>;
+  readSapObjectSource?: (query: SapSourceQuery) => Promise<SapSourceResponse>;
+  listSapTransports?: (query: SapTransportQuery) => Promise<SapTransportItem[]>;
+  listSapDumps?: (query: SapDumpsQuery) => Promise<SapDumpSummary[]>;
+  getSapDumpDetail?: (query: { serverName: string; dumpId: string }) => Promise<SapDumpDetail>;
+  listSapInactiveObjects?: (query: { serverName: string }) => Promise<SapInactiveItem[]>;
+  probeServers?: (serverName?: string) => Promise<Record<string, SapSystemInfoSnapshot>>;
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -218,6 +255,7 @@ export function createAbapDiffHttpHandler(
           maxSessions?: number;
           monitorMcp?: boolean;
           maxMcpEvents?: number;
+          serverProfiles?: Record<string, ServerProfile>;
         } = {};
         if (body.autoStart !== undefined) {
           if (typeof body.autoStart !== 'boolean') {
@@ -255,8 +293,55 @@ export function createAbapDiffHttpHandler(
           }
           patch.maxMcpEvents = body.maxMcpEvents;
         }
+        if (body.serverProfiles !== undefined) {
+          if (
+            !body.serverProfiles ||
+            typeof body.serverProfiles !== 'object' ||
+            Array.isArray(body.serverProfiles)
+          ) {
+            sendJson(res, 400, { error: 'serverProfiles must be an object' });
+            return;
+          }
+          for (const [srvKey, val] of Object.entries(body.serverProfiles as Record<string, unknown>)) {
+            if (!SAFE_SERVER_RE.test(srvKey) || !val || typeof val !== 'object' || Array.isArray(val)) {
+              sendJson(res, 400, { error: `Invalid serverProfile entry: ${srvKey}` });
+              return;
+            }
+          }
+          const normalized = normalizeServerProfiles(body.serverProfiles);
+          if (normalized !== undefined) {
+            patch.serverProfiles = normalized;
+          }
+        }
         const settings = await store.updateSettings(patch);
         sendJson(res, 200, { settings });
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'servers/probe') {
+        if (typeof options.probeServers !== 'function') {
+          sendJson(res, 501, { error: 'SAP server probe is not configured' });
+          return;
+        }
+        const raw = await readBody(req);
+        let serverName: string | undefined;
+        if (raw.trim()) {
+          try {
+            const body = JSON.parse(raw) as { serverName?: unknown };
+            if (typeof body.serverName === 'string' && body.serverName.trim()) {
+              serverName = body.serverName.trim();
+              if (!SAFE_SERVER_RE.test(serverName)) {
+                sendJson(res, 400, { error: 'Invalid serverName' });
+                return;
+              }
+            }
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+        }
+        const serverInfos = await options.probeServers(serverName);
+        sendJson(res, 200, { serverInfos });
         return;
       }
 
@@ -307,6 +392,243 @@ export function createAbapDiffHttpHandler(
             'cache-control': 'no-cache, no-store',
           });
           res.end(result.content);
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'history') {
+        const filePath = url.searchParams.get('file') ?? '';
+        if (!filePath.trim()) {
+          sendJson(res, 400, { error: 'Missing required query parameter: file' });
+          return;
+        }
+        const limitRaw = url.searchParams.get('limit');
+        const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+        try {
+          const commits = await store.getFileHistory(
+            filePath,
+            Number.isFinite(limit) ? limit : 50,
+          );
+          sendJson(res, 200, { commits });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'history/diff') {
+        const filePath = url.searchParams.get('file') ?? '';
+        const from = (url.searchParams.get('from') ?? '').trim();
+        const to = (url.searchParams.get('to') ?? '').trim();
+        if (!filePath.trim()) {
+          sendJson(res, 400, { error: 'Missing required query parameter: file' });
+          return;
+        }
+        if (!COMMIT_HASH_RE.test(from) || !COMMIT_HASH_RE.test(to)) {
+          sendJson(res, 400, { error: 'Invalid commit hash (from / to)' });
+          return;
+        }
+        try {
+          const diff = await store.getCommitPairDiff(filePath, from, to);
+          sendJson(res, 200, { diff });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/impact') {
+        if (typeof options.getObjectImpact !== 'function') {
+          sendJson(res, 501, { error: 'SAP object impact explorer is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const objectType = (url.searchParams.get('objectType') ?? '').trim();
+        const objectName = (url.searchParams.get('objectName') ?? '').trim();
+        const objectUrl = (url.searchParams.get('objectUrl') ?? '').trim() || undefined;
+        const parent = (url.searchParams.get('parent') ?? '').trim() || undefined;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!objectType || !objectName) {
+          sendJson(res, 400, { error: 'Missing required query parameters: objectType, objectName' });
+          return;
+        }
+        const result = await options.getObjectImpact({
+          serverName,
+          objectType,
+          objectName,
+          objectUrl,
+          parent,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/search') {
+        if (typeof options.searchSapObjects !== 'function') {
+          sendJson(res, 501, { error: 'SAP object search is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const q = (url.searchParams.get('q') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!q) {
+          sendJson(res, 400, { error: 'Missing required query parameter: q' });
+          return;
+        }
+        const limitRaw = url.searchParams.get('limit');
+        const limitParsed = limitRaw ? Number.parseInt(limitRaw, 10) : 30;
+        const limit = Number.isFinite(limitParsed) ? Math.min(50, Math.max(1, limitParsed)) : 30;
+        const hits = await options.searchSapObjects({ serverName, query: q, limit });
+        sendJson(res, 200, { hits });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/source') {
+        if (typeof options.readSapObjectSource !== 'function') {
+          sendJson(res, 501, { error: 'SAP source reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const objectType = (url.searchParams.get('objectType') ?? '').trim();
+        const objectName = (url.searchParams.get('objectName') ?? '').trim();
+        const includeType = (url.searchParams.get('includeType') ?? '').trim() || undefined;
+        const parent = (url.searchParams.get('parent') ?? '').trim() || undefined;
+        const objectUrl = (url.searchParams.get('objectUrl') ?? '').trim() || undefined;
+        const previewRaw = url.searchParams.get('previewRows');
+        const previewParsed = previewRaw ? Number.parseInt(previewRaw, 10) : 0;
+        const previewRows = Number.isFinite(previewParsed)
+          ? Math.min(50, Math.max(0, previewParsed))
+          : 0;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!objectType || !objectName) {
+          sendJson(res, 400, { error: 'Missing required query parameters: objectType, objectName' });
+          return;
+        }
+        const source = await options.readSapObjectSource({
+          serverName,
+          objectType,
+          objectName,
+          includeType,
+          parent,
+          objectUrl,
+          previewRows,
+        });
+        sendJson(res, 200, source);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/transports') {
+        if (typeof options.listSapTransports !== 'function') {
+          sendJson(res, 501, { error: 'SAP transport list is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const user = (url.searchParams.get('user') ?? '').trim() || undefined;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        const transports = await options.listSapTransports({ serverName, user });
+        sendJson(res, 200, { transports });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/dumps') {
+        if (typeof options.listSapDumps !== 'function') {
+          sendJson(res, 501, { error: 'SAP dump list is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const user = (url.searchParams.get('user') ?? '').trim() || undefined;
+        const program = (url.searchParams.get('program') ?? '').trim() || undefined;
+        const limitRaw = url.searchParams.get('limit');
+        const limitParsed = limitRaw ? Number.parseInt(limitRaw, 10) : 15;
+        const limit = Number.isFinite(limitParsed) ? Math.min(50, Math.max(1, limitParsed)) : 15;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        const dumps = await options.listSapDumps({ serverName, user, program, limit });
+        sendJson(res, 200, { dumps });
+        return;
+      }
+
+      const dumpDetailMatch = /^sap\/dumps\/([^/]+)$/.exec(pathPart);
+      if (method === 'GET' && dumpDetailMatch) {
+        if (typeof options.getSapDumpDetail !== 'function') {
+          sendJson(res, 501, { error: 'SAP dump reader is not configured' });
+          return;
+        }
+        const dumpId = decodeURIComponent(dumpDetailMatch[1]).trim();
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!dumpId) {
+          sendJson(res, 400, { error: 'Missing dumpId' });
+          return;
+        }
+        const detail = await options.getSapDumpDetail({ serverName, dumpId });
+        sendJson(res, 200, detail);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/inactive') {
+        if (typeof options.listSapInactiveObjects !== 'function') {
+          sendJson(res, 501, { error: 'SAP inactive list is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        const items = await options.listSapInactiveObjects({ serverName });
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      const qualityCheckMatch = /^sessions\/([^/]+)\/quality-check$/.exec(pathPart);
+      if (method === 'POST' && qualityCheckMatch) {
+        if (typeof options.runQualityCheck !== 'function') {
+          sendJson(res, 501, { error: 'SAP quality runner is not configured' });
+          return;
+        }
+        const id = decodeURIComponent(qualityCheckMatch[1]);
+        const raw = await readBody(req);
+        const opts: QualityRunOptions = {};
+        if (raw.trim()) {
+          try {
+            const body = JSON.parse(raw) as Record<string, unknown>;
+            if (Array.isArray(body.kinds)) {
+              const valid = body.kinds.filter(
+                (k): k is QualityCheckKind => k === 'syntax' || k === 'atc' || k === 'unitTest',
+              );
+              if (valid.length > 0) opts.kinds = valid;
+            }
+            if (typeof body.filePath === 'string' && body.filePath.trim()) {
+              opts.filePath = body.filePath.trim();
+            }
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+        }
+        const result = await options.runQualityCheck(id, opts);
+        if (!result) {
+          sendJson(res, 404, { error: 'Session not found' });
           return;
         }
         sendJson(res, 200, result);

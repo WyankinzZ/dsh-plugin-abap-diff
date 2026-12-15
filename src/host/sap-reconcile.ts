@@ -6,7 +6,7 @@ import type {
   TouchedObjectRecord,
   TrackingSession,
 } from '../shared/types.ts';
-import { invokeReadTool, tryReadTarget } from './mcp-reader.ts';
+import { hasMcpTool, invokeReadTool, tryReadTarget } from './mcp-reader.ts';
 import { mapWithConcurrency, type SessionStore } from './session-store.ts';
 import type { ShadowGitRepo } from './shadow-git.ts';
 import {
@@ -148,22 +148,13 @@ export function parseInactiveObjectsOutput(text: string): InactiveParseResult {
   return result;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function hasTool(ctx: any, publicName: string): boolean {
-  try {
-    return Boolean(ctx.tools?.get?.(publicName));
-  } catch {
-    return false;
-  }
-}
-
 export async function fetchInactiveObjects(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,
   serverName: string,
 ): Promise<{ supported: boolean; parsed: InactiveParseResult; error?: string }> {
   const expertTool = `mcp__${serverName}__GetInactiveObjects`;
-  if (hasTool(ctx, expertTool)) {
+  if (hasMcpTool(ctx, expertTool)) {
     const out = await invokeReadTool(ctx, serverName, 'GetInactiveObjects', {});
     if (out === null) {
       return {
@@ -184,7 +175,7 @@ export async function fetchInactiveObjects(
   }
 
   const hyperTool = `mcp__${serverName}__SAP`;
-  if (hasTool(ctx, hyperTool)) {
+  if (hasMcpTool(ctx, hyperTool)) {
     const candidates = [
       { action: 'system', target: 'INACTIVE_OBJECTS' },
       { action: 'read', target: 'INACTIVE_OBJECTS' },
@@ -214,7 +205,7 @@ function isRecordInInactiveSet(record: TouchedObjectRecord, parsed: InactivePars
   return parsed.untypedNames.has(name);
 }
 
-function extractParentForRecord(record: TouchedObjectRecord): string | undefined {
+export function extractParentForRecord(record: TouchedObjectRecord): string | undefined {
   if (record.objectUrl) {
     const parsed = parseAdtUrl(record.objectUrl);
     if (parsed?.parent) return parsed.parent;
@@ -224,14 +215,14 @@ function extractParentForRecord(record: TouchedObjectRecord): string | undefined
   return undefined;
 }
 
-function buildTargetSpecForRecord(
+export function buildTargetSpecForRecord(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,
   record: TouchedObjectRecord,
 ): ObjectTargetSpec {
   const preferHyperfocused = Boolean(
-    hasTool(ctx, `mcp__${record.serverName}__SAP`) &&
-      !hasTool(ctx, `mcp__${record.serverName}__GetSource`),
+    hasMcpTool(ctx, `mcp__${record.serverName}__SAP`) &&
+      !hasMcpTool(ctx, `mcp__${record.serverName}__GetSource`),
   );
   const parent = extractParentForRecord(record);
   const reads = buildReadCalls(

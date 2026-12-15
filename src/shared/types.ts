@@ -53,11 +53,37 @@ export interface StorageStats {
   mcpEventsCount: number;
 }
 
+export type SapEnvTag = 'dev' | 'qas' | 'prd' | 'sandbox' | 'custom';
+
+export interface SapSystemInfoSnapshot {
+  sid?: string;
+  client?: string;
+  user?: string;
+  host?: string;
+  release?: string;
+  fetchedAt: string;
+}
+
+export interface ServerProfile {
+  envTag?: SapEnvTag;
+  label?: string;
+  readOnlyLock?: boolean;
+}
+
+export interface ActiveRunningMcpItem {
+  id: string;
+  serverName: string;
+  rawToolName: string;
+  targetLabel?: string;
+  startedAt: string;
+}
+
 export interface AbapDiffSettings {
   autoStart: boolean;
   maxSessions: number; // 0 = unlimited
   monitorMcp: boolean;
   maxMcpEvents: number;
+  serverProfiles?: Record<string, ServerProfile>;
 }
 
 export interface ObjectSyncStatus {
@@ -195,6 +221,8 @@ export interface TrackerStateSummary {
   settings: AbapDiffSettings;
   mcpEventsCount: number;
   runningMcpCount: number;
+  activeRunningMcp?: ActiveRunningMcpItem[];
+  serverInfos?: Record<string, SapSystemInfoSnapshot>;
   activeSummary: {
     filesCount: number;
     additions: number;
@@ -214,4 +242,90 @@ export interface DiffDetailResponse {
   additions: number;
   deletions: number;
   unifiedPatch: string;
+}
+
+export interface FileCommitHistoryItem {
+  commitHash: string;
+  shortHash: string;
+  date: string;
+  message: string;
+  sourceKind: 'baseline' | 'external' | 'ai' | 'other';
+  toolName?: string;
+}
+
+export interface QualityRunSummary {
+  sessionId: string;
+  checkedAt: string;
+  kinds: QualityCheckKind[];
+  checkedCount: number;
+  passedCount: number;
+  warnCount: number;
+  failCount: number;
+  skippedCount: number;
+  errors: Array<{ filePath?: string; kind: QualityCheckKind; message: string }>;
+}
+
+export interface SapObjectRef {
+  objectType: string;
+  objectName: string;
+  description?: string;
+  packageName?: string;
+  objectUrl?: string;
+  parent?: string;
+}
+
+export interface SapSearchHit {
+  serverName: string;
+  objectType: string;
+  objectName: string;
+  description?: string;
+  packageName?: string;
+  objectUrl?: string;
+  parent?: string;
+}
+
+export interface SapSourceResponse {
+  serverName: string;
+  objectType: string;
+  objectName: string;
+  includeType?: string;
+  parent?: string;
+  language: 'abap' | 'cds' | 'json';
+  sourceText: string;
+  fetchedAt: string;
+  tablePreviewText?: string;
+}
+
+export interface SapTransportItem {
+  trkorr: string;
+  type?: string;
+  status?: string;
+  owner?: string;
+  description?: string;
+  targetSystem?: string;
+  tasksCount?: number;
+}
+
+export interface SapDumpSummary {
+  dumpId: string;
+  exceptionType?: string;
+  program?: string;
+  user?: string;
+  date?: string;
+  time?: string;
+  summary?: string;
+}
+
+export interface SapDumpDetail {
+  dumpId: string;
+  summary?: string;
+  rawText: string;
+}
+
+export interface SapInactiveItem {
+  serverName: string;
+  objectType: string;
+  objectName: string;
+  objectUrl?: string;
+  parent?: string;
 }

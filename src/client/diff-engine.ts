@@ -126,6 +126,118 @@ function computeVisibleMask(
 const CONTEXT_RE =
   /^\s*(?:METHOD\s+([A-Za-z0-9_~/-]+)|FORM\s+([A-Za-z0-9_/-]+)|FUNCTION\s+([A-Za-z0-9_/-]+)|CLASS\s+([A-Za-z0-9_/-]+)\s+(?:IMPLEMENTATION|DEFINITION)|INTERFACE\s+([A-Za-z0-9_/-]+)|(?:PUBLIC|PROTECTED|PRIVATE)\s+SECTION|DEFINE\s+BEHAVIOR\s+FOR\s+([A-Za-z0-9_/-]+)|(?:ACTION|DETERMINATION|VALIDATION)\s+([A-Za-z0-9_/-]+)|MAPPING\s+FOR\s+([A-Za-z0-9_/-]+)|(?:DEFINE|EXTEND)\s+(?:ROOT\s+)?(?:VIEW(?:\s+ENTITY)?|TABLE\s+FUNCTION|STRUCTURE|TABLE)\s+([A-Za-z0-9_/-]+)|START-OF-SELECTION|END-OF-SELECTION|INITIALIZATION|AT\s+SELECTION-SCREEN|MODULE\s+([A-Za-z0-9_/-]+))/i;
 
+export interface CodeOutlineItem {
+  id: string;
+  label: string;
+  kind: 'class' | 'interface' | 'section' | 'method' | 'form' | 'function' | 'event' | 'cds' | 'module';
+  lineNo: number;
+  additions: number;
+  deletions: number;
+}
+
+const OUTLINE_SKIP_RE =
+  /^\s*(?:ENDMETHOD|ENDFORM|ENDFUNCTION|ENDCLASS|ENDINTERFACE|ENDMODULE|CLASS\s+[A-Za-z0-9_/-]+\s+(?:DEFINITION\s+)?(?:DEFERRED|LOAD))\b/i;
+
+function matchOutlineHeading(
+  rawLine: string,
+): { label: string; kind: CodeOutlineItem['kind'] } | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed || trimmed.startsWith('*') || trimmed.startsWith('"') || trimmed.startsWith('//')) {
+    return null;
+  }
+  if (OUTLINE_SKIP_RE.test(trimmed)) return null;
+
+  const m = CONTEXT_RE.exec(trimmed);
+  if (!m) return null;
+  const upper = trimmed.toUpperCase();
+
+  if (m[1]) return { kind: 'method', label: `METHOD ${m[1]}` };
+  if (m[2]) return { kind: 'form', label: `FORM ${m[2]}` };
+  if (m[3]) return { kind: 'function', label: `FUNCTION ${m[3]}` };
+  if (m[4]) return { kind: 'class', label: `CLASS ${m[4]}` };
+  if (m[5]) return { kind: 'interface', label: `INTERFACE ${m[5]}` };
+  if (/^(PUBLIC|PROTECTED|PRIVATE)\s+SECTION\b/i.test(upper)) {
+    return {
+      kind: 'section',
+      label: upper.startsWith('PUBLIC')
+        ? 'PUBLIC SECTION'
+        : upper.startsWith('PROTECTED')
+          ? 'PROTECTED SECTION'
+          : 'PRIVATE SECTION',
+    };
+  }
+  if (m[6]) return { kind: 'cds', label: `BEHAVIOR ${m[6]}` };
+  if (m[7]) {
+    const bdefKind = upper.startsWith('ACTION')
+      ? 'ACTION'
+      : upper.startsWith('DETERMINATION')
+        ? 'DETERMINATION'
+        : 'VALIDATION';
+    return { kind: 'cds', label: `${bdefKind} ${m[7]}` };
+  }
+  if (m[8]) return { kind: 'cds', label: `MAPPING ${m[8]}` };
+  if (m[9]) return { kind: 'cds', label: `DEFINE ${m[9]}` };
+  if (m[10]) return { kind: 'module', label: `MODULE ${m[10]}` };
+  if (upper.startsWith('START-OF-SELECTION')) return { kind: 'event', label: 'START-OF-SELECTION' };
+  if (upper.startsWith('END-OF-SELECTION')) return { kind: 'event', label: 'END-OF-SELECTION' };
+  if (upper.startsWith('INITIALIZATION')) return { kind: 'event', label: 'INITIALIZATION' };
+  if (upper.startsWith('AT SELECTION-SCREEN')) return { kind: 'event', label: 'AT SELECTION-SCREEN' };
+  return null;
+}
+
+export function extractCodeOutline(
+  afterText: string,
+  rawDiffLines?: RawDiffLine[],
+): CodeOutlineItem[] {
+  const lines = splitLinesPreserve(afterText);
+  if (lines.length === 0) return [];
+
+  const items: CodeOutlineItem[] = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const matched = matchOutlineHeading(lines[idx]);
+    if (!matched) continue;
+    const lineNo = idx + 1;
+    items.push({
+      id: `outline-${lineNo}-${matched.kind}`,
+      label: matched.label,
+      kind: matched.kind,
+      lineNo,
+      additions: 0,
+      deletions: 0,
+    });
+  }
+
+  if (items.length === 0 || !rawDiffLines || rawDiffLines.length === 0) {
+    return items;
+  }
+
+  const findOwnerIndex = (anchorNewLine: number): number => {
+    let owner = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].lineNo <= anchorNewLine) owner = i;
+      else break;
+    }
+    return owner >= 0 ? owner : 0;
+  };
+
+  let lastNewLine = 0;
+  for (const row of rawDiffLines) {
+    if (row.newLineNo !== null) {
+      lastNewLine = row.newLineNo;
+    }
+    if (row.kind === 'add' && row.newLineNo !== null) {
+      const owner = findOwnerIndex(row.newLineNo);
+      items[owner].additions++;
+    } else if (row.kind === 'del') {
+      const anchor = Math.max(1, lastNewLine + 1);
+      const owner = findOwnerIndex(anchor);
+      items[owner].deletions++;
+    }
+  }
+
+  return items;
+}
+
 export function detectAbapContextLabel(lines: Array<{ text: string }>, fromIndex: number): string | undefined {
   const limit = Math.min(lines.length - 1, Math.max(0, fromIndex));
   for (let i = limit; i >= 0; i--) {

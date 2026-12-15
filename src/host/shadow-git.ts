@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { ChangeKind, DiffDetailResponse } from '../shared/types.ts';
+import type { ChangeKind, DiffDetailResponse, FileCommitHistoryItem } from '../shared/types.ts';
 import { normalizeNewlines } from './tool-registry.ts';
 
 const execFileAsync = promisify(execFile);
@@ -250,6 +250,51 @@ export class ShadowGitRepo {
       deletions,
       unifiedPatch: diffRes.stdout,
     };
+  }
+
+  async getFileHistory(relPath: string, limit = 50): Promise<FileCommitHistoryItem[]> {
+    await this.waitForGc();
+    if (!existsSync(path.join(this.repoDir, '.git'))) return [];
+    const { gitPath } = this.resolveSafePath(relPath);
+    const maxCount = Math.max(1, Math.min(200, Math.floor(limit) || 50));
+    const res = await this.git(
+      ['log', '-n', String(maxCount), '--format=%H%x1f%aI%x1f%s', '--', gitPath],
+      true,
+    );
+    if (res.code !== 0 || !res.stdout.trim()) return [];
+
+    const items: FileCommitHistoryItem[] = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [commitHash, date, ...msgParts] = line.split('\x1f');
+      if (!commitHash || !/^[0-9a-f]{7,40}$/i.test(commitHash.trim())) continue;
+      const hash = commitHash.trim();
+      const message = msgParts.join('\x1f').trim();
+      let sourceKind: FileCommitHistoryItem['sourceKind'] = 'other';
+      let toolName: string | undefined;
+      if (message.startsWith('[baseline]')) {
+        sourceKind = 'baseline';
+      } else if (message.startsWith('[external]')) {
+        sourceKind = 'external';
+      } else {
+        const aiMatch = /^\[ai\]\[([^\]]+)\]/i.exec(message);
+        if (aiMatch) {
+          sourceKind = 'ai';
+          toolName = aiMatch[1];
+        } else if (message.startsWith('[ai]')) {
+          sourceKind = 'ai';
+        }
+      }
+      items.push({
+        commitHash: hash,
+        shortHash: hash.slice(0, 7),
+        date: (date ?? '').trim(),
+        message,
+        sourceKind,
+        ...(toolName ? { toolName } : {}),
+      });
+    }
+    return items;
   }
 
   private async computeDirBytes(dir: string): Promise<number> {
