@@ -300,10 +300,44 @@ export interface SapTransportItem {
   trkorr: string;
   type?: string;
   status?: string;
+  statusText?: string;
+  bucket?: string;
   owner?: string;
   description?: string;
   targetSystem?: string;
   tasksCount?: number;
+}
+
+export interface SapTransportObject {
+  pgmid?: string;
+  objectType: string;
+  rawType?: string;
+  objectName: string;
+  info?: string;
+}
+
+export interface SapTransportTask {
+  trkorr: string;
+  owner?: string;
+  type?: string;
+  status?: string;
+  statusText?: string;
+  description?: string;
+  objects: SapTransportObject[];
+}
+
+export interface SapTransportDetail {
+  trkorr: string;
+  owner?: string;
+  description?: string;
+  type?: string;
+  status?: string;
+  statusText?: string;
+  targetSystem?: string;
+  changedAt?: string;
+  client?: string;
+  objects: SapTransportObject[];
+  tasks: SapTransportTask[];
 }
 
 export interface SapDumpSummary {
@@ -328,4 +362,21 @@ export interface SapInactiveItem {
   objectName: string;
   objectUrl?: string;
   parent?: string;
+}
+
+export interface SapPackageInventory {
+  serverName: string;
+  packageName: string;
+  description?: string;
+  subpackages: Array<{ name: string; description?: string }>;
+  objects: SapSearchHit[];
+  fetchedAt: string;
+}
+
+export interface SapFunctionGroupMembers {
+  serverName: string;
+  functionGroup: string;
+  functions: Array<{ name: string; description?: string }>;
+  includes: string[];
+  fetchedAt: string;
 }

@@ -8,6 +8,9 @@
 
 ## 核心特性
 
+- **SE80 风格对象浏览器与系统切换隔离（v0.3.3 新增）**：`SAP 速查 -> 对象源码` 支持按对象类型筛选检索、`DEVC` 开发包与 `FUGR` 函数组子树内联展开、`SE11` 表/结构字段表预览、代码点击导航（`INCLUDE` / `PERFORM` / `CALL FUNCTION`）以及多源码标签页（含右键关闭当前/其他/全部）；切换 SAP 系统时自动清理并重拉当前系统的 TR / Dump / 未激活对象列表，避免跨系统串台。
+- **代码大纲快定位与 TR 明细展开（v0.3.3 新增）**：大纲栏支持多行完整显示并提供 `定位 ▾` 关键字过滤直达；「我的 TR」展示「已释放 / 未释放」状态标记，并支持点击展开查看子任务与包含对象明细及一键查看源码。
+- **完整兼容 `vsp` `hyperfocused` 聚合工具（v0.3.3 新增）**：`SAP(action, target, params)` 全面适配 `list_transports` / `get_transport` / `list_dumps` / `get_dump` / `inactive_objects` / `references` / `callers` / `CDS_DEPS` / `TABL_CONTENTS` / `syntax_check` / `test` 等 `hyperfocused` 协议，并精确透传 SAP 真实错误信息。
 - **代码大纲与纯净源码阅读（v0.3.2 新增）**：`DiffViewer` 新增「最新源码」纯代码阅读视图；自动解析 `CLASS / METHOD / FORM / FUNCTION / SECTION / DEFINE` 大纲并统计各块增删行数，点击 1.3s 高亮闪烁定位。
 - **本地影子 Git 版本编年史（v0.3.2 新增）**：支持打开任意对象的完整本地 Git 提交历史（`基线` / `AI 修改` / `人工外部`），支持任意两个历史提交 A↔B 跨版本 Diff 对比。
 - **主动一键质检与影响面洞察（v0.3.2 新增）**：工作台支持「一键质检（全套 / 仅语法 / 仅 ATC / 仅单测）」、单文件「重检」以及 `/abap-diff check [syntax|atc|ut]` 命令（同时兼容进行中与已关闭会话）；Diff 头部支持一键「影响面」只读检索引用方/CDS 依赖并直达源码查看。

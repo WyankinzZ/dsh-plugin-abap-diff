@@ -5,12 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildRawDiffLines, extractCodeOutline } from '../client/diff-engine.ts';
+import {
+  extractIncludesFromSource,
+  extractLineNavTargets,
+  groupObjectsBySe80Category,
+  parseSe11Fields,
+} from '../client/se80-helpers.ts';
 import { explainSapError } from '../shared/sap-error-hints.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
 import { createAbapDiffHttpHandler } from './routes.ts';
 import {
   getObjectImpact,
   getSapDumpDetail,
+  getSapFunctionGroupMembers,
+  getSapPackageInventory,
+  getSapTransportDetail,
   listSapDumps,
   listSapInactiveObjects,
   listSapTransports,
@@ -911,21 +920,412 @@ describe('v0.5 / v0.3.2 acceptance suite (V1-V9)', () => {
         /未获取到当前 SAP 用户名/,
       );
 
-      // 5. Hyperfocused transport fallback uses action: 'transport'
+      // 5. Hyperfocused transport fallback uses action: 'system', params: { type: 'list_transports' }
       registeredTools.delete('mcp__abap-adt__GetUserTransports');
-      let hyperAction = '';
+      let hyperArgs: any = null;
       registeredTools.set('mcp__abap-adt__SAP', {
         execute: async (args: any) => {
-          hyperAction = String(args.action ?? '');
+          hyperArgs = args;
           return { content: [{ type: 'text', text: '[{"trkorr":"DEVK900777"}]' }] };
         },
       });
       const hyperTrs = await listSapTransports(ctx, { serverName: 'abap-adt', user: 'DEV09' });
-      assert.equal(hyperAction, 'transport');
+      assert.equal(hyperArgs?.action, 'system');
+      assert.equal(hyperArgs?.params?.type, 'list_transports');
+      assert.equal(hyperArgs?.params?.user, 'DEV09');
       assert.equal(hyperTrs[0].trkorr, 'DEVK900777');
 
       await store.flush();
       detach();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('V11: hyperfocused vsp params work end-to-end and thrown MCP errors are not masked as unmounted', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-v05-v11-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+      const { ctx, registeredTools, simulateToolCall } = createTestHarness();
+      const seenCalls: Array<Record<string, unknown>> = [];
+
+      registeredTools.set('mcp__abap-adt-hf__SAP', {
+        execute: async (args: any) => {
+          seenCalls.push(args);
+          const action = String(args?.action ?? '');
+          const pType = String(args?.params?.type ?? '');
+          if (action === 'system' && pType === 'list_transports') {
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ transports: [{ number: 'D31K993002', owner: 'TPNC3PC21', type: 'K', status: 'D', description: 'Test TR' }] }) }],
+            };
+          }
+          if (action === 'analyze' && pType === 'list_dumps') {
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ dumps: [{ id: 'DUMP-1', at: '2026-12-18T03:14:15Z', user: 'DEV1', errorType: 'MOVE_CAST_ERROR', program: 'ZPROG' }] }) }],
+            };
+          }
+          if (action === 'analyze' && pType === 'get_dump') {
+            return { content: [{ type: 'text', text: JSON.stringify({ dump: { id: args?.params?.dump_id, errorType: 'MOVE_CAST_ERROR' } }) }] };
+          }
+          if (action === 'analyze' && pType === 'inactive_objects') {
+            return { content: [{ type: 'text', text: JSON.stringify([{ object_url: '/sap/bc/adt/programs/programs/zhf_inactive' }]) }] };
+          }
+          if (action === 'search') {
+            return {
+              content: [{ type: 'text', text: JSON.stringify([{ URI: '/sap/bc/adt/programs/programs/zfic0021', Type: 'PROG/P', Name: 'ZFIC0021', PackageName: 'ZC3PC', Description: 'Report' }]) }],
+            };
+          }
+          if (action === 'analyze' && pType === 'references') {
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ references: [{ URI: '/sap/bc/adt/programs/programs/zcaller', Type: 'PROG/P', Name: 'ZCALLER' }] }) }],
+            };
+          }
+          if (action === 'query' && String(args?.target ?? '').startsWith('TABL_CONTENTS ')) {
+            return { content: [{ type: 'text', text: JSON.stringify({ Columns: [{ Name: 'MANDT' }], Rows: [{ MANDT: '200' }] }) }] };
+          }
+          if (action === 'read' && String(args?.target ?? '').startsWith('TABL ')) {
+            return { content: [{ type: 'text', text: JSON.stringify({ name: 'T000', fields: [] }) }] };
+          }
+          if (action === 'read' && String(args?.target ?? '').startsWith('CLAS ')) {
+            return { content: [{ type: 'text', text: clasSource }] };
+          }
+          if (action === 'analyze' && pType === 'syntax_check') {
+            return { content: [{ type: 'text', text: 'No syntax errors found' }] };
+          }
+          if (action === 'test' && pType === 'atc') {
+            return { content: [{ type: 'text', text: '0 findings' }] };
+          }
+          if (action === 'test') {
+            return { content: [{ type: 'text', text: '{"passed":1,"failed":0}' }] };
+          }
+          throw new Error(`Unexpected SAP call: ${JSON.stringify(args)}`);
+        },
+      });
+
+      const trs = await listSapTransports(ctx, { serverName: 'abap-adt-hf' });
+      assert.equal(trs.length, 1);
+      assert.equal(trs[0].trkorr, 'D31K993002');
+
+      const dumps = await listSapDumps(ctx, { serverName: 'abap-adt-hf', limit: 5 });
+      assert.equal(dumps.length, 1);
+      assert.equal(dumps[0].exceptionType, 'MOVE_CAST_ERROR');
+      assert.equal(dumps[0].date, '2026-12-18');
+      assert.equal(dumps[0].time, '03:14:15');
+
+      const dumpDetail = await getSapDumpDetail(ctx, { serverName: 'abap-adt-hf', dumpId: 'DUMP-1' });
+      assert.ok(dumpDetail.rawText.includes('DUMP-1'));
+
+      const inactive = await listSapInactiveObjects(ctx, { serverName: 'abap-adt-hf' });
+      assert.equal(inactive.length, 1);
+      assert.equal(inactive[0].objectName, 'ZHF_INACTIVE');
+
+      const hits = await searchSapObjects(ctx, { serverName: 'abap-adt-hf', query: 'ZFIC0021*' });
+      assert.equal(hits.length, 1);
+      assert.equal(hits[0].objectName, 'ZFIC0021');
+      assert.equal(hits[0].packageName, 'ZC3PC');
+
+      const impact = await getObjectImpact(ctx, {
+        serverName: 'abap-adt-hf',
+        objectType: 'PROG',
+        objectName: 'ZFIC0021',
+      });
+      assert.equal(impact.references.length, 1);
+      assert.equal(impact.references[0].objectName, 'ZCALLER');
+
+      const tablSrc = await readSapObjectSource(ctx, {
+        serverName: 'abap-adt-hf',
+        objectType: 'TABL',
+        objectName: 'T000',
+        previewRows: 5,
+      });
+      assert.ok(tablSrc.tablePreviewText?.includes('MANDT'));
+
+      const detach = attachAbapInterceptor(ctx, git, store);
+      let clasSource = 'CLASS zcl_hf_qual DEFINITION. ENDCLASS.\n';
+      const sess = await store.startSession('V11');
+      await simulateToolCall(
+        'v11-edit',
+        'mcp__abap-adt-hf__SAP',
+        {
+          action: 'edit',
+          target: 'CLAS ZCL_HF_QUAL',
+          params: { source: 'CLASS zcl_hf_qual DEFINITION. PUBLIC SECTION. ENDCLASS.\n' },
+        },
+        async () => {
+          clasSource = 'CLASS zcl_hf_qual DEFINITION. PUBLIC SECTION. ENDCLASS.\n';
+          return { content: [{ type: 'text', text: 'ok' }] };
+        },
+      );
+      const qRes = await runSessionQualityChecks(ctx, git, store, sess.id, {});
+      assert.equal(qRes?.summary.checkedCount, 3);
+      assert.equal(qRes?.summary.passedCount, 3);
+      assert.ok(seenCalls.some((c) => c.action === 'analyze' && (c.params as any)?.type === 'syntax_check'));
+      assert.ok(seenCalls.some((c) => c.action === 'test' && (c.params as any)?.type === 'atc'));
+      assert.ok(seenCalls.some((c) => c.action === 'test' && !(c.params as any)?.type));
+      detach();
+
+      // Thrown errors from dsh-mcp-client must be surfaced, not masked as "未挂载"
+      registeredTools.set('mcp__abap-adt-err__SAP', {
+        execute: async () => {
+          throw new Error('Transports disabled by --read-only');
+        },
+      });
+      await assert.rejects(
+        () => listSapTransports(ctx, { serverName: 'abap-adt-err' }),
+        /Transports disabled by --read-only/,
+      );
+      await assert.rejects(
+        () => listSapDumps(ctx, { serverName: 'abap-adt-err' }),
+        /Transports disabled by --read-only/,
+      );
+      await assert.rejects(
+        () => listSapInactiveObjects(ctx, { serverName: 'abap-adt-err' }),
+        /Transports disabled by --read-only/,
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('V12: SE80 package inventory, function group members, typed search, routes & client helpers', async () => {
+    // 1. Pure SE80 client helpers
+    const includes = extractIncludesFromSource(
+      "* comment\nREPORT zfic0021.\nINCLUDE zfic0021_top.\nINCLUDE zfic0021_f01.\nINCLUDE zfic0021_top.\n",
+    );
+    assert.deepEqual(includes, ['ZFIC0021_TOP', 'ZFIC0021_F01']);
+
+    assert.deepEqual(
+      extractLineNavTargets("  CALL FUNCTION 'Z3D_MBDOC8_OUTBOUND_N' EXPORTING iv_x = 1."),
+      [{ objectType: 'FUNC', objectName: 'Z3D_MBDOC8_OUTBOUND_N', label: 'FUNC Z3D_MBDOC8_OUTBOUND_N' }],
+    );
+    assert.deepEqual(
+      extractLineNavTargets('  DATA(lo) = NEW zcl_po_helper( ).'),
+      [{ objectType: 'CLAS', objectName: 'ZCL_PO_HELPER', label: 'CLAS ZCL_PO_HELPER' }],
+    );
+    assert.deepEqual(
+      extractLineNavTargets('* CALL FUNCTION \'Z_IGNORED\''),
+      [],
+    );
+
+    const se11 = parseSe11Fields(
+      "@EndUserText.label : 'Clients'\ndefine table t000 {\n  key mandt : mandt not null;\n  @EndUserText.label : 'Name'\n  mtext : mtext_d not null;\n  include zext_str;\n}\n",
+    );
+    assert.equal(se11.length, 3);
+    assert.equal(se11[0].isKey, true);
+    assert.equal(se11[0].fieldName, 'mandt');
+    assert.equal(se11[1].description, 'Name');
+    assert.equal(se11[2].dataType, 'INCLUDE');
+
+    const grouped = groupObjectsBySe80Category([
+      { serverName: 's', objectType: 'PROG', objectName: 'ZP1' },
+      { serverName: 's', objectType: 'CLAS', objectName: 'ZC1' },
+      { serverName: 's', objectType: 'TABL', objectName: 'ZT1' },
+    ]);
+    assert.deepEqual(
+      grouped.map((g) => g.id),
+      ['PROG', 'OO', 'DDIC'],
+    );
+
+    // 2. Backend SE80 package + FUGR + typed search + HTTP routes
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-v05-v12-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+      const { ctx, registeredTools } = createTestHarness();
+
+      registeredTools.set('mcp__abap-adt-se80__SAP', {
+        execute: async (args: any) => {
+          const action = String(args?.action ?? '');
+          const target = String(args?.target ?? '');
+          if (action === 'read' && target === 'DEVC ZC3PC_FICO') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    package: 'ZC3PC_FICO',
+                    subpackages: ['ZC3PC_FICO_SUB'],
+                    objects: [
+                      { type: 'DEVC', name: 'ZC3PC_FICO', author: 'DEV1' },
+                      { type: 'PROG', name: 'ZFIC0021', author: 'DEV1' },
+                      { type: 'CLAS', name: 'ZCL_FICO', author: 'DEV2' },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          if (action === 'query' && target === 'SQL') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    Rows: [{ FUNCNAME: 'Z_FM_ONE', STEXT: 'First FM' }],
+                  }),
+                },
+              ],
+            };
+          }
+          if (action === 'read' && target === 'PROG SAPLZFG_TEST') {
+            return {
+              content: [{ type: 'text', text: 'INCLUDE LZFGTESTTOP.\nINCLUDE LZFGTESTUXX.\n' }],
+            };
+          }
+          if (action === 'search') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    results: [
+                      { URI: '/sap/bc/adt/programs/programs/zfic0021', Type: 'PROG/P', Name: 'ZFIC0021', PackageName: 'ZC3PC_FICO' },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          if (action === 'system' && args?.params?.type === 'list_transports') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    transports: [
+                      {
+                        number: 'A31K900100',
+                        owner: 'DEV1',
+                        description: 'FICO fix',
+                        type: 'K',
+                        status: 'D',
+                        statusText: 'Modifiable',
+                        bucket: 'modifiable',
+                      },
+                      {
+                        number: 'A31K900099',
+                        owner: 'DEV1',
+                        description: 'Released TR',
+                        type: 'K',
+                        status: 'R',
+                        statusText: 'Released',
+                        bucket: 'released',
+                      },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          if (action === 'system' && args?.params?.type === 'get_transport') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    number: args?.params?.transport ?? 'A31K900100',
+                    owner: 'DEV1',
+                    description: 'FICO fix',
+                    type: 'K',
+                    status: 'D',
+                    statusText: 'Modifiable',
+                    tasks: [
+                      {
+                        number: 'A31K900101',
+                        owner: 'DEV1',
+                        description: 'Dev task',
+                        type: 'S',
+                        status: 'D',
+                        statusText: 'Modifiable',
+                        objects: [
+                          { pgmid: 'R3TR', type: 'PROG', name: 'ZFIC0021', wbtype: 'PROG/P' },
+                        ],
+                      },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          throw new Error(`Unexpected: ${JSON.stringify(args)}`);
+        },
+      });
+
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        searchSapObjects: (q) => searchSapObjects(ctx, q),
+        getSapPackageInventory: (q) => getSapPackageInventory(ctx, q),
+        getSapFunctionGroupMembers: (q) => getSapFunctionGroupMembers(ctx, q),
+        listSapTransports: (q) => listSapTransports(ctx, q),
+        getSapTransportDetail: (q) => getSapTransportDetail(ctx, q),
+      });
+
+      const makeReq = (urlPath: string) =>
+        ({
+          method: 'GET',
+          url: urlPath,
+          headers: { host: '127.0.0.1:3000' },
+          socket: {},
+          on(ev: string, fn: () => void) {
+            if (ev === 'end') fn();
+            return this;
+          },
+        }) as any;
+      const makeRes = () => {
+        let status = 200;
+        let body = '';
+        return {
+          res: {
+            destroyed: false,
+            writableEnded: false,
+            writeHead(code: number) {
+              status = code;
+            },
+            end(txt?: string) {
+              if (txt) body += txt;
+            },
+          } as any,
+          read: () => ({ status, json: JSON.parse(body || '{}') }),
+        };
+      };
+
+      const pkgR = makeRes();
+      await handler(makeReq('/dsh-abap-diff/sap/package?server=abap-adt-se80&package=zc3pc_fico'), pkgR.res);
+      assert.equal(pkgR.read().status, 200);
+      assert.equal(pkgR.read().json.packageName, 'ZC3PC_FICO');
+      assert.equal(pkgR.read().json.subpackages[0].name, 'ZC3PC_FICO_SUB');
+      assert.equal(pkgR.read().json.objects.length, 2);
+
+      const fugrR = makeRes();
+      await handler(makeReq('/dsh-abap-diff/sap/fugr?server=abap-adt-se80&name=zfg_test'), fugrR.res);
+      assert.equal(fugrR.read().status, 200);
+      assert.equal(fugrR.read().json.functions[0].name, 'Z_FM_ONE');
+      assert.deepEqual(fugrR.read().json.includes, ['LZFGTESTTOP', 'LZFGTESTUXX']);
+
+      const srchR = makeRes();
+      await handler(makeReq('/dsh-abap-diff/sap/search?server=abap-adt-se80&q=ZFIC*&type=PROG'), srchR.res);
+      assert.equal(srchR.read().status, 200);
+      assert.equal(srchR.read().json.hits[0].objectType, 'PROG');
+
+      const trListR = makeRes();
+      await handler(makeReq('/dsh-abap-diff/sap/transports?server=abap-adt-se80&user=DEV1'), trListR.res);
+      assert.equal(trListR.read().status, 200);
+      assert.equal(trListR.read().json.transports.length, 2);
+      assert.equal(trListR.read().json.transports[0].statusText, 'Modifiable');
+      assert.equal(trListR.read().json.transports[0].bucket, 'modifiable');
+      assert.equal(trListR.read().json.transports[1].statusText, 'Released');
+      assert.equal(trListR.read().json.transports[1].bucket, 'released');
+
+      const trDetailR = makeRes();
+      await handler(makeReq('/dsh-abap-diff/sap/transport-detail?server=abap-adt-se80&tr=A31K900100'), trDetailR.res);
+      assert.equal(trDetailR.read().status, 200);
+      assert.equal(trDetailR.read().json.trkorr, 'A31K900100');
+      assert.equal(trDetailR.read().json.statusText, 'Modifiable');
+      assert.equal(trDetailR.read().json.tasks[0].trkorr, 'A31K900101');
+      assert.equal(trDetailR.read().json.tasks[0].objects[0].objectName, 'ZFIC0021');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

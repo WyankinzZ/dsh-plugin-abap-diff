@@ -1,5 +1,5 @@
 import type { SapSystemInfoSnapshot } from '../shared/types.ts';
-import { hasMcpTool, invokeReadTool } from './mcp-reader.ts';
+import { hasMcpTool, invokeReadToolResult } from './mcp-reader.ts';
 import { mapWithConcurrency, type SessionStore } from './session-store.ts';
 import { detectToolOutputError } from './tool-registry.ts';
 
@@ -69,10 +69,10 @@ export async function probeSapServerInfo(
   let lastError: string | null = null;
 
   if (hasSysInfo) {
-    const out = await invokeReadTool(ctx, srv, 'GetSystemInfo', {});
-    const err = out === null ? 'GetSystemInfo 调用失败或超时' : detectToolOutputError(undefined, out);
-    if (!err && out) {
-      mergeSnapshotFromText(acc, out);
+    const res = await invokeReadToolResult(ctx, srv, 'GetSystemInfo', {});
+    const err = res.output === null ? (res.error || 'GetSystemInfo 调用失败或超时') : detectToolOutputError(undefined, res.output);
+    if (!err && res.output) {
+      mergeSnapshotFromText(acc, res.output);
       succeeded++;
     } else {
       lastError = err;
@@ -80,10 +80,10 @@ export async function probeSapServerInfo(
   }
 
   if (hasConnInfo) {
-    const out = await invokeReadTool(ctx, srv, 'GetConnectionInfo', {});
-    const err = out === null ? 'GetConnectionInfo 调用失败或超时' : detectToolOutputError(undefined, out);
-    if (!err && out) {
-      mergeSnapshotFromText(acc, out);
+    const res = await invokeReadToolResult(ctx, srv, 'GetConnectionInfo', {});
+    const err = res.output === null ? (res.error || 'GetConnectionInfo 调用失败或超时') : detectToolOutputError(undefined, res.output);
+    if (!err && res.output) {
+      mergeSnapshotFromText(acc, res.output);
       succeeded++;
     } else {
       lastError = err;
@@ -91,13 +91,13 @@ export async function probeSapServerInfo(
   }
 
   if (succeeded === 0 && hasHyper) {
-    const out = await invokeReadTool(ctx, srv, 'SAP', {
+    const res = await invokeReadToolResult(ctx, srv, 'SAP', {
       action: 'system',
       params: { type: 'system_info' },
     });
-    const err = out === null ? 'SAP system_info 调用失败或超时' : detectToolOutputError(undefined, out);
-    if (!err && out) {
-      mergeSnapshotFromText(acc, out);
+    const err = res.output === null ? (res.error || 'SAP system_info 调用失败或超时') : detectToolOutputError(undefined, res.output);
+    if (!err && res.output) {
+      mergeSnapshotFromText(acc, res.output);
       succeeded++;
     } else {
       lastError = err;

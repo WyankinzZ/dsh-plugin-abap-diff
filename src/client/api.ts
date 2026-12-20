@@ -8,11 +8,14 @@ import type {
   ReconcileSummary,
   SapDumpDetail,
   SapDumpSummary,
+  SapFunctionGroupMembers,
   SapInactiveItem,
   SapObjectRef,
+  SapPackageInventory,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
+  SapTransportDetail,
   SapTransportItem,
   StorageStats,
   TrackerStateSummary,
@@ -110,9 +113,17 @@ export const abapDiffApi = {
       `${API_BASE}/sap/impact?${params.toString()}`,
     );
   },
-  searchSapObjects: (serverName: string, query: string, limit = 30) =>
+  searchSapObjects: (serverName: string, query: string, limit = 30, objectType?: string) =>
     fetchJson<{ hits: SapSearchHit[] }>(
-      `${API_BASE}/sap/search?server=${encodeURIComponent(serverName)}&q=${encodeURIComponent(query)}&limit=${limit}`,
+      `${API_BASE}/sap/search?server=${encodeURIComponent(serverName)}&q=${encodeURIComponent(query)}&limit=${limit}${objectType ? `&type=${encodeURIComponent(objectType)}` : ''}`,
+    ),
+  getSapPackageInventory: (serverName: string, packageName: string) =>
+    fetchJson<SapPackageInventory>(
+      `${API_BASE}/sap/package?server=${encodeURIComponent(serverName)}&package=${encodeURIComponent(packageName)}`,
+    ),
+  getSapFunctionGroupMembers: (serverName: string, functionGroup: string) =>
+    fetchJson<SapFunctionGroupMembers>(
+      `${API_BASE}/sap/fugr?server=${encodeURIComponent(serverName)}&name=${encodeURIComponent(functionGroup)}`,
     ),
   readSapObjectSource: (query: {
     serverName: string;
@@ -139,6 +150,10 @@ export const abapDiffApi = {
   listSapTransports: (serverName: string, user?: string) =>
     fetchJson<{ transports: SapTransportItem[] }>(
       `${API_BASE}/sap/transports?server=${encodeURIComponent(serverName)}${user ? `&user=${encodeURIComponent(user)}` : ''}`,
+    ),
+  getSapTransportDetail: (serverName: string, trkorr: string) =>
+    fetchJson<SapTransportDetail>(
+      `${API_BASE}/sap/transport-detail?server=${encodeURIComponent(serverName)}&tr=${encodeURIComponent(trkorr)}`,
     ),
   listSapDumps: (serverName: string, opts: { user?: string; program?: string; limit?: number } = {}) => {
     const params = new URLSearchParams({ server: serverName });

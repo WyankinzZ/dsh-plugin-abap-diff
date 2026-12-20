@@ -444,6 +444,13 @@ describe('v0.4 Phase 1-5 acceptance suite (U1-U8)', () => {
     assert.equal(hyperAtc?.kind, 'atc');
     assert.equal(hyperAtc?.objectName, 'ZCL_QUAL');
 
+    const hyperSyntax = resolveQualityCheckIntent('abap-adt', 'SAP', {
+      action: 'analyze',
+      params: { type: 'syntax_check', object_url: '/sap/bc/adt/oo/classes/zcl_qual/source/main' },
+    });
+    assert.equal(hyperSyntax?.kind, 'syntax');
+    assert.equal(hyperSyntax?.objectName, 'ZCL_QUAL');
+
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-v04-u7-'));
     try {
       const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));

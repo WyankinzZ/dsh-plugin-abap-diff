@@ -6,10 +6,13 @@ import type {
   ReconcileSummary,
   SapDumpDetail,
   SapDumpSummary,
+  SapFunctionGroupMembers,
   SapInactiveItem,
+  SapPackageInventory,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
+  SapTransportDetail,
   SapTransportItem,
   ServerProfile,
   TrackingSession,
@@ -48,9 +51,12 @@ export interface AbapDiffHttpHandlerOptions {
   searchSapObjects?: (query: SapSearchQuery) => Promise<SapSearchHit[]>;
   readSapObjectSource?: (query: SapSourceQuery) => Promise<SapSourceResponse>;
   listSapTransports?: (query: SapTransportQuery) => Promise<SapTransportItem[]>;
+  getSapTransportDetail?: (query: { serverName: string; trkorr: string }) => Promise<SapTransportDetail>;
   listSapDumps?: (query: SapDumpsQuery) => Promise<SapDumpSummary[]>;
   getSapDumpDetail?: (query: { serverName: string; dumpId: string }) => Promise<SapDumpDetail>;
   listSapInactiveObjects?: (query: { serverName: string }) => Promise<SapInactiveItem[]>;
+  getSapPackageInventory?: (query: { serverName: string; packageName: string }) => Promise<SapPackageInventory>;
+  getSapFunctionGroupMembers?: (query: { serverName: string; functionGroup: string }) => Promise<SapFunctionGroupMembers>;
   probeServers?: (serverName?: string) => Promise<Record<string, SapSystemInfoSnapshot>>;
 }
 
@@ -486,7 +492,8 @@ export function createAbapDiffHttpHandler(
         const limitRaw = url.searchParams.get('limit');
         const limitParsed = limitRaw ? Number.parseInt(limitRaw, 10) : 30;
         const limit = Number.isFinite(limitParsed) ? Math.min(50, Math.max(1, limitParsed)) : 30;
-        const hits = await options.searchSapObjects({ serverName, query: q, limit });
+        const objectType = (url.searchParams.get('type') ?? '').trim().toUpperCase() || undefined;
+        const hits = await options.searchSapObjects({ serverName, query: q, ...(objectType ? { objectType } : {}), limit });
         sendJson(res, 200, { hits });
         return;
       }
@@ -544,6 +551,26 @@ export function createAbapDiffHttpHandler(
         return;
       }
 
+      if (method === 'GET' && pathPart === 'sap/transport-detail') {
+        if (typeof options.getSapTransportDetail !== 'function') {
+          sendJson(res, 501, { error: 'SAP transport detail is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const trkorr = (url.searchParams.get('tr') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!trkorr) {
+          sendJson(res, 400, { error: 'Missing required query parameter: tr' });
+          return;
+        }
+        const detail = await options.getSapTransportDetail({ serverName, trkorr });
+        sendJson(res, 200, detail);
+        return;
+      }
+
       if (method === 'GET' && pathPart === 'sap/dumps') {
         if (typeof options.listSapDumps !== 'function') {
           sendJson(res, 501, { error: 'SAP dump list is not configured' });
@@ -597,6 +624,46 @@ export function createAbapDiffHttpHandler(
         }
         const items = await options.listSapInactiveObjects({ serverName });
         sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/package') {
+        if (typeof options.getSapPackageInventory !== 'function') {
+          sendJson(res, 501, { error: 'SAP package browser is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const packageName = (url.searchParams.get('package') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!packageName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: package' });
+          return;
+        }
+        const inventory = await options.getSapPackageInventory({ serverName, packageName });
+        sendJson(res, 200, inventory);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/fugr') {
+        if (typeof options.getSapFunctionGroupMembers !== 'function') {
+          sendJson(res, 501, { error: 'SAP function group browser is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const functionGroup = (url.searchParams.get('name') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!functionGroup) {
+          sendJson(res, 400, { error: 'Missing required query parameter: name' });
+          return;
+        }
+        const members = await options.getSapFunctionGroupMembers({ serverName, functionGroup });
+        sendJson(res, 200, members);
         return;
       }
 

@@ -6,7 +6,7 @@ import type {
   TouchedObjectRecord,
   TrackingSession,
 } from '../shared/types.ts';
-import { hasMcpTool, invokeReadTool, tryReadTarget } from './mcp-reader.ts';
+import { hasMcpTool, invokeReadToolResult, tryReadTarget } from './mcp-reader.ts';
 import { mapWithConcurrency, type SessionStore } from './session-store.ts';
 import type { ShadowGitRepo } from './shadow-git.ts';
 import {
@@ -155,15 +155,15 @@ export async function fetchInactiveObjects(
 ): Promise<{ supported: boolean; parsed: InactiveParseResult; error?: string }> {
   const expertTool = `mcp__${serverName}__GetInactiveObjects`;
   if (hasMcpTool(ctx, expertTool)) {
-    const out = await invokeReadTool(ctx, serverName, 'GetInactiveObjects', {});
-    if (out === null) {
+    const res = await invokeReadToolResult(ctx, serverName, 'GetInactiveObjects', {});
+    if (res.output === null) {
       return {
         supported: false,
         parsed: { keys: new Set(), untypedNames: new Set() },
-        error: 'GetInactiveObjects 调用失败或超时',
+        error: res.error || 'GetInactiveObjects 调用失败或超时',
       };
     }
-    const err = detectToolOutputError(undefined, out);
+    const err = detectToolOutputError(undefined, res.output);
     if (err) {
       return {
         supported: false,
@@ -171,24 +171,40 @@ export async function fetchInactiveObjects(
         error: err,
       };
     }
-    return { supported: true, parsed: parseInactiveObjectsOutput(out) };
+    return { supported: true, parsed: parseInactiveObjectsOutput(res.output) };
   }
 
   const hyperTool = `mcp__${serverName}__SAP`;
   if (hasMcpTool(ctx, hyperTool)) {
-    const candidates = [
+    const candidates: Array<Record<string, unknown>> = [
+      { action: 'analyze', params: { type: 'inactive_objects' } },
       { action: 'system', target: 'INACTIVE_OBJECTS' },
       { action: 'read', target: 'INACTIVE_OBJECTS' },
     ];
+    let lastError: string | undefined;
     for (const args of candidates) {
-      const out = await invokeReadTool(ctx, serverName, 'SAP', args);
-      if (out === null) continue;
-      if (/\bunknown\b|\bunsupported\b|\binvalid\s+(?:action|target)\b|not\s+supported/i.test(out)) {
+      const res = await invokeReadToolResult(ctx, serverName, 'SAP', args);
+      if (res.output === null) {
+        if (res.error) lastError = res.error;
         continue;
       }
-      const err = detectToolOutputError(undefined, out);
-      if (err) continue;
-      return { supported: true, parsed: parseInactiveObjectsOutput(out) };
+      if (/\bunknown\b|\bunsupported\b|\binvalid\s+(?:action|target)\b|not\s+supported|no handler found/i.test(res.output)) {
+        lastError = res.output;
+        continue;
+      }
+      const err = detectToolOutputError(undefined, res.output);
+      if (err) {
+        lastError = err;
+        continue;
+      }
+      return { supported: true, parsed: parseInactiveObjectsOutput(res.output) };
+    }
+    if (lastError) {
+      return {
+        supported: false,
+        parsed: { keys: new Set(), untypedNames: new Set() },
+        error: lastError,
+      };
     }
   }
 

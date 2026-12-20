@@ -91,10 +91,12 @@ export function resolveQualityCheckIntent(
 
   if (rawToolName === 'SAP') {
     const action = (asString(args.action) ?? '').toLowerCase();
-    if (action !== 'test' && action !== 'check') return null;
     const targetStr = asString(args.target) ?? '';
     const params = (args.params && typeof args.params === 'object' ? args.params : {}) as Record<string, unknown>;
     const pType = (asString(params.type) ?? '').toLowerCase();
+    if (action !== 'test' && action !== 'check' && !(action === 'analyze' && pType.includes('syntax'))) {
+      return null;
+    }
     const combined = `${pType} ${targetStr.toLowerCase()}`;
 
     let kind: QualityCheckKind = 'unitTest';

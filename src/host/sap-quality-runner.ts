@@ -7,7 +7,7 @@ import type {
   TrackingSession,
 } from '../shared/types.ts';
 import { summarizeToolResult } from './mcp-monitor.ts';
-import { hasMcpTool, invokeReadTool, tryReadTarget } from './mcp-reader.ts';
+import { hasMcpTool, invokeReadToolResult, tryReadTarget } from './mcp-reader.ts';
 import { parseQualityCheckOutput } from './quality-parser.ts';
 import { buildTargetSpecForRecord, extractParentForRecord } from './sap-reconcile.ts';
 import { mapWithConcurrency, type SessionStore } from './session-store.ts';
@@ -170,9 +170,13 @@ export async function runSessionQualityChecks(
       } else {
         rawToolName = 'SAP';
         callArgs = {
-          action: 'check',
-          target: `${type} ${record.objectName}`,
-          params: { type: 'syntax', content, ...(record.includeType ? { include: record.includeType } : {}) },
+          action: 'analyze',
+          params: {
+            type: 'syntax_check',
+            ...(objectUrl ? { object_url: objectUrl } : { object_type: type, object_name: record.objectName }),
+            content,
+            ...(record.includeType ? { include: record.includeType } : {}),
+          },
         };
       }
     } else if (kind === 'atc') {
@@ -186,9 +190,12 @@ export async function runSessionQualityChecks(
       } else {
         rawToolName = 'SAP';
         callArgs = {
-          action: 'check',
-          target: `${type} ${record.objectName}`,
-          params: { type: 'atc', max_results: 100 },
+          action: 'test',
+          params: {
+            type: 'atc',
+            ...(objectUrl ? { object_url: objectUrl } : { object_type: type, object_name: record.objectName }),
+            max_results: 100,
+          },
         };
       }
     } else {
@@ -204,7 +211,11 @@ export async function runSessionQualityChecks(
         callArgs = {
           action: 'test',
           target: `${type} ${record.objectName}`,
-          params: { type: 'unit', include_dangerous: false, include_long: false },
+          params: {
+            ...(objectUrl ? { object_url: objectUrl } : {}),
+            include_dangerous: false,
+            include_long: false,
+          },
         };
       }
     }
@@ -234,8 +245,9 @@ export async function runSessionQualityChecks(
     };
     await store.recordMcpCallStart(mcpEvent);
 
-    const out = await invokeReadTool(ctx, record.serverName, rawToolName, callArgs);
-    const toolErr = out === null ? `${rawToolName} 调用失败或超时` : detectToolOutputError(undefined, out);
+    const res = await invokeReadToolResult(ctx, record.serverName, rawToolName, callArgs);
+    const out = res.output;
+    const toolErr = out === null ? (res.error || `${rawToolName} 调用失败或超时`) : detectToolOutputError(undefined, out);
 
     await store.recordMcpCallEnd(mcpEventId, {
       status: toolErr ? 'error' : 'success',
