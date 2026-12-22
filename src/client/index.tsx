@@ -59,7 +59,7 @@ export function apply(ctx: any): void {
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 45,
-          label: () => 'ABAP Diff',
+          label: () => 'SAP Lens',
         },
         (props: { size?: number }) => <AbapDiffNavIcon size={props?.size ?? 16} />,
       ),

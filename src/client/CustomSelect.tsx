@@ -16,8 +16,11 @@ interface CustomSelectProps {
   title?: string;
   align?: 'left' | 'right';
   fullWidth?: boolean;
+  minTriggerWidth?: number;
   maxTriggerWidth?: number;
   menuMinWidth?: number;
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }
 
 export function CustomSelect({
@@ -28,17 +31,40 @@ export function CustomSelect({
   title,
   align = 'left',
   fullWidth = false,
+  minTriggerWidth,
   maxTriggerWidth,
   menuMinWidth = 220,
+  searchable = false,
+  searchPlaceholder = '输入关键字搜索...',
 }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
   const [hoverIdx, setHoverIdx] = useState(-1);
+  const [searchQuery, setSearchQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const selected = useMemo(
     () => options.find((opt) => opt.value === value) ?? null,
     [options, value],
   );
+
+  const filteredOptions = useMemo(() => {
+    if (!searchable) return options;
+    const tokens = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return options;
+    return options.filter((opt) => {
+      const haystack = `${opt.value} ${opt.label} ${opt.description ?? ''} ${opt.badge ?? ''}`.toLowerCase();
+      return tokens.every((tk) => haystack.includes(tk));
+    });
+  }, [options, searchable, searchQuery]);
+
+  useEffect(() => {
+    if (!open || !searchable) return;
+    const raf = requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, searchable]);
 
   useEffect(() => {
     if (!open) return;
@@ -52,15 +78,19 @@ export function CustomSelect({
         setOpen(false);
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
-        setHoverIdx((prev) => (options.length === 0 ? -1 : (prev + 1) % options.length));
+        setHoverIdx((prev) =>
+          filteredOptions.length === 0 ? -1 : (prev + 1) % filteredOptions.length,
+        );
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         setHoverIdx((prev) =>
-          options.length === 0 ? -1 : (prev - 1 + options.length) % options.length,
+          filteredOptions.length === 0
+            ? -1
+            : (prev - 1 + filteredOptions.length) % filteredOptions.length,
         );
-      } else if (e.key === 'Enter' && hoverIdx >= 0 && options[hoverIdx]) {
+      } else if (e.key === 'Enter' && hoverIdx >= 0 && filteredOptions[hoverIdx]) {
         e.preventDefault();
-        onChange(options[hoverIdx].value);
+        onChange(filteredOptions[hoverIdx].value);
         setOpen(false);
       }
     };
@@ -70,12 +100,13 @@ export function CustomSelect({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open, options, hoverIdx, onChange]);
+  }, [open, filteredOptions, hoverIdx, onChange]);
 
   const toggleOpen = () => {
     setOpen((prev) => {
       const next = !prev;
       if (next) {
+        setSearchQuery('');
         const idx = options.findIndex((o) => o.value === value);
         setHoverIdx(idx >= 0 ? idx : 0);
       }
@@ -87,7 +118,10 @@ export function CustomSelect({
     <div
       ref={rootRef}
       className={`abap-cselect ${fullWidth ? 'full' : ''} ${open ? 'open' : ''}`}
-      style={maxTriggerWidth ? { maxWidth: maxTriggerWidth } : undefined}
+      style={{
+        ...(minTriggerWidth ? { minWidth: minTriggerWidth } : {}),
+        ...(maxTriggerWidth ? { maxWidth: maxTriggerWidth } : {}),
+      }}
     >
       <button
         type="button"
@@ -125,10 +159,27 @@ export function CustomSelect({
           style={{ minWidth: fullWidth ? '100%' : menuMinWidth }}
           role="listbox"
         >
-          {options.length === 0 ? (
-            <div className="abap-cselect-empty">暂无可选项</div>
+          {searchable && (
+            <div className="abap-cselect-search-wrap">
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="abap-cselect-search"
+                placeholder={searchPlaceholder}
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setHoverIdx(0);
+                }}
+              />
+            </div>
+          )}
+          {filteredOptions.length === 0 ? (
+            <div className="abap-cselect-empty">
+              {searchable && searchQuery.trim() ? '无匹配字段' : '暂无可选项'}
+            </div>
           ) : (
-            options.map((opt, idx) => {
+            filteredOptions.map((opt, idx) => {
               const isSelected = opt.value === value;
               const isHovered = idx === hoverIdx;
               return (

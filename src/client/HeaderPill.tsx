@@ -91,7 +91,7 @@ export function HeaderPill({ dshSessionId: _dshSessionId, onOpenPanel }: HeaderP
         type="button"
         className="abap-header-pill-btn"
         onClick={onOpenPanel}
-        title="打开 ABAP Diff 工作台"
+        title="打开 SAP Lens 工作台"
       >
         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
           <circle cx="4" cy="4" r="1.7" />
@@ -99,7 +99,7 @@ export function HeaderPill({ dshSessionId: _dshSessionId, onOpenPanel }: HeaderP
           <circle cx="12" cy="6" r="1.7" />
           <path d="M4 5.7v4.6M12 7.7c0 2.4-2.4 2.6-8 2.6" />
         </svg>
-        <span>Diff</span>
+        <span>SAP Lens</span>
         {hasReadOnlyLock && (
           <svg
             width="11"

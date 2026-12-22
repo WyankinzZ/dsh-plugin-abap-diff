@@ -64,10 +64,21 @@ export interface SapSystemInfoSnapshot {
   fetchedAt: string;
 }
 
+export interface ServerWritePolicy {
+  allowEditSource?: boolean;
+  allowCreateObject?: boolean;
+  allowDeleteObject?: boolean;
+  allowActivate?: boolean;
+  allowTransport?: boolean;
+  allowQualityRun?: boolean;
+  allowBusinessExec?: boolean;
+}
+
 export interface ServerProfile {
   envTag?: SapEnvTag;
   label?: string;
   readOnlyLock?: boolean;
+  writePolicy?: ServerWritePolicy;
 }
 
 export interface ActiveRunningMcpItem {
@@ -379,4 +390,257 @@ export interface SapFunctionGroupMembers {
   functions: Array<{ name: string; description?: string }>;
   includes: string[];
   fetchedAt: string;
+}
+
+export interface SapTableFieldMeta {
+  fieldName: string;
+  isKey: boolean;
+  dataElement?: string;
+  dataType?: string;
+  length?: number;
+  description?: string;
+  position: number;
+}
+
+export interface SapTableSchema {
+  serverName: string;
+  tableName: string;
+  description?: string;
+  fields: SapTableFieldMeta[];
+  fetchedAt: string;
+}
+
+export interface SapTableColumnMeta {
+  name: string;
+  label?: string;
+  type?: string;
+  isKey?: boolean;
+  sourceTable?: string;
+  sourceAlias?: string;
+  sourceField?: string;
+}
+
+export interface SapJoinPair {
+  leftAlias: string;
+  leftField: string;
+  rightField: string;
+}
+
+export interface SapJoinClauseInput {
+  alias: string;
+  tableName: string;
+  joinType: 'INNER' | 'LEFT';
+  onPairs: SapJoinPair[];
+}
+
+export interface SapRelatedTableItem {
+  tableName: string;
+  description?: string;
+  fieldName: string;
+  isKey: boolean;
+  relation: 'fk' | 'same_element';
+}
+
+export interface SapRelatedTablesResult {
+  serverName: string;
+  tableName: string;
+  fieldName: string;
+  dataElement?: string;
+  items: SapRelatedTableItem[];
+}
+
+export interface SapTableQueryResult {
+  serverName: string;
+  tableName?: string;
+  sql: string;
+  columns: SapTableColumnMeta[];
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  truncated: boolean;
+  fetchedAt: string;
+}
+
+export interface SapTableCompareDiffField {
+  field: string;
+  label?: string;
+  valueA: string;
+  valueB: string;
+}
+
+export interface SapTableCompareRow {
+  keyDisplay: string;
+  keyValues: Record<string, string>;
+  status: 'onlyA' | 'onlyB' | 'diff' | 'same';
+  rowA?: Record<string, unknown>;
+  rowB?: Record<string, unknown>;
+  diffs?: SapTableCompareDiffField[];
+}
+
+export interface SapTableCompareResult {
+  serverA: string;
+  serverB: string;
+  tableName: string;
+  keyFields: string[];
+  columns: SapTableColumnMeta[];
+  rows: SapTableCompareRow[];
+  summary: {
+    onlyA: number;
+    onlyB: number;
+    diff: number;
+    same: number;
+    totalA: number;
+    totalB: number;
+  };
+  fetchedAt: string;
+}
+
+export interface SapAppLogMessage {
+  number?: string;
+  type?: string;
+  id?: string;
+  no?: string;
+  text: string;
+  timestamp?: string;
+}
+
+export interface SapAppLogEntry {
+  logNumber: string;
+  object?: string;
+  subObject?: string;
+  program?: string;
+  user?: string;
+  at?: string;
+  messageCount: number;
+  messages: SapAppLogMessage[];
+}
+
+export interface SapJobStep {
+  step: number;
+  program?: string;
+  variant?: string;
+  user?: string;
+  status?: string;
+  spoolNumber?: string;
+}
+
+export interface SapJobItem {
+  name: string;
+  count: string;
+  status: string;
+  statusText?: string;
+  user?: string;
+  server?: string;
+  started?: string;
+  ended?: string;
+  duration?: string;
+  steps: SapJobStep[];
+}
+
+export interface SapFunctionParamMeta {
+  name: string;
+  paramType: 'I' | 'E' | 'C' | 'T' | string;
+  structure?: string;
+  defaultVal?: string;
+  optional: boolean;
+  description?: string;
+}
+
+export interface SapFunctionDescribeResult {
+  serverName: string;
+  functionName: string;
+  description?: string;
+  params: SapFunctionParamMeta[];
+  fetchedAt: string;
+}
+
+export interface SapFunctionExecuteResult {
+  serverName: string;
+  functionName: string;
+  mode: 'rfc' | 'debug_rfc' | 'abap';
+  testRun: boolean;
+  committed: boolean;
+  success: boolean;
+  durationMs: number;
+  result?: unknown;
+  returnMessages: Array<{ type?: string; id?: string; number?: string; message: string }>;
+  rawText: string;
+  executedAt: string;
+}
+
+export interface McpServerConfigEntry {
+  id: string;
+  serverName: string;
+  disabled?: boolean;
+  transport: string;
+  command: string;
+  args: string[];
+  cwd?: string;
+  toolCallTimeoutMs?: number;
+  reconnectEnabled?: boolean;
+  reconnectMaxAttempts?: number;
+  env: Record<string, string>;
+  sapUrl?: string;
+  sapUser?: string;
+  sapClient?: string;
+  sapLanguage?: string;
+  sapMode?: string;
+  sapAllowedPackages?: string;
+  sapInsecure?: boolean;
+  sapEnableTransports?: boolean;
+  sapAllowTransportableEdits?: boolean;
+  hasPassword?: boolean;
+  cliReadOnly?: boolean;
+  cliBlockFreeSql?: boolean;
+  useMirror?: boolean;
+  vspBinaryPath?: string;
+  mirrorScriptPath?: string;
+  liveConnected?: boolean;
+}
+
+export interface McpServerUpsertInput {
+  originalId?: string;
+  id?: string;
+  serverName: string;
+  disabled?: boolean;
+  command?: string;
+  cwd?: string;
+  toolCallTimeoutMs?: number;
+  sapUrl: string;
+  sapUser: string;
+  sapClient: string;
+  sapLanguage?: string;
+  sapPassword?: string;
+  sapMode?: 'hyperfocused' | 'expert';
+  sapAllowedPackages?: string;
+  sapInsecure?: boolean;
+  sapEnableTransports?: boolean;
+  sapAllowTransportableEdits?: boolean;
+  cliReadOnly?: boolean;
+  cliBlockFreeSql?: boolean;
+  useMirror?: boolean;
+  vspBinaryPath?: string;
+  mirrorScriptPath?: string;
+}
+
+export interface McpConnectionsListResult {
+  profileName: string;
+  configPath: string;
+  configExists: boolean;
+  defaults: {
+    nodePath: string;
+    vspBinaryPath: string;
+    mirrorScriptPath: string;
+    cwd: string;
+    mirrorAvailable: boolean;
+    vspAvailable: boolean;
+  };
+  servers: McpServerConfigEntry[];
+}
+
+export interface McpConnectionTestResult {
+  reachable: boolean;
+  authOk?: boolean;
+  statusCode?: number;
+  latencyMs: number;
+  message: string;
 }

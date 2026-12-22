@@ -1,6 +1,6 @@
-# dsh-plugin-abap-diff
+# SAP Lens（`dsh-plugin-abap-diff`）
 
-**DeepSeek Harness (DSH)** 插件：为 `abap-adt` MCP Server 提供**类 Git 的只读 ABAP 代码变更追踪**、**AI MCP 行为监控**与 **Web UI 内嵌分栏 Diff 对比面板**。
+**SAP Lens**（原 `ABAP Diff`）是面向 **DeepSeek Harness (DSH)** 的 **SAP 全栈开发与业务数据一体化工作台**：既为 `abap-adt` MCP 提供类 Git 的只读 ABAP 代码变更追踪、SE80 源码速查与 AI 行为监控，也覆盖业务与功能顾问的中文查数、跨端对数、日志自诊、受控造数与 UAT 验收清单场景。
 
 在 SAP ABAP 开发中，代码保存在 SAP 服务器数据库而非本地磁盘。AI 通过 ADT MCP 工具修改程序/类/函数后，开发者很难回溯“这一轮对话到底改了哪些对象、动了哪几行、调用了什么工具、目的何在”。本插件在 DSH 启动后无侵入监听 MCP 调用行为与 `abap-adt*` 写操作，在本地维护一份影子 Git 仓库（`~/.dsh/abap-diff/repo`），随时可按**轮次（Turn）**、**系统**、**TR 请求号**或**对象类型**查看精确红绿 Diff，并实时审计 AI 的每次 MCP 调用。
 
@@ -8,6 +8,12 @@
 
 ## 核心特性
 
+- **「业务」一体化工作台（v0.4.0 新增）**：
+  - **Web SE16N 数据查询与跨表接力钻取**：自动加载 `DD02T`/`DD03L`/`DD04T` 中文字段名，提供可搜索多列勾选网格、可搜索字段的可视化筛选条件、置顶/增删改收藏台账夹与 UTF-8 BOM CSV 导出；支持点击结果单元格或勾选多行批量 `IN` 接力跳查下一张表（自动拆解 `AWKEY`/`OBJNR` 拼接键、查询 `DD08L`/`DD03L` 关联表并支持顶部路径回退），以及**可视化多表 `JOIN` 构造器**与高频业务链路模板；
+  - **跨端数据对数（Config/Data Diff）**：左右双系统按主键对齐比对（自动忽略 `MANDT`），一眼识别漏传输配置与字段值差异；
+  - **SM37 后台作业与 Spool 自诊**：检索后台作业状态与执行耗时，在线阅读 Spool 输出清单，支持一键生成业务白话排障指令；
+  - **受控测试造数沙盒 & UAT 清单**：自动解析 `FUPARAREF` 接口参数（可搜索筛选）、支持 Excel 复制粘贴批导与 `TESTRUN` 试跑台账；在 QAS/PRD 或开启「只读保护锁」的系统上强制 HTTP 403 拦截写调用；代码 Diff 视图同步新增 **「生成 UAT 验收清单」**。
+- **「连接」SAP 权限连接管理（v0.4.0 新增）**：支持在工作台直接新增、编辑、克隆、启停与删除 `cordis.patch.yml` 中的 SAP MCP 连接（自动生成 `.bak-lens` 备份），提供 HTTP/HTTPS + BasicAuth 连通性检测，并支持「读写 / 仅改码 / 只读」快捷策略与细粒度权限勾选。
 - **SE80 风格对象浏览器与系统切换隔离（v0.3.3 新增）**：`SAP 速查 -> 对象源码` 支持按对象类型筛选检索、`DEVC` 开发包与 `FUGR` 函数组子树内联展开、`SE11` 表/结构字段表预览、代码点击导航（`INCLUDE` / `PERFORM` / `CALL FUNCTION`）以及多源码标签页（含右键关闭当前/其他/全部）；切换 SAP 系统时自动清理并重拉当前系统的 TR / Dump / 未激活对象列表，避免跨系统串台。
 - **代码大纲快定位与 TR 明细展开（v0.3.3 新增）**：大纲栏支持多行完整显示并提供 `定位 ▾` 关键字过滤直达；「我的 TR」展示「已释放 / 未释放」状态标记，并支持点击展开查看子任务与包含对象明细及一键查看源码。
 - **完整兼容 `vsp` `hyperfocused` 聚合工具（v0.3.3 新增）**：`SAP(action, target, params)` 全面适配 `list_transports` / `get_transport` / `list_dumps` / `get_dump` / `inactive_objects` / `references` / `callers` / `CDS_DEPS` / `TABL_CONTENTS` / `syntax_check` / `test` 等 `hyperfocused` 协议，并精确透传 SAP 真实错误信息。
@@ -38,7 +44,7 @@
 - **原生融入 DSH 界面与版本兼容**：
   - 兼容 **DSH `0.2.2+` 与最新 DSH `0.3.0-rc.1`（DSH NEXT 2.0.27-next）**，同时适配 `ToolsService.getAll()` 与 `view()` 服务扫描及 `connection.requestRejection` / `connection.admit` 准入鉴权
   - 对话顶部快捷状态胶囊（显示追踪状态、未激活提醒、只读锁标志与实时 MCP 耗时计数）
-  - 左侧导航 `ABAP Diff` 全宽工作台，支持 `/abap-diff start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | check [syntax|atc|ut] | report | gc`
+  - 左侧导航 `SAP Lens` 全宽工作台，支持 `/abap-diff start | stop | status | auto on|off | monitor on|off | mcp | inactive | sync | check [syntax|atc|ut] | report | gc`
 
 ---
 
@@ -89,7 +95,7 @@ npm test
 1. 启动 DSH Desktop 或 `dsh web`。
 2. 在对话顶部点击 **`ABAP追踪: 关`** 按钮（或输入 `/abap-diff start`）开启追踪；也可以开启「写入自动开启追踪」。
 3. 正常让 AI 借助 `abap-adt` 或其他 MCP 工具读取、检索、修改、创建或激活对象。
-4. 点击顶部的 **`Diff`** 或左侧导航栏 **`ABAP Diff`** 进入工作台：
+4. 点击顶部的 **`SAP Lens`** 或左侧导航栏 **`SAP Lens`** 进入工作台：
    - 在 **「代码 Diff」** 标签页按 **轮次 / 系统 / TR / 对象类型** 查看修改、筛选未激活对象或导出报告/Patch。
    - 切换到 **「MCP 行为监控」** 标签页实时查看 AI 调用了哪些工具、推断的调用目的、参数摘要与结果，点击「查看代码 Diff」可直达关联变更。
 5. 完成后点击 **`关闭追踪`**（或 `/abap-diff stop`），历史追踪会话及本地 Git 仓库（`~/.dsh/abap-diff/repo`）将长期保留，可在设置面板随时清理空记录或执行 Git GC 压缩。

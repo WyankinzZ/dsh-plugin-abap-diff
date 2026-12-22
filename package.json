@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.3.3",
-  "description": "DeepSeek Harness (DSH) 插件：为 abap-adt MCP 提供类 Git 的只读 ABAP 代码变更追踪、本地影子仓库与 Web UI 分栏 Diff 对比面板。",
+  "version": "0.4.0",
+  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、SE16N 中文查数、跨系统对数、SLG1/SM37 自诊与受控测试造数。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
   "license": "MIT",

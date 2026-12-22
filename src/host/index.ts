@@ -4,7 +4,25 @@ import path from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import type { AbapDiffSettings } from '../shared/types.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
+import {
+  deleteMcpConnection,
+  listMcpConnections,
+  testSapConnectionReachability,
+  toggleMcpConnectionDisabled,
+  upsertMcpConnection,
+} from './mcp-config-manager.ts';
 import { createAbapDiffHttpHandler, ROUTE_PREFIX, type AdmissionGate } from './routes.ts';
+import {
+  compareSapTableData,
+  describeSapFunction,
+  executeSapFunction,
+  getSapRelatedTables,
+  getSapTableSchema,
+  listSapAppLogs,
+  listSapJobs,
+  querySapTableData,
+  readSapSpool,
+} from './sap-business.ts';
 import {
   getObjectImpact,
   getSapDumpDetail,
@@ -156,11 +174,13 @@ export function createConnectionGate(ctx: any): AdmissionGate {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
+  const dshHomeDir = resolveDshHomeDir();
   const configuredDir = valueOf(config.dataDir);
   const dataDir =
     typeof configuredDir === 'string' && configuredDir.trim().length > 0
       ? configuredDir.trim()
-      : path.join(resolveDshHomeDir(), 'abap-diff');
+      : path.join(dshHomeDir, 'abap-diff');
+  const mcpOpts = { dshHomeDir };
   const git = new ShadowGitRepo(path.join(dataDir, 'repo'));
   const readHostConfig = (): Partial<AbapDiffSettings> => {
     const out: Partial<AbapDiffSettings> = {};
@@ -204,6 +224,20 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           getSapPackageInventory: (query) => getSapPackageInventory(ctx, query),
           getSapFunctionGroupMembers: (query) => getSapFunctionGroupMembers(ctx, query),
           probeServers: (serverName) => probeAllServers(ctx, store, serverName),
+          getSapTableSchema: (query) => getSapTableSchema(ctx, query),
+          getSapRelatedTables: (query) => getSapRelatedTables(ctx, query),
+          querySapTableData: (query) => querySapTableData(ctx, query),
+          compareSapTableData: (query) => compareSapTableData(ctx, query),
+          listSapAppLogs: (query) => listSapAppLogs(ctx, query),
+          listSapJobs: (query) => listSapJobs(ctx, query),
+          readSapSpool: (query) => readSapSpool(ctx, query),
+          describeSapFunction: (query) => describeSapFunction(ctx, query),
+          executeSapFunction: (input) => executeSapFunction(ctx, store, input),
+          listMcpConnections: () => listMcpConnections(store, mcpOpts),
+          upsertMcpConnection: (input) => upsertMcpConnection(store, input, mcpOpts),
+          toggleMcpConnection: (id, disabled) => toggleMcpConnectionDisabled(store, id, disabled, mcpOpts),
+          deleteMcpConnection: (id) => deleteMcpConnection(store, id, mcpOpts),
+          testMcpConnection: (input) => testSapConnectionReachability(input, mcpOpts),
         }),
       }),
     'abap-diff: http routes',
@@ -233,7 +267,7 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           const s = await store.startSession();
           return {
             kind: 'success',
-            text: `已启动 ABAP 变更追踪 (${s.title})，可在左侧「ABAP Diff」面板查看实时对比。`,
+            text: `已启动 ABAP 变更追踪 (${s.title})，可在左侧「SAP Lens」面板查看实时对比。`,
           };
         }
         if (sub === 'stop') {

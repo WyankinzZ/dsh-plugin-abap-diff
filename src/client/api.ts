@@ -3,18 +3,30 @@ import type {
   DiffDetailResponse,
   FileCommitHistoryItem,
   McpBehaviorEvent,
+  McpConnectionsListResult,
+  McpConnectionTestResult,
+  McpServerUpsertInput,
   QualityCheckKind,
   QualityRunSummary,
   ReconcileSummary,
+  SapAppLogEntry,
   SapDumpDetail,
   SapDumpSummary,
+  SapFunctionDescribeResult,
+  SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
+  SapJobItem,
+  SapJoinClauseInput,
   SapObjectRef,
   SapPackageInventory,
+  SapRelatedTablesResult,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
+  SapTableCompareResult,
+  SapTableQueryResult,
+  SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
   StorageStats,
@@ -170,6 +182,114 @@ export const abapDiffApi = {
     fetchJson<{ items: SapInactiveItem[] }>(
       `${API_BASE}/sap/inactive?server=${encodeURIComponent(serverName)}`,
     ),
+  getSapTableSchema: (serverName: string, tableName: string) =>
+    fetchJson<SapTableSchema>(
+      `${API_BASE}/sap/biz/table-schema?server=${encodeURIComponent(serverName)}&table=${encodeURIComponent(tableName)}`,
+    ),
+  getSapRelatedTables: (serverName: string, tableName: string, fieldName: string) =>
+    fetchJson<SapRelatedTablesResult>(
+      `${API_BASE}/sap/biz/related-tables?server=${encodeURIComponent(serverName)}&table=${encodeURIComponent(tableName)}&field=${encodeURIComponent(fieldName)}`,
+    ),
+  querySapTableData: (payload: {
+    serverName: string;
+    tableName?: string;
+    joins?: SapJoinClauseInput[];
+    sql?: string;
+    whereClause?: string;
+    fields?: string[];
+    maxRows?: number;
+  }) =>
+    fetchJson<SapTableQueryResult>(`${API_BASE}/sap/biz/query`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  compareSapTableData: (payload: {
+    serverA: string;
+    serverB: string;
+    tableName: string;
+    whereClause?: string;
+    fields?: string[];
+    maxRows?: number;
+  }) =>
+    fetchJson<SapTableCompareResult>(`${API_BASE}/sap/biz/compare`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listSapAppLogs: (
+    serverName: string,
+    opts: { object?: string; subObject?: string; program?: string; user?: string; since?: string; limit?: number } = {},
+  ) => {
+    const p = new URLSearchParams({ server: serverName });
+    if (opts.object) p.set('object', opts.object);
+    if (opts.subObject) p.set('subObject', opts.subObject);
+    if (opts.program) p.set('program', opts.program);
+    if (opts.user) p.set('user', opts.user);
+    if (opts.since) p.set('since', opts.since);
+    if (opts.limit) p.set('limit', String(opts.limit));
+    return fetchJson<{ entries: SapAppLogEntry[] }>(`${API_BASE}/sap/biz/app-logs?${p.toString()}`);
+  },
+  listSapJobs: (
+    serverName: string,
+    opts: { program?: string; user?: string; status?: string; since?: string; limit?: number } = {},
+  ) => {
+    const p = new URLSearchParams({ server: serverName });
+    if (opts.program) p.set('program', opts.program);
+    if (opts.user) p.set('user', opts.user);
+    if (opts.status) p.set('status', opts.status);
+    if (opts.since) p.set('since', opts.since);
+    if (opts.limit) p.set('limit', String(opts.limit));
+    return fetchJson<{ jobs: SapJobItem[] }>(`${API_BASE}/sap/biz/jobs?${p.toString()}`);
+  },
+  readSapSpool: (serverName: string, spoolNumber: string) =>
+    fetchJson<{ spoolNumber: string; rawText: string }>(
+      `${API_BASE}/sap/biz/spool?server=${encodeURIComponent(serverName)}&number=${encodeURIComponent(spoolNumber)}`,
+    ),
+  describeSapFunction: (serverName: string, functionName: string) =>
+    fetchJson<SapFunctionDescribeResult>(
+      `${API_BASE}/sap/biz/function-describe?server=${encodeURIComponent(serverName)}&name=${encodeURIComponent(functionName)}`,
+    ),
+  executeSapFunction: (payload: {
+    serverName: string;
+    functionName: string;
+    params?: Record<string, unknown>;
+    tables?: Record<string, Array<Record<string, unknown>>>;
+    mode?: 'rfc' | 'debug_rfc' | 'abap';
+    testRun?: boolean;
+    commit?: boolean;
+  }) =>
+    fetchJson<SapFunctionExecuteResult>(`${API_BASE}/sap/biz/function-execute`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listMcpConnections: () => fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections`),
+  upsertMcpConnection: (payload: McpServerUpsertInput) =>
+    fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections/upsert`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleMcpConnection: (id: string, disabled: boolean) =>
+    fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections/toggle`, {
+      method: 'POST',
+      body: JSON.stringify({ id, disabled }),
+    }),
+  deleteMcpConnection: (id: string) =>
+    fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testMcpConnection: (payload: {
+    id?: string;
+    serverName?: string;
+    sapUrl?: string;
+    sapUser?: string;
+    sapClient?: string;
+    sapLanguage?: string;
+    sapPassword?: string;
+    sapInsecure?: boolean;
+  }) =>
+    fetchJson<McpConnectionTestResult>(`${API_BASE}/mcp/connections/test`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   probeServers: (serverName?: string) =>
     fetchJson<{ serverInfos: Record<string, SapSystemInfoSnapshot> }>(
       `${API_BASE}/servers/probe`,

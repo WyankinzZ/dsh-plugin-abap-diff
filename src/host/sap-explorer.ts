@@ -327,7 +327,7 @@ function detectLanguageForType(objectType: string): 'abap' | 'cds' | 'json' {
   return 'abap';
 }
 
-function parseJsonFlexible(text: string): unknown | null {
+export function parseJsonFlexible(text: string): unknown | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith('[') && !trimmed.startsWith('{')) return null;
   try {

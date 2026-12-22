@@ -206,7 +206,7 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
           ? resolveWriteIntent(parsedName.serverName, parsedName.rawName, exec?.arguments)
           : null;
 
-        if (abapServer && store.isServerReadOnlyLocked(parsedName.serverName)) {
+        if (abapServer) {
           const analyzed = analyzeMcpBehavior({
             serverName: parsedName.serverName,
             rawToolName: parsedName.rawName,
@@ -214,8 +214,16 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
             isAbapServer: abapServer,
             writeIntent: intent,
           });
-          if (intent !== null || !analyzed.readOnly) {
-            const blockMsg = `READONLY_LOCKED: 系统 ${parsedName.serverName} 已开启只读保护锁定，已拦截写操作 ${parsedName.rawName}（${analyzed.purpose}）。如需解除，请在 ABAP Diff 设置中关闭该系统的只读锁定。`;
+          const policyViolation = store.getServerWriteViolation(parsedName.serverName, {
+            intentKind: intent?.kind ?? null,
+            category: analyzed.category,
+            readOnly: analyzed.readOnly,
+          });
+          if (
+            policyViolation &&
+            (intent !== null || !analyzed.readOnly || analyzed.category === 'test')
+          ) {
+            const blockMsg = `${policyViolation}（工具：${parsedName.rawName} · ${analyzed.purpose}）`;
             if (store.getSettings().monitorMcp) {
               const blockedId = `mcp-${Date.now()}-${randomUUID().slice(0, 6)}`;
               const nowIso = new Date().toISOString();
@@ -228,7 +236,7 @@ export function attachAbapInterceptor(ctx: any, git: ShadowGitRepo, store: Sessi
                 isAbapServer: true,
                 category: analyzed.category,
                 readOnly: false,
-                purpose: `只读锁定已拦截 · ${analyzed.purpose}`,
+                purpose: `${policyViolation.startsWith('READONLY_LOCKED') ? '只读锁定已拦截' : '权限策略已拦截'} · ${analyzed.purpose}`,
                 targetLabel: analyzed.targetLabel,
                 objectType: analyzed.objectType,
                 objectName: analyzed.objectName,

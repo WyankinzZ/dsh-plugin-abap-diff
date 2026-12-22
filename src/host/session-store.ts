@@ -17,6 +17,7 @@ import type {
   SapEnvTag,
   SapSystemInfoSnapshot,
   ServerProfile,
+  ServerWritePolicy,
   StorageStats,
   TouchedObjectRecord,
   TrackerStateSummary,
@@ -158,6 +159,25 @@ export function normalizeServerProfiles(
     }
     if (typeof rec.readOnlyLock === 'boolean') {
       prof.readOnlyLock = rec.readOnlyLock;
+    }
+    if (rec.writePolicy && typeof rec.writePolicy === 'object' && !Array.isArray(rec.writePolicy)) {
+      const wpRaw = rec.writePolicy as Record<string, unknown>;
+      const wp: ServerWritePolicy = {};
+      const keys: Array<keyof ServerWritePolicy> = [
+        'allowEditSource',
+        'allowCreateObject',
+        'allowDeleteObject',
+        'allowActivate',
+        'allowTransport',
+        'allowQualityRun',
+        'allowBusinessExec',
+      ];
+      for (const k of keys) {
+        if (typeof wpRaw[k] === 'boolean') {
+          wp[k] = wpRaw[k] as boolean;
+        }
+      }
+      if (Object.keys(wp).length > 0) prof.writePolicy = wp;
     }
     out[trimmedKey] = prof;
   }
@@ -718,6 +738,45 @@ export class SessionStore {
 
   isServerReadOnlyLocked(serverName: string): boolean {
     return Boolean(this.settings.serverProfiles?.[serverName]?.readOnlyLock);
+  }
+
+  getServerWriteViolation(
+    serverName: string,
+    opts: { intentKind?: string | null; category?: string; readOnly?: boolean },
+  ): string | null {
+    const prof = this.settings.serverProfiles?.[serverName];
+    if (!prof) return null;
+    if (prof.readOnlyLock) {
+      if (opts.intentKind !== null && opts.intentKind !== undefined) {
+        return `READONLY_LOCKED: 系统 ${serverName} 已开启只读保护锁定，如需解除请在 SAP Lens「连接」权限设置中关闭只读锁。`;
+      }
+      if (!opts.readOnly) {
+        return `READONLY_LOCKED: 系统 ${serverName} 已开启只读保护锁定，已拦截非只读工具，如需解除请在 SAP Lens「连接」权限设置中关闭只读锁。`;
+      }
+    }
+    const wp = prof.writePolicy;
+    if (!wp) return null;
+    const kind = opts.intentKind ?? '';
+    const cat = opts.category ?? '';
+    if ((kind === 'activate' || kind === 'activate-package' || cat === 'activate') && wp.allowActivate === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止激活对象，可在 SAP Lens「连接」中开启。`;
+    }
+    if ((kind === 'create' || cat === 'create') && wp.allowCreateObject === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止新建 ABAP/DDIC 对象，可在 SAP Lens「连接」中开启。`;
+    }
+    if ((kind === 'delete' || cat === 'delete') && wp.allowDeleteObject === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止删除对象，可在 SAP Lens「连接」中开启。`;
+    }
+    if ((kind === 'edit' || cat === 'write') && wp.allowEditSource === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止修改代码，可在 SAP Lens「连接」中开启。`;
+    }
+    if (cat === 'transport' && wp.allowTransport === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止变更传输请求(TR)，可在 SAP Lens「连接」中开启。`;
+    }
+    if ((cat === 'check' || cat === 'test') && wp.allowQualityRun === false) {
+      return `PERMISSION_DENIED: 系统 ${serverName} 权限策略禁止执行质量检查/单测，可在 SAP Lens「连接」中开启。`;
+    }
+    return null;
   }
 
   getVersion(): number {

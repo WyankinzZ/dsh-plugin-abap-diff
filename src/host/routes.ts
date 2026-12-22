@@ -1,17 +1,29 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   DiffDetailResponse,
+  McpConnectionsListResult,
+  McpConnectionTestResult,
+  McpServerUpsertInput,
   QualityCheckKind,
   QualityRunSummary,
   ReconcileSummary,
+  SapAppLogEntry,
   SapDumpDetail,
   SapDumpSummary,
+  SapFunctionDescribeResult,
+  SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
+  SapJobItem,
+  SapJoinClauseInput,
   SapPackageInventory,
+  SapRelatedTablesResult,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
+  SapTableCompareResult,
+  SapTableQueryResult,
+  SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
   ServerProfile,
@@ -58,6 +70,67 @@ export interface AbapDiffHttpHandlerOptions {
   getSapPackageInventory?: (query: { serverName: string; packageName: string }) => Promise<SapPackageInventory>;
   getSapFunctionGroupMembers?: (query: { serverName: string; functionGroup: string }) => Promise<SapFunctionGroupMembers>;
   probeServers?: (serverName?: string) => Promise<Record<string, SapSystemInfoSnapshot>>;
+  getSapTableSchema?: (query: { serverName: string; tableName: string }) => Promise<SapTableSchema>;
+  getSapRelatedTables?: (query: { serverName: string; tableName: string; fieldName: string }) => Promise<SapRelatedTablesResult>;
+  querySapTableData?: (query: {
+    serverName: string;
+    tableName?: string;
+    joins?: SapJoinClauseInput[];
+    sql?: string;
+    whereClause?: string;
+    fields?: string[];
+    maxRows?: number;
+  }) => Promise<SapTableQueryResult>;
+  compareSapTableData?: (query: {
+    serverA: string;
+    serverB: string;
+    tableName: string;
+    whereClause?: string;
+    fields?: string[];
+    maxRows?: number;
+  }) => Promise<SapTableCompareResult>;
+  listSapAppLogs?: (query: {
+    serverName: string;
+    object?: string;
+    subObject?: string;
+    program?: string;
+    user?: string;
+    since?: string;
+    maxResults?: number;
+  }) => Promise<SapAppLogEntry[]>;
+  listSapJobs?: (query: {
+    serverName: string;
+    program?: string;
+    user?: string;
+    status?: string;
+    since?: string;
+    maxResults?: number;
+  }) => Promise<SapJobItem[]>;
+  readSapSpool?: (query: { serverName: string; spoolNumber: string }) => Promise<{ spoolNumber: string; rawText: string }>;
+  describeSapFunction?: (query: { serverName: string; functionName: string }) => Promise<SapFunctionDescribeResult>;
+  executeSapFunction?: (input: {
+    serverName: string;
+    functionName: string;
+    params?: Record<string, unknown>;
+    tables?: Record<string, Array<Record<string, unknown>>>;
+    mode?: 'rfc' | 'debug_rfc' | 'abap';
+    testRun?: boolean;
+    commit?: boolean;
+  }) => Promise<SapFunctionExecuteResult>;
+  listMcpConnections?: () => Promise<McpConnectionsListResult>;
+  upsertMcpConnection?: (input: McpServerUpsertInput) => Promise<McpConnectionsListResult>;
+  toggleMcpConnection?: (id: string, disabled: boolean) => Promise<McpConnectionsListResult>;
+  deleteMcpConnection?: (id: string) => Promise<McpConnectionsListResult>;
+  testMcpConnection?: (input: {
+    id?: string;
+    serverName?: string;
+    sapUrl?: string;
+    sapUser?: string;
+    sapClient?: string;
+    sapLanguage?: string;
+    sapPassword?: string;
+    sapInsecure?: boolean;
+  }) => Promise<McpConnectionTestResult>;
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -667,6 +740,337 @@ export function createAbapDiffHttpHandler(
         return;
       }
 
+      if (method === 'GET' && pathPart === 'sap/biz/table-schema') {
+        if (typeof options.getSapTableSchema !== 'function') {
+          sendJson(res, 501, { error: 'SAP table schema reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const tableName = (url.searchParams.get('table') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!tableName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: table' });
+          return;
+        }
+        const schema = await options.getSapTableSchema({ serverName, tableName });
+        sendJson(res, 200, schema);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/related-tables') {
+        if (typeof options.getSapRelatedTables !== 'function') {
+          sendJson(res, 501, { error: 'SAP related tables reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const tableName = (url.searchParams.get('table') ?? '').trim();
+        const fieldName = (url.searchParams.get('field') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!tableName || !fieldName) {
+          sendJson(res, 400, { error: 'Missing required query parameters: table, field' });
+          return;
+        }
+        const result = await options.getSapRelatedTables({ serverName, tableName, fieldName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/query') {
+        if (typeof options.querySapTableData !== 'function') {
+          sendJson(res, 501, { error: 'SAP business query is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        const rawJoins = Array.isArray(body.joins)
+          ? (body.joins as unknown[]).filter(
+              (j): j is SapJoinClauseInput =>
+                Boolean(j) &&
+                typeof j === 'object' &&
+                typeof (j as SapJoinClauseInput).alias === 'string' &&
+                typeof (j as SapJoinClauseInput).tableName === 'string',
+            )
+          : undefined;
+        const result = await options.querySapTableData({
+          serverName,
+          ...(typeof body.tableName === 'string' ? { tableName: body.tableName } : {}),
+          ...(rawJoins && rawJoins.length > 0 ? { joins: rawJoins } : {}),
+          ...(typeof body.sql === 'string' ? { sql: body.sql } : {}),
+          ...(typeof body.whereClause === 'string' ? { whereClause: body.whereClause } : {}),
+          ...(Array.isArray(body.fields) ? { fields: body.fields.filter((f): f is string => typeof f === 'string') } : {}),
+          ...(typeof body.maxRows === 'number' ? { maxRows: body.maxRows } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/compare') {
+        if (typeof options.compareSapTableData !== 'function') {
+          sendJson(res, 501, { error: 'SAP cross-system compare is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverA = typeof body.serverA === 'string' ? body.serverA.trim() : '';
+        const serverB = typeof body.serverB === 'string' ? body.serverB.trim() : '';
+        const tableName = typeof body.tableName === 'string' ? body.tableName.trim() : '';
+        if (!serverA || !SAFE_SERVER_RE.test(serverA) || !serverB || !SAFE_SERVER_RE.test(serverB)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverA / serverB' });
+          return;
+        }
+        if (!tableName) {
+          sendJson(res, 400, { error: 'Missing required parameter: tableName' });
+          return;
+        }
+        const result = await options.compareSapTableData({
+          serverA,
+          serverB,
+          tableName,
+          ...(typeof body.whereClause === 'string' ? { whereClause: body.whereClause } : {}),
+          ...(Array.isArray(body.fields) ? { fields: body.fields.filter((f): f is string => typeof f === 'string') } : {}),
+          ...(typeof body.maxRows === 'number' ? { maxRows: body.maxRows } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/app-logs') {
+        if (typeof options.listSapAppLogs !== 'function') {
+          sendJson(res, 501, { error: 'SAP application log reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        const maxRaw = url.searchParams.get('limit');
+        const maxParsed = maxRaw ? Number.parseInt(maxRaw, 10) : 20;
+        const entries = await options.listSapAppLogs({
+          serverName,
+          object: (url.searchParams.get('object') ?? '').trim() || undefined,
+          subObject: (url.searchParams.get('subObject') ?? '').trim() || undefined,
+          program: (url.searchParams.get('program') ?? '').trim() || undefined,
+          user: (url.searchParams.get('user') ?? '').trim() || undefined,
+          since: (url.searchParams.get('since') ?? '').trim() || undefined,
+          maxResults: Number.isFinite(maxParsed) ? maxParsed : 20,
+        });
+        sendJson(res, 200, { entries });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/jobs') {
+        if (typeof options.listSapJobs !== 'function') {
+          sendJson(res, 501, { error: 'SAP background job reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        const maxRaw = url.searchParams.get('limit');
+        const maxParsed = maxRaw ? Number.parseInt(maxRaw, 10) : 20;
+        const jobs = await options.listSapJobs({
+          serverName,
+          program: (url.searchParams.get('program') ?? '').trim() || undefined,
+          user: (url.searchParams.get('user') ?? '').trim() || undefined,
+          status: (url.searchParams.get('status') ?? '').trim() || undefined,
+          since: (url.searchParams.get('since') ?? '').trim() || undefined,
+          maxResults: Number.isFinite(maxParsed) ? maxParsed : 20,
+        });
+        sendJson(res, 200, { jobs });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/spool') {
+        if (typeof options.readSapSpool !== 'function') {
+          sendJson(res, 501, { error: 'SAP spool reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const spoolNumber = (url.searchParams.get('number') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!spoolNumber) {
+          sendJson(res, 400, { error: 'Missing required query parameter: number' });
+          return;
+        }
+        const detail = await options.readSapSpool({ serverName, spoolNumber });
+        sendJson(res, 200, detail);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/function-describe') {
+        if (typeof options.describeSapFunction !== 'function') {
+          sendJson(res, 501, { error: 'SAP function describe is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const functionName = (url.searchParams.get('name') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!functionName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: name' });
+          return;
+        }
+        const meta = await options.describeSapFunction({ serverName, functionName });
+        sendJson(res, 200, meta);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/function-execute') {
+        if (typeof options.executeSapFunction !== 'function') {
+          sendJson(res, 501, { error: 'SAP function executor is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const functionName = typeof body.functionName === 'string' ? body.functionName.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName) || !functionName) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName / functionName' });
+          return;
+        }
+        const mode = body.mode === 'debug_rfc' || body.mode === 'abap' ? body.mode : 'rfc';
+        const result = await options.executeSapFunction({
+          serverName,
+          functionName,
+          params: body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+            ? (body.params as Record<string, unknown>)
+            : {},
+          tables: body.tables && typeof body.tables === 'object' && !Array.isArray(body.tables)
+            ? (body.tables as Record<string, Array<Record<string, unknown>>>)
+            : {},
+          mode,
+          testRun: body.testRun !== false,
+          commit: Boolean(body.commit),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'mcp/connections') {
+        if (typeof options.listMcpConnections !== 'function') {
+          sendJson(res, 501, { error: 'MCP connection manager is not configured' });
+          return;
+        }
+        const list = await options.listMcpConnections();
+        sendJson(res, 200, list);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'mcp/connections/upsert') {
+        if (typeof options.upsertMcpConnection !== 'function') {
+          sendJson(res, 501, { error: 'MCP connection manager is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const updated = await options.upsertMcpConnection(body as unknown as McpServerUpsertInput);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'mcp/connections/toggle') {
+        if (typeof options.toggleMcpConnection !== 'function') {
+          sendJson(res, 501, { error: 'MCP connection manager is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!id) {
+          sendJson(res, 400, { error: 'Missing connection id' });
+          return;
+        }
+        const updated = await options.toggleMcpConnection(id, Boolean(body.disabled));
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'mcp/connections/test') {
+        if (typeof options.testMcpConnection !== 'function') {
+          sendJson(res, 501, { error: 'MCP connection tester is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const resTest = await options.testMcpConnection({
+          ...(typeof body.id === 'string' ? { id: body.id } : {}),
+          ...(typeof body.serverName === 'string' ? { serverName: body.serverName } : {}),
+          ...(typeof body.sapUrl === 'string' ? { sapUrl: body.sapUrl } : {}),
+          ...(typeof body.sapUser === 'string' ? { sapUser: body.sapUser } : {}),
+          ...(typeof body.sapClient === 'string' ? { sapClient: body.sapClient } : {}),
+          ...(typeof body.sapLanguage === 'string' ? { sapLanguage: body.sapLanguage } : {}),
+          ...(typeof body.sapPassword === 'string' ? { sapPassword: body.sapPassword } : {}),
+          ...(typeof body.sapInsecure === 'boolean' ? { sapInsecure: body.sapInsecure } : {}),
+        });
+        sendJson(res, 200, resTest);
+        return;
+      }
+
+      const mcpConnDeleteMatch = /^mcp\/connections\/([^/]+)$/.exec(pathPart);
+      if (method === 'DELETE' && mcpConnDeleteMatch) {
+        if (typeof options.deleteMcpConnection !== 'function') {
+          sendJson(res, 501, { error: 'MCP connection manager is not configured' });
+          return;
+        }
+        const id = decodeURIComponent(mcpConnDeleteMatch[1]).trim();
+        if (!id) {
+          sendJson(res, 400, { error: 'Missing connection id' });
+          return;
+        }
+        const updated = await options.deleteMcpConnection(id);
+        sendJson(res, 200, updated);
+        return;
+      }
+
       const qualityCheckMatch = /^sessions\/([^/]+)\/quality-check$/.exec(pathPart);
       if (method === 'POST' && qualityCheckMatch) {
         if (typeof options.runQualityCheck !== 'function') {
@@ -798,7 +1202,11 @@ export function createAbapDiffHttpHandler(
 
       sendJson(res, 404, { error: `Unknown route: ${method} ${url.pathname}` });
     } catch (err) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      const status =
+        err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
     }
   };
 }

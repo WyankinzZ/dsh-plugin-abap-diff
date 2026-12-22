@@ -26,17 +26,20 @@ import {
   subscribeConversationFocus,
   subscribeTrackerState,
 } from './api.ts';
+import { BusinessWorkbenchPanel } from './BusinessWorkbenchPanel.tsx';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { DiffViewer } from './DiffViewer.tsx';
 import { McpMonitorPanel } from './McpMonitorPanel.tsx';
 import {
   buildAddUnitTestsPrompt,
   buildBatchActivatePrompt,
+  buildBusinessUatChecklistPrompt,
   buildFixQualityPrompt,
   buildTsChecklistPrompt,
   readDefaultTransportPref,
   writeDefaultTransportPref,
 } from './prompt-templates.ts';
+import { SapConnectionsPanel } from './SapConnectionsPanel.tsx';
 import { SapExplorerPanel } from './SapExplorerPanel.tsx';
 import { ensureAbapDiffStyles } from './styles.ts';
 
@@ -46,7 +49,7 @@ interface SelectionKey {
 }
 
 type GroupMode = 'turns' | 'server' | 'transport' | 'type';
-type WorkbenchTab = 'diff' | 'explorer' | 'mcp';
+type WorkbenchTab = 'diff' | 'explorer' | 'business' | 'mcp' | 'connections';
 
 const ONLY_CHANGED_STORAGE_KEY = 'abap-diff:only-changed-sessions';
 
@@ -908,7 +911,7 @@ export function AbapDiffWorkbench() {
                 <path d="M4 5.75v4.5M12 7.75c0 2.5-2.5 2.75-8 2.75" />
               </svg>
             </span>
-            <span className="abap-diff-brand-title">ABAP Diff</span>
+            <span className="abap-diff-brand-title">SAP Lens</span>
             <span
               className={`abap-diff-status-badge ${
                 state?.recording ? 'recording' : state?.settings?.autoStart ? 'auto' : 'idle'
@@ -943,6 +946,13 @@ export function AbapDiffWorkbench() {
             </button>
             <button
               type="button"
+              className={`abap-diff-seg-btn ${activeTab === 'business' ? 'active' : ''}`}
+              onClick={() => setActiveTab('business')}
+            >
+              <span>业务</span>
+            </button>
+            <button
+              type="button"
               className={`abap-diff-seg-btn ${activeTab === 'mcp' ? 'active' : ''}`}
               onClick={() => setActiveTab('mcp')}
             >
@@ -951,6 +961,13 @@ export function AbapDiffWorkbench() {
               )}
               <span>MCP</span>
               <span className="abap-diff-count-pill">{state?.mcpEventsCount ?? 0}</span>
+            </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${activeTab === 'connections' ? 'active' : ''}`}
+              onClick={() => setActiveTab('connections')}
+            >
+              <span>连接</span>
             </button>
           </div>
         </div>
@@ -1238,6 +1255,19 @@ export function AbapDiffWorkbench() {
                         <span>生成 TS 清单</span>
                         <span className="abap-diff-menu-hint">TS</span>
                       </button>
+                      <button
+                        type="button"
+                        className="abap-diff-menu-item"
+                        onClick={() =>
+                          copyPromptTemplate(
+                            'UAT 业务验收清单',
+                            buildBusinessUatChecklistPrompt(sessionDetail.title, effectiveSessionFiles, defaultTransport),
+                          )
+                        }
+                      >
+                        <span>生成 UAT 验收清单</span>
+                        <span className="abap-diff-menu-hint">UAT</span>
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1392,15 +1422,27 @@ export function AbapDiffWorkbench() {
               <div className="abap-diff-settings-card-title" style={{ marginBottom: 0 }}>
                 SAP 系统标识与只读保护
               </div>
-              <button
-                type="button"
-                disabled={probingServers || settingsBusy}
-                className="abap-diff-btn sm"
-                onClick={() => void handleProbeServers()}
-                title="拉取各系统 SID 与 Client"
-              >
-                {probingServers ? '探测中…' : '探测 SID'}
-              </button>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="abap-diff-btn sm"
+                  onClick={() => {
+                    setShowSettings(false);
+                    setActiveTab('connections');
+                  }}
+                >
+                  SAP 权限连接管理 →
+                </button>
+                <button
+                  type="button"
+                  disabled={probingServers || settingsBusy}
+                  className="abap-diff-btn sm"
+                  onClick={() => void handleProbeServers()}
+                  title="拉取各系统 SID 与 Client"
+                >
+                  {probingServers ? '探测中…' : '探测 SID'}
+                </button>
+              </div>
             </div>
             {(() => {
               const allServers = [...new Set([
@@ -1525,6 +1567,24 @@ export function AbapDiffWorkbench() {
           defaultTransport={defaultTransport}
           onSetDefaultTransport={handleSetDefaultTransport}
           onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
+        />
+      ) : activeTab === 'business' ? (
+        <BusinessWorkbenchPanel
+          servers={state?.serversDetected ?? []}
+          serverProfiles={state?.settings?.serverProfiles}
+          serverInfos={state?.serverInfos}
+          sessionTitle={sessionDetail?.title}
+          touchedObjects={effectiveSessionFiles}
+          defaultTransport={defaultTransport}
+          onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
+        />
+      ) : activeTab === 'connections' ? (
+        <SapConnectionsPanel
+          serverProfiles={state?.settings?.serverProfiles}
+          serverInfos={state?.serverInfos}
+          onSaveServerProfile={handleSaveServerProfile}
+          onProbeServers={handleProbeServers}
+          probingServers={probingServers}
         />
       ) : (
         <div className="abap-diff-body">
