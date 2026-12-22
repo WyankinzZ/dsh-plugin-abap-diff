@@ -575,6 +575,9 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
 
     const hops = suggestNextHops('EKKO', 'EBELN');
     assert.equal(hops[0].tableName, 'EKPO');
+    const bwartHops = suggestNextHops('MSEG', 'BWART');
+    assert.ok(bwartHops.some((h) => h.tableName === 'T156T' && h.targetField === 'BWART'));
+    assert.ok(!bwartHops.some((h) => h.tableName === 'EKPO'));
 
     // Mock SAP backend for multi-table JOIN query + related-tables HTTP routes
     const { ctx, registeredTools } = createBizHarness();

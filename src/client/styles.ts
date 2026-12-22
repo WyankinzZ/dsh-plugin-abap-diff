@@ -2641,13 +2641,12 @@ const CSS = `
 .abap-biz-trace-step {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
+  gap: 2px;
+  padding: 1px 4px 1px 8px;
   border-radius: 999px;
   border: 1px solid var(--abap-border);
   background: var(--abap-surface);
   color: var(--abap-text-2);
-  cursor: pointer;
   font-size: 11px;
 }
 
@@ -2661,6 +2660,39 @@ const CSS = `
   background: var(--abap-accent-soft);
   color: var(--abap-accent);
   font-weight: 600;
+}
+
+.abap-biz-trace-step-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 3px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.abap-biz-trace-step-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--abap-text-3);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0;
+}
+
+.abap-biz-trace-step-del:hover {
+  background: rgba(220, 38, 38, 0.14);
+  color: var(--abap-err, #dc2626);
 }
 
 .abap-biz-join-card {

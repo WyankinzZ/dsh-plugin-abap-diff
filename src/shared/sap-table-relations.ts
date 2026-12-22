@@ -754,6 +754,13 @@ const FIELD_FLOW_RULES: Record<string, NextHopSuggestion[]> = {
   HKONT: [{ tableName: 'SKAT', title: '总账科目描述', targetField: 'SAKNR', reason: '补充总账科目中文名称' }],
   SAKNR: [{ tableName: 'SKAT', title: '总账科目描述', targetField: 'SAKNR', reason: '补充总账科目中文名称' }],
   RSNUM: [{ tableName: 'RESB', title: '预留明细', targetField: 'RSNUM', reason: '按预留号查需求行' }],
+  BWART: [
+    { tableName: 'T156T', title: '移动类型文本', targetField: 'BWART', reason: '查移动类型中文说明' },
+    { tableName: 'T156', title: '移动类型配置', targetField: 'BWART', reason: '查移动类型借贷控制' },
+  ],
+  LGORT: [{ tableName: 'T001L', title: '库存地点主数据', targetField: 'LGORT', reason: '查库位名称' }],
+  EKORG: [{ tableName: 'T024E', title: '采购组织配置', targetField: 'EKORG', reason: '查采购组织名称' }],
+  EKGRP: [{ tableName: 'T024', title: '采购组配置', targetField: 'EKGRP', reason: '查采购组名称与电话' }],
 };
 
 /**
@@ -785,7 +792,6 @@ export function suggestNextHops(currentTable: string | undefined, fieldName: str
   } else if (f === 'KUNRG' || f === 'KUNAG') {
     addAll(FIELD_FLOW_RULES.KUNNR ?? []);
   }
-  addAll(tblRules);
 
   return out.slice(0, 6);
 }

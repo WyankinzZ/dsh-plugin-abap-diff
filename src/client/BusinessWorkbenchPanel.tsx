@@ -1260,6 +1260,15 @@ export function BusinessWorkbenchPanel({
     const snap = traceSteps[idx];
     if (!snap) return;
     setActiveTraceIdx(idx);
+    applyTraceSnapshot(snap);
+  };
+
+  const handleResetTrace = () => {
+    setTraceSteps([]);
+    setActiveTraceIdx(-1);
+  };
+
+  const applyTraceSnapshot = (snap: TraceSnapshot) => {
     setTableName(snap.tableName);
     setJoins(snap.joins);
     setWhereClause(snap.whereClause);
@@ -1279,9 +1288,20 @@ export function BusinessWorkbenchPanel({
     else void ensureTableSchema(snap.tableName, { updatePrimary: true });
   };
 
-  const handleResetTrace = () => {
-    setTraceSteps([]);
-    setActiveTraceIdx(-1);
+  const handleRemoveTraceStep = (idx: number) => {
+    const remaining = traceSteps.filter((_, i) => i !== idx);
+    if (remaining.length === 0) {
+      handleResetTrace();
+      return;
+    }
+    setTraceSteps(remaining);
+    if (idx === activeTraceIdx) {
+      const nextIdx = Math.max(0, Math.min(idx - 1, remaining.length - 1));
+      setActiveTraceIdx(nextIdx);
+      applyTraceSnapshot(remaining[nextIdx]);
+    } else if (idx < activeTraceIdx) {
+      setActiveTraceIdx(activeTraceIdx - 1);
+    }
   };
 
   const buildFavoriteDraftFromCurrent = (id: string, label: string, pinned = false): SavedBizQuery => {
@@ -1855,36 +1875,60 @@ export function BusinessWorkbenchPanel({
               {traceSteps.map((step, idx) => (
                 <React.Fragment key={step.id}>
                   {idx > 0 && <span style={{ color: 'var(--abap-text-3)' }}>→</span>}
-                  <button
-                    type="button"
-                    className={`abap-biz-trace-step ${idx === activeTraceIdx ? 'active' : ''}`}
-                    onClick={() => handleRestoreTraceStep(idx)}
-                    title={step.note ? `${step.tableName} (${step.note})` : step.tableName}
-                  >
-                    <span>
-                      {idx + 1}. {step.tableName}
-                      {step.joins.length > 0 ? `+${step.joins.length}表` : ''}
-                    </span>
-                    {step.note && (
-                      <span style={{ color: 'var(--abap-text-3)', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        ({step.note})
+                  <div className={`abap-biz-trace-step ${idx === activeTraceIdx ? 'active' : ''}`}>
+                    <button
+                      type="button"
+                      className="abap-biz-trace-step-btn"
+                      onClick={() => handleRestoreTraceStep(idx)}
+                      title={step.note ? `${step.tableName} (${step.note})` : step.tableName}
+                    >
+                      <span>
+                        {idx + 1}. {step.tableName}
+                        {step.joins.length > 0 ? `+${step.joins.length}表` : ''}
                       </span>
-                    )}
-                    {step.queryResult && (
-                      <span style={{ opacity: 0.75 }}>· {step.queryResult.rowCount}行</span>
-                    )}
-                  </button>
+                      {step.note && (
+                        <span style={{ color: 'var(--abap-text-3)', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          ({step.note})
+                        </span>
+                      )}
+                      {step.queryResult && (
+                        <span style={{ opacity: 0.75 }}>· {step.queryResult.rowCount}行</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="abap-biz-trace-step-del"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleRemoveTraceStep(idx);
+                      }}
+                      title={`删除第 ${idx + 1} 步并${idx === activeTraceIdx ? '回到上一步' : '保留当前视图'}`}
+                    >
+                      ✕
+                    </button>
+                  </div>
                 </React.Fragment>
               ))}
-              <button
-                type="button"
-                className="abap-diff-btn sm ghost"
-                style={{ marginLeft: 'auto' }}
-                onClick={handleResetTrace}
-                title="清空追踪路径记录（保留当前查询结果）"
-              >
-                重置路径
-              </button>
+              <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
+                {activeTraceIdx > 0 && (
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm ghost"
+                    onClick={() => handleRemoveTraceStep(activeTraceIdx)}
+                    title="删掉当前这一步并返回上一步"
+                  >
+                    撤回此步
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="abap-diff-btn sm ghost"
+                  onClick={handleResetTrace}
+                  title="清空追踪路径记录（保留当前查询结果）"
+                >
+                  重置路径
+                </button>
+              </div>
             </div>
           )}
 
