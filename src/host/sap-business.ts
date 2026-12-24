@@ -1,6 +1,7 @@
 import {
   isWriteExecutionBlocked,
   MAX_BUSINESS_QUERY_ROWS,
+  padSapAlphaValue,
   SAFE_TABLE_NAME_RE,
   validateReadOnlySelectSql,
 } from '../shared/sap-business-guards.ts';
@@ -8,6 +9,11 @@ import { buildJoinSelectSql, type BuiltJoinSqlFieldMeta } from '../shared/sap-ta
 import type {
   SapAppLogEntry,
   SapAppLogMessage,
+  SapDocPanoramaBlocker,
+  SapDocPanoramaMetric,
+  SapDocPanoramaResult,
+  SapDocPanoramaStage,
+  SapDocPanoramaType,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionParamMeta,
@@ -16,6 +22,8 @@ import type {
   SapJoinClauseInput,
   SapRelatedTableItem,
   SapRelatedTablesResult,
+  SapReverseTableHit,
+  SapReverseTableSearchResult,
   SapTableColumnMeta,
   SapTableCompareDiffField,
   SapTableCompareResult,
@@ -23,6 +31,8 @@ import type {
   SapTableFieldMeta,
   SapTableQueryResult,
   SapTableSchema,
+  SapValueProbeHit,
+  SapValueProbeResult,
 } from '../shared/types.ts';
 import { hasMcpTool, invokeReadToolResult } from './mcp-reader.ts';
 import { parseJsonFlexible } from './sap-explorer.ts';
@@ -133,6 +143,39 @@ export async function runSqlRows(
   return parseSqlJsonPayload(out);
 }
 
+const SKIP_DOMAIN_FIXED_VALUE_LOOKUPS = new Set([
+  'MANDT',
+  'CHAR1',
+  'CHAR2',
+  'CHAR4',
+  'CHAR10',
+  'DATUM',
+  'UZEIT',
+  'UNAME',
+  'SPRAS',
+  'LANG',
+]);
+
+async function fetchTcurxMap(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  serverName: string,
+): Promise<Record<string, number>> {
+  const res = await runSqlRows(ctx, serverName, 'SELECT currkey, currdec FROM tcurx', 200).catch(() => ({
+    columns: [],
+    rows: [],
+  }));
+  const map: Record<string, number> = {};
+  for (const r of res.rows) {
+    const key = String(r.CURRKEY ?? '').trim().toUpperCase();
+    const dec = Number(r.CURRDEC);
+    if (key && Number.isFinite(dec) && dec !== 2) {
+      map[key] = dec;
+    }
+  }
+  return map;
+}
+
 export async function getSapTableSchema(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,
@@ -151,13 +194,58 @@ export async function getSapTableSchema(
     runSqlRows(
       ctx,
       serverName,
-      `SELECT a~fieldname, a~keyflag, a~rollname, a~datatype, a~leng, a~position, b~ddtext FROM dd03l AS a LEFT JOIN dd04t AS b ON b~rollname = a~rollname AND b~ddlanguage = @sy-langu AND b~as4local = 'A' WHERE a~tabname = '${tableName}' AND a~as4local = 'A' ORDER BY a~position`,
+      `SELECT a~fieldname, a~keyflag, a~rollname, a~domname, a~datatype, a~leng, a~position, b~ddtext FROM dd03l AS a LEFT JOIN dd04t AS b ON b~rollname = a~rollname AND b~ddlanguage = @sy-langu AND b~as4local = 'A' WHERE a~tabname = '${tableName}' AND a~as4local = 'A' ORDER BY a~position`,
       500,
     ),
   ]);
 
   const tableDescRaw = tabDescRes.rows[0]?.DDTEXT;
   const description = typeof tableDescRaw === 'string' && tableDescRaw.trim() ? tableDescRaw.trim() : undefined;
+
+  const uniqueDomains = Array.from(
+    new Set(
+      fieldsRes.rows
+        .map((row) => String(row.DOMNAME ?? '').trim().toUpperCase())
+        .filter((d) => d && SAFE_TABLE_NAME_RE.test(d) && !SKIP_DOMAIN_FIXED_VALUE_LOOKUPS.has(d)),
+    ),
+  ).slice(0, 45);
+
+  const convExitByDomain = new Map<string, string>();
+  const fixedValuesByDomain = new Map<string, Record<string, string>>();
+  if (uniqueDomains.length > 0) {
+    const inClause = uniqueDomains.map((d) => `'${d}'`).join(', ');
+    const [dd01Res, dd07Res] = await Promise.all([
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT domname, convexit FROM dd01l WHERE domname IN (${inClause}) AND as4local = 'A' AND convexit <> ''`,
+        100,
+      ).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT domname, domvalue_l, ddtext FROM dd07t WHERE domname IN (${inClause}) AND ddlanguage = @sy-langu AND as4local = 'A' AND domvalue_l <> ''`,
+        500,
+      ).catch(() => ({ columns: [], rows: [] })),
+    ]);
+
+    for (const r of dd01Res.rows) {
+      const dom = String(r.DOMNAME ?? '').trim().toUpperCase();
+      const conv = String(r.CONVEXIT ?? '').trim().toUpperCase();
+      if (dom && conv) convExitByDomain.set(dom, conv);
+    }
+    for (const r of dd07Res.rows) {
+      const dom = String(r.DOMNAME ?? '').trim().toUpperCase();
+      const val = String(r.DOMVALUE_L ?? '').trim();
+      const txt = typeof r.DDTEXT === 'string' && r.DDTEXT.trim() ? r.DDTEXT.trim() : '';
+      if (!dom || !val || !txt) continue;
+      const bucket = fixedValuesByDomain.get(dom) ?? {};
+      if (Object.keys(bucket).length < 40) {
+        bucket[val] = txt;
+        fixedValuesByDomain.set(dom, bucket);
+      }
+    }
+  }
 
   const fields: SapTableFieldMeta[] = [];
   const seen = new Set<string>();
@@ -167,6 +255,9 @@ export async function getSapTableSchema(
     seen.add(fieldName);
     const isKey = String(row.KEYFLAG ?? '').trim().toUpperCase() === 'X';
     const dataElement = String(row.ROLLNAME ?? '').trim().toUpperCase() || undefined;
+    const domainName = String(row.DOMNAME ?? '').trim().toUpperCase() || undefined;
+    const convExit = domainName ? convExitByDomain.get(domainName) : undefined;
+    const fixedValues = domainName ? fixedValuesByDomain.get(domainName) : undefined;
     const dataType = String(row.DATATYPE ?? '').trim().toUpperCase() || undefined;
     const lenNum = Number(row.LENG);
     const posNum = Number(row.POSITION);
@@ -175,6 +266,9 @@ export async function getSapTableSchema(
       fieldName,
       isKey,
       ...(dataElement ? { dataElement } : {}),
+      ...(domainName ? { domainName } : {}),
+      ...(convExit ? { convExit } : {}),
+      ...(fixedValues && Object.keys(fixedValues).length > 0 ? { fixedValues } : {}),
       ...(dataType ? { dataType } : {}),
       ...(Number.isFinite(lenNum) && lenNum > 0 ? { length: lenNum } : {}),
       ...(ddtext ? { description: ddtext } : {}),
@@ -417,6 +511,9 @@ export async function querySapTableData(
         ...col,
         ...(label ? { label } : {}),
         ...(meta?.isKey ? { isKey: true } : {}),
+        ...(meta?.domainName ? { domainName: meta.domainName } : {}),
+        ...(meta?.convExit ? { convExit: meta.convExit } : {}),
+        ...(meta?.fixedValues ? { fixedValues: meta.fixedValues } : {}),
         ...(meta?.dataType && !col.type ? { type: meta.dataType } : {}),
         sourceTable: jMeta.tableName,
         sourceAlias: jMeta.alias,
@@ -430,10 +527,22 @@ export async function querySapTableData(
       ...col,
       ...(label ? { label } : {}),
       ...(meta?.isKey ? { isKey: true } : {}),
+      ...(meta?.domainName ? { domainName: meta.domainName } : {}),
+      ...(meta?.convExit ? { convExit: meta.convExit } : {}),
+      ...(meta?.fixedValues ? { fixedValues: meta.fixedValues } : {}),
       ...(meta?.dataType && !col.type ? { type: meta.dataType } : {}),
       ...(explicitTable ? { sourceTable: explicitTable } : {}),
     };
   });
+
+  const hasCurrField =
+    dataRes.rows.length > 0 &&
+    enrichedColumns.some(
+      (c) =>
+        c.type === 'CURR' ||
+        /^(WAERS|WAERK|HWAER|NETPR|NETWR|WRBTR|DMBTR|DMBE2|BRTWR)$/i.test(c.sourceField || c.name),
+    );
+  const currencyDecimals = hasCurrField ? await fetchTcurxMap(ctx, serverName) : undefined;
 
   return {
     serverName,
@@ -443,6 +552,7 @@ export async function querySapTableData(
     rows: dataRes.rows,
     rowCount: dataRes.rows.length,
     truncated: dataRes.rows.length >= validated.maxRows,
+    ...(currencyDecimals && Object.keys(currencyDecimals).length > 0 ? { currencyDecimals } : {}),
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -1088,5 +1198,967 @@ export async function executeSapFunction(
     returnMessages,
     rawText: res.output,
     executedAt: new Date().toISOString(),
+  };
+}
+
+function toNum(v: unknown): number {
+  const n = Number(String(v ?? '').trim().replace(/,/g, ''));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function colsFromNames(names: Array<{ name: string; label?: string; isKey?: boolean; fixedValues?: Record<string, string> }>): SapTableColumnMeta[] {
+  return names.map((c) => ({
+    name: c.name,
+    ...(c.label ? { label: c.label } : {}),
+    ...(c.isKey ? { isKey: true } : {}),
+    ...(c.fixedValues ? { fixedValues: c.fixedValues } : {}),
+  }));
+}
+
+const VGABE_LABELS: Record<string, string> = {
+  '1': '收货',
+  '2': '发票接收',
+  '3': '后续借/贷',
+  '4': '预付款',
+  '6': '发货 (STO)',
+  '9': '服务录入',
+};
+
+const SHKZG_LABELS: Record<string, string> = {
+  S: '借方',
+  H: '贷方',
+};
+
+export async function getSapDocumentPanorama(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: {
+    serverName: string;
+    docType: SapDocPanoramaType;
+    docNumber: string;
+    companyCode?: string;
+    fiscalYear?: string;
+  },
+): Promise<SapDocPanoramaResult> {
+  const serverName = query.serverName.trim();
+  const docType = query.docType;
+  const rawDoc = String(query.docNumber ?? '').trim().toUpperCase();
+  if (!rawDoc || !SAFE_TABLE_NAME_RE.test(rawDoc)) {
+    throw new Error('请输入有效的业务单据号（仅支持字母、数字及常见编号符号）');
+  }
+  const cleanBukrs = query.companyCode?.trim().toUpperCase();
+  const cleanGjahr = query.fiscalYear?.trim();
+  if (cleanBukrs && !SAFE_TABLE_NAME_RE.test(cleanBukrs)) {
+    throw new Error('公司代码格式不合法');
+  }
+  if (cleanGjahr && !/^\d{4}$/.test(cleanGjahr)) {
+    throw new Error('会计年度必须为 4 位数字');
+  }
+
+  const fieldForType =
+    docType === 'PO' ? 'EBELN' : docType === 'SO' ? 'VBELN' : docType === 'MATDOC' ? 'MBLNR' : 'BELNR';
+  const docNumber = padSapAlphaValue(rawDoc, { fieldName: fieldForType });
+  const escDoc = docNumber.replace(/'/g, "''");
+
+  if (docType === 'PO') {
+    const [ekkoRes, ekpoRes, ekbeRes, rsegRes, tcurx] = await Promise.all([
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT a~ebeln, a~bukrs, a~bstyp, a~bsart, a~aedat, a~ernam, a~lifnr, b~name1, a~ekorg, a~ekgrp, a~waers, a~loekz, a~frgke, a~frgrl, a~procstat FROM ekko AS a LEFT JOIN lfa1 AS b ON b~lifnr = a~lifnr WHERE a~ebeln = '${escDoc}'`,
+        5,
+      ),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT ebelp, matnr, txz01, werks, lgort, menge, meins, netpr, netwr, loekz, elikz, erekz, banfn FROM ekpo WHERE ebeln = '${escDoc}' ORDER BY ebelp`,
+        200,
+      ).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT ebelp, vgabe, gjahr, belnr, buzei, bwart, budat, menge, wrbtr, waers, shkzg FROM ekbe WHERE ebeln = '${escDoc}' ORDER BY budat, belnr`,
+        300,
+      ).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT belnr, gjahr, buzei, ebelp, matnr, menge, wrbtr, waers, shkzg FROM rseg WHERE ebeln = '${escDoc}' ORDER BY gjahr, belnr`,
+        200,
+      ).catch(() => ({ columns: [], rows: [] })),
+      fetchTcurxMap(ctx, serverName),
+    ]);
+
+    const head = ekkoRes.rows[0];
+    if (!head) {
+      throw new Error(`系统 ${serverName} 中未找到采购订单 ${docNumber}`);
+    }
+
+    const awkeys = Array.from(
+      new Set([
+        ...ekbeRes.rows
+          .map((r) => `${String(r.BELNR ?? '').trim()}${String(r.GJAHR ?? '').trim()}`)
+          .filter((k) => k.length >= 14),
+        ...rsegRes.rows
+          .map((r) => `${String(r.BELNR ?? '').trim()}${String(r.GJAHR ?? '').trim()}`)
+          .filter((k) => k.length >= 14),
+      ]),
+    ).slice(0, 30);
+
+    const bkpfRes =
+      awkeys.length > 0
+        ? await runSqlRows(
+            ctx,
+            serverName,
+            `SELECT bukrs, belnr, gjahr, blart, budat, bldat, xblnr, awkey, stblg FROM bkpf WHERE awkey IN (${awkeys.map((k) => `'${k}'`).join(', ')}) ORDER BY budat, belnr`,
+            100,
+          ).catch(() => ({ columns: [], rows: [] }))
+        : { columns: [], rows: [] };
+
+    const activeItems = ekpoRes.rows.filter((r) => String(r.LOEKZ ?? '').trim() === '');
+    const deletedItems = ekpoRes.rows.filter((r) => String(r.LOEKZ ?? '').trim() !== '');
+    const orderedQty = activeItems.reduce((s, r) => s + toNum(r.MENGE), 0);
+    const grQty = ekbeRes.rows
+      .filter((r) => String(r.VGABE ?? '').trim() === '1')
+      .reduce((s, r) => s + (String(r.SHKZG ?? '').trim() === 'H' ? -toNum(r.MENGE) : toNum(r.MENGE)), 0);
+    const irQty = ekbeRes.rows
+      .filter((r) => String(r.VGABE ?? '').trim() === '2')
+      .reduce((s, r) => s + (String(r.SHKZG ?? '').trim() === 'H' ? -toNum(r.MENGE) : toNum(r.MENGE)), 0);
+
+    const blockers: SapDocPanoramaBlocker[] = [];
+    if (String(head.LOEKZ ?? '').trim()) {
+      blockers.push({ severity: 'err', title: '采购订单抬头已标记删除/冻结', detail: `EKKO-LOEKZ = ${head.LOEKZ}`, stageTable: 'EKKO' });
+    }
+    if (String(head.FRGRL ?? '').trim().toUpperCase() === 'X') {
+      blockers.push({
+        severity: 'err',
+        title: '订单仍处于审批冻结/未完全下达状态',
+        detail: `EKKO-FRGRL = X（下达指示符 FRGKE = ${head.FRGKE ?? '-'}），将无法收货或发票校验`,
+        stageTable: 'EKKO',
+      });
+    }
+    if (deletedItems.length > 0) {
+      blockers.push({
+        severity: 'warn',
+        title: `存在 ${deletedItems.length} 条已删除/冻结行项目`,
+        detail: `行号：${deletedItems.map((d) => String(d.EBELP ?? '')).join(', ')}`,
+        stageTable: 'EKPO',
+      });
+    }
+    if (activeItems.length > 0 && grQty === 0) {
+      blockers.push({ severity: 'warn', title: '尚未发生收货过账', detail: 'EKBE 中暂无 VGABE = 1 的收货记录', stageTable: 'EKBE' });
+    }
+    if (grQty > irQty) {
+      blockers.push({
+        severity: 'warn',
+        title: '存在已收货尚未完成发票校验（GR/IR 待清）',
+        detail: `净收货数量 ${grQty}，已开票数量 ${irQty}，差额 ${Number((grQty - irQty).toFixed(3))}`,
+        stageTable: 'EKBE',
+      });
+    }
+    if (irQty > grQty && grQty > 0) {
+      blockers.push({
+        severity: 'warn',
+        title: '开票数量大于收货数量',
+        detail: `已开票 ${irQty} > 净收货 ${grQty}，请核对超开或退货记录`,
+        stageTable: 'RSEG',
+      });
+    }
+    if (ekbeRes.rows.length > 0 && bkpfRes.rows.length === 0) {
+      blockers.push({ severity: 'warn', title: '未在 BKPF 检索到对应财务凭证', detail: '请检查凭证是否为无价值移动或跨公司/年份', stageTable: 'BKPF' });
+    }
+    if (blockers.length === 0) {
+      blockers.push({ severity: 'ok', title: '单据全链路状态健康', detail: '审批、收货、发票校验与财务过账数量闭环一致' });
+    }
+
+    const overallStatus: SapDocPanoramaResult['overallStatus'] = blockers.some((b) => b.severity === 'err')
+      ? 'err'
+      : blockers.some((b) => b.severity === 'warn')
+        ? 'warn'
+        : 'ok';
+
+    const stages: SapDocPanoramaStage[] = [
+      {
+        id: 'po-head',
+        title: '1. 采购订单抬头 & 供应商',
+        tableName: 'EKKO',
+        status: String(head.FRGRL ?? '').trim() === 'X' || String(head.LOEKZ ?? '').trim() ? 'err' : 'ok',
+        summary: `类型 ${head.BSART ?? '-'} · 供应商 ${head.LIFNR ?? ''} ${head.NAME1 ?? ''}`.trim(),
+        columns: colsFromNames([
+          { name: 'EBELN', label: '采购订单', isKey: true },
+          { name: 'BSART', label: '订单类型' },
+          { name: 'BUKRS', label: '公司代码' },
+          { name: 'LIFNR', label: '供应商' },
+          { name: 'NAME1', label: '供应商名称' },
+          { name: 'AEDAT', label: '创建日期' },
+          { name: 'FRGRL', label: '审批未下达' },
+          { name: 'LOEKZ', label: '删除标识' },
+        ]),
+        rows: [head],
+        whereHint: `ebeln = '${escDoc}'`,
+      },
+      {
+        id: 'po-items',
+        title: '2. 订单行项目明细',
+        tableName: 'EKPO',
+        status: ekpoRes.rows.length === 0 ? 'empty' : deletedItems.length > 0 ? 'warn' : 'ok',
+        summary: `共 ${ekpoRes.rows.length} 行（有效 ${activeItems.length} 行），合计订购 ${orderedQty}`,
+        columns: colsFromNames([
+          { name: 'EBELP', label: '行号', isKey: true },
+          { name: 'MATNR', label: '物料' },
+          { name: 'TXZ01', label: '短文本' },
+          { name: 'WERKS', label: '工厂' },
+          { name: 'MENGE', label: '订购数量' },
+          { name: 'MEINS', label: '单位' },
+          { name: 'NETWR', label: '净值' },
+          { name: 'ELIKZ', label: '交货完成' },
+          { name: 'EREKZ', label: '最终发票' },
+          { name: 'LOEKZ', label: '删除' },
+        ]),
+        rows: ekpoRes.rows,
+        whereHint: `ebeln = '${escDoc}'`,
+      },
+      {
+        id: 'po-history',
+        title: '3. 收货 / 发票历史',
+        tableName: 'EKBE',
+        status: ekbeRes.rows.length === 0 ? 'empty' : grQty !== irQty ? 'warn' : 'ok',
+        summary: `${ekbeRes.rows.length} 条历史记录 · 净收货 ${grQty} / 净发票 ${irQty}`,
+        columns: colsFromNames([
+          { name: 'VGABE', label: '交易类型', fixedValues: VGABE_LABELS },
+          { name: 'BELNR', label: '凭证编号', isKey: true },
+          { name: 'GJAHR', label: '年度', isKey: true },
+          { name: 'EBELP', label: '行号' },
+          { name: 'BWART', label: '移动类型' },
+          { name: 'BUDAT', label: '过账日期' },
+          { name: 'MENGE', label: '数量' },
+          { name: 'WRBTR', label: '金额' },
+          { name: 'WAERS', label: '币别' },
+          { name: 'SHKZG', label: '借/贷', fixedValues: SHKZG_LABELS },
+        ]),
+        rows: ekbeRes.rows,
+        whereHint: `ebeln = '${escDoc}'`,
+      },
+      {
+        id: 'po-invoice',
+        title: '4. 后勤发票行',
+        tableName: 'RSEG',
+        status: rsegRes.rows.length === 0 ? 'empty' : 'ok',
+        summary: `${rsegRes.rows.length} 条 MIRO 发票行`,
+        columns: colsFromNames([
+          { name: 'BELNR', label: '发票号', isKey: true },
+          { name: 'GJAHR', label: '年度', isKey: true },
+          { name: 'BUZEI', label: '行号', isKey: true },
+          { name: 'EBELP', label: '采购行' },
+          { name: 'MATNR', label: '物料' },
+          { name: 'MENGE', label: '开票数量' },
+          { name: 'WRBTR', label: '金额' },
+          { name: 'WAERS', label: '币别' },
+          { name: 'SHKZG', label: '借/贷', fixedValues: SHKZG_LABELS },
+        ]),
+        rows: rsegRes.rows,
+        whereHint: `ebeln = '${escDoc}'`,
+      },
+      {
+        id: 'po-fi',
+        title: '5. 会计凭证抬头',
+        tableName: 'BKPF',
+        status: bkpfRes.rows.length === 0 ? 'empty' : 'ok',
+        summary: `${bkpfRes.rows.length} 张关联财务会计凭证`,
+        columns: colsFromNames([
+          { name: 'BUKRS', label: '公司代码', isKey: true },
+          { name: 'BELNR', label: '会计凭证号', isKey: true },
+          { name: 'GJAHR', label: '年度', isKey: true },
+          { name: 'BLART', label: '凭证类型' },
+          { name: 'BUDAT', label: '过账日期' },
+          { name: 'AWKEY', label: '参考对象键值' },
+          { name: 'STBLG', label: '冲销凭证' },
+        ]),
+        rows: bkpfRes.rows,
+        whereHint:
+          awkeys.length > 0 ? `awkey IN (${awkeys.map((k) => `'${k}'`).join(', ')})` : undefined,
+      },
+    ];
+
+    return {
+      serverName,
+      docType,
+      docNumber,
+      title: `采购订单 ${docNumber}`,
+      subtitle: `${head.BUKRS ?? ''} · ${head.LIFNR ?? ''} ${head.NAME1 ?? ''}`.trim(),
+      overallStatus,
+      metrics: [
+        { label: '订单行数', value: `${activeItems.length} 有效 / ${ekpoRes.rows.length} 总` },
+        { label: '订购总数', value: String(Number(orderedQty.toFixed(3))) },
+        { label: '净收货量', value: String(Number(grQty.toFixed(3))), tone: grQty > 0 ? 'ok' : 'warn' },
+        {
+          label: '已开票量',
+          value: String(Number(irQty.toFixed(3))),
+          tone: irQty === grQty && grQty > 0 ? 'ok' : grQty > irQty ? 'warn' : 'neutral',
+        },
+        { label: '财务凭证', value: `${bkpfRes.rows.length} 张`, tone: bkpfRes.rows.length > 0 ? 'ok' : 'neutral' },
+      ],
+      blockers,
+      stages,
+      ...(Object.keys(tcurx).length > 0 ? { currencyDecimals: tcurx } : {}),
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (docType === 'SO') {
+    const [vbakRes, vbapRes, vbfaRes, tcurx] = await Promise.all([
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT a~vbeln, a~auart, a~vkorg, a~vtweg, a~kunnr, b~name1, a~audat, a~netwr, a~waerk, a~lifsk, a~faksk FROM vbak AS a LEFT JOIN kna1 AS b ON b~kunnr = a~kunnr WHERE a~vbeln = '${escDoc}'`,
+        5,
+      ),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT posnr, matnr, arktx, werks, kwmeng, vrkme, netwr, waerk, abgru FROM vbap WHERE vbeln = '${escDoc}' ORDER BY posnr`,
+        200,
+      ).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT posnv, vbeln, posnn, vbtyp_n, rfmng, meins, erdat FROM vbfa WHERE vbelv = '${escDoc}' ORDER BY erdat, vbeln`,
+        200,
+      ).catch(() => ({ columns: [], rows: [] })),
+      fetchTcurxMap(ctx, serverName),
+    ]);
+
+    const head = vbakRes.rows[0];
+    if (!head) {
+      throw new Error(`系统 ${serverName} 中未找到销售订单 ${docNumber}`);
+    }
+
+    const deliveryIds = Array.from(
+      new Set(
+        vbfaRes.rows
+          .filter((r) => String(r.VBTYP_N ?? '').trim() === 'J')
+          .map((r) => String(r.VBELN ?? '').trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 25);
+    const billingIds = Array.from(
+      new Set(
+        vbfaRes.rows
+          .filter((r) => ['M', 'N', 'O', 'P'].includes(String(r.VBTYP_N ?? '').trim()))
+          .map((r) => String(r.VBELN ?? '').trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, 25);
+
+    const [likpRes, vbrkRes] = await Promise.all([
+      deliveryIds.length > 0
+        ? runSqlRows(
+            ctx,
+            serverName,
+            `SELECT vbeln, lfart, vstel, wadat_ist, wbstk FROM likp WHERE vbeln IN (${deliveryIds.map((d) => `'${d}'`).join(', ')})`,
+            50,
+          ).catch(() => ({ columns: [], rows: [] }))
+        : Promise.resolve({ columns: [], rows: [] }),
+      billingIds.length > 0
+        ? runSqlRows(
+            ctx,
+            serverName,
+            `SELECT vbeln, fkart, fkdat, netwr, waerk, rfbsk, belnr, gjahr FROM vbrk WHERE vbeln IN (${billingIds.map((d) => `'${d}'`).join(', ')})`,
+            50,
+          ).catch(() => ({ columns: [], rows: [] }))
+        : Promise.resolve({ columns: [], rows: [] }),
+    ]);
+
+    const orderQty = vbapRes.rows.filter((r) => !String(r.ABGRU ?? '').trim()).reduce((s, r) => s + toNum(r.KWMENG), 0);
+    const blockers: SapDocPanoramaBlocker[] = [];
+    if (String(head.LIFSK ?? '').trim()) {
+      blockers.push({ severity: 'err', title: '销售订单已设置交货冻结', detail: `VBAK-LIFSK = ${head.LIFSK}`, stageTable: 'VBAK' });
+    }
+    if (String(head.FAKSK ?? '').trim()) {
+      blockers.push({ severity: 'err', title: '销售订单已设置开票冻结', detail: `VBAK-FAKSK = ${head.FAKSK}`, stageTable: 'VBAK' });
+    }
+    const rejectedCount = vbapRes.rows.filter((r) => String(r.ABGRU ?? '').trim()).length;
+    if (rejectedCount > 0) {
+      blockers.push({ severity: 'warn', title: `有 ${rejectedCount} 条行项目已设拒绝原因 (ABGRU)`, detail: '已拒绝行不参与交货与开票', stageTable: 'VBAP' });
+    }
+    const unpostedBills = vbrkRes.rows.filter((r) => {
+      const st = String(r.RFBSK ?? '').trim();
+      return st && st !== 'C';
+    });
+    if (unpostedBills.length > 0) {
+      blockers.push({
+        severity: 'err',
+        title: `有 ${unpostedBills.length} 张销售发票未过账到财务 (VFX3)`,
+        detail: `发票号：${unpostedBills.map((u) => `${u.VBELN}(${u.RFBSK})`).join(', ')}`,
+        stageTable: 'VBRK',
+      });
+    }
+    if (blockers.length === 0) {
+      blockers.push({ severity: 'ok', title: '未检测到冻结或过账卡点', detail: '销售抬头、单据流与发票状态正常' });
+    }
+
+    return {
+      serverName,
+      docType,
+      docNumber,
+      title: `销售订单 ${docNumber}`,
+      subtitle: `${head.VKORG ?? ''} · ${head.KUNNR ?? ''} ${head.NAME1 ?? ''}`.trim(),
+      overallStatus: blockers.some((b) => b.severity === 'err') ? 'err' : blockers.some((b) => b.severity === 'warn') ? 'warn' : 'ok',
+      metrics: [
+        { label: '订单行数', value: String(vbapRes.rows.length) },
+        { label: '有效订购数', value: String(Number(orderQty.toFixed(3))) },
+        { label: '交货单', value: `${likpRes.rows.length} 张` },
+        { label: '开票发票', value: `${vbrkRes.rows.length} 张`, tone: unpostedBills.length > 0 ? 'err' : 'ok' },
+      ],
+      blockers,
+      stages: [
+        {
+          id: 'so-head',
+          title: '1. 销售订单抬头 & 客户',
+          tableName: 'VBAK',
+          status: head.LIFSK || head.FAKSK ? 'err' : 'ok',
+          summary: `${head.AUART ?? ''} · ${head.KUNNR ?? ''} ${head.NAME1 ?? ''}`.trim(),
+          columns: colsFromNames([
+            { name: 'VBELN', label: '销售订单', isKey: true },
+            { name: 'AUART', label: '单据类型' },
+            { name: 'VKORG', label: '销售组织' },
+            { name: 'KUNNR', label: '售达方' },
+            { name: 'NAME1', label: '客户名称' },
+            { name: 'NETWR', label: '净值' },
+            { name: 'WAERK', label: '币别' },
+            { name: 'LIFSK', label: '交货冻结' },
+            { name: 'FAKSK', label: '开票冻结' },
+          ]),
+          rows: [head],
+          whereHint: `vbeln = '${escDoc}'`,
+        },
+        {
+          id: 'so-items',
+          title: '2. 销售订单行项目',
+          tableName: 'VBAP',
+          status: vbapRes.rows.length === 0 ? 'empty' : rejectedCount > 0 ? 'warn' : 'ok',
+          summary: `${vbapRes.rows.length} 行 · 有效数量 ${orderQty}`,
+          columns: colsFromNames([
+            { name: 'POSNR', label: '行号', isKey: true },
+            { name: 'MATNR', label: '物料' },
+            { name: 'ARKTX', label: '描述' },
+            { name: 'WERKS', label: '工厂' },
+            { name: 'KWMENG', label: '数量' },
+            { name: 'VRKME', label: '单位' },
+            { name: 'NETWR', label: '净值' },
+            { name: 'ABGRU', label: '拒绝原因' },
+          ]),
+          rows: vbapRes.rows,
+          whereHint: `vbeln = '${escDoc}'`,
+        },
+        {
+          id: 'so-deliv',
+          title: '3. 下游交货单',
+          tableName: 'LIKP',
+          status: likpRes.rows.length === 0 ? 'empty' : 'ok',
+          summary: `${likpRes.rows.length} 张关联交货单`,
+          columns: colsFromNames([
+            { name: 'VBELN', label: '交货单号', isKey: true },
+            { name: 'LFART', label: '交货类型' },
+            { name: 'VSTEL', label: '装运点' },
+            { name: 'WADAT_IST', label: '实际发货日' },
+          ]),
+          rows: likpRes.rows,
+          whereHint: deliveryIds.length > 0 ? `vbeln IN (${deliveryIds.map((d) => `'${d}'`).join(', ')})` : undefined,
+        },
+        {
+          id: 'so-bill',
+          title: '4. 销售开票 & 过账状态',
+          tableName: 'VBRK',
+          status: vbrkRes.rows.length === 0 ? 'empty' : unpostedBills.length > 0 ? 'err' : 'ok',
+          summary: `${vbrkRes.rows.length} 张开票凭证`,
+          columns: colsFromNames([
+            { name: 'VBELN', label: '发票号', isKey: true },
+            { name: 'FKART', label: '开票类型' },
+            { name: 'FKDAT', label: '开票日期' },
+            { name: 'NETWR', label: '金额' },
+            { name: 'WAERK', label: '币别' },
+            { name: 'RFBSK', label: '过账状态' },
+            { name: 'BELNR', label: '会计凭证' },
+          ]),
+          rows: vbrkRes.rows,
+          whereHint: billingIds.length > 0 ? `vbeln IN (${billingIds.map((d) => `'${d}'`).join(', ')})` : undefined,
+        },
+      ],
+      ...(Object.keys(tcurx).length > 0 ? { currencyDecimals: tcurx } : {}),
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (docType === 'MATDOC') {
+    const yearClause = cleanGjahr ? ` AND mjahr = '${cleanGjahr}'` : '';
+    const [mkpfRes, msegRes, tcurx] = await Promise.all([
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT mblnr, mjahr, blart, budat, bldat, xblnr, usnam, tcode2 FROM mkpf WHERE mblnr = '${escDoc}'${yearClause} ORDER BY mjahr DESCENDING`,
+        10,
+      ),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT zeile, bwart, matnr, werks, lgort, charg, menge, meins, dmbtr, waers, shkzg, ebeln, ebelp, aufnr, smbln FROM mseg WHERE mblnr = '${escDoc}'${yearClause} ORDER BY mjahr DESCENDING, zeile`,
+        200,
+      ).catch(() => ({ columns: [], rows: [] })),
+      fetchTcurxMap(ctx, serverName),
+    ]);
+
+    const head = mkpfRes.rows[0];
+    if (!head) {
+      throw new Error(`系统 ${serverName} 中未找到物料凭证 ${docNumber}`);
+    }
+    const mjahr = String(head.MJAHR ?? cleanGjahr ?? '').trim();
+    const awkey = mjahr ? `${docNumber}${mjahr}` : '';
+    const bkpfRes = awkey
+      ? await runSqlRows(
+          ctx,
+          serverName,
+          `SELECT bukrs, belnr, gjahr, blart, budat, awkey, stblg FROM bkpf WHERE awkey = '${awkey}'`,
+          20,
+        ).catch(() => ({ columns: [], rows: [] }))
+      : { columns: [], rows: [] };
+
+    const reversedRows = msegRes.rows.filter((r) => String(r.SMBLN ?? '').trim() !== '');
+    const blockers: SapDocPanoramaBlocker[] = [];
+    if (reversedRows.length > 0) {
+      blockers.push({ severity: 'warn', title: `包含 ${reversedRows.length} 条冲销关联移动行`, detail: 'MBLNR 中 SMBLN 非空', stageTable: 'MSEG' });
+    }
+    if (bkpfRes.rows.length === 0) {
+      blockers.push({ severity: 'warn', title: '未关联到会计凭证 (BKPF)', detail: '可能是不影响总账的库内转储/非评估移动', stageTable: 'BKPF' });
+    } else {
+      blockers.push({ severity: 'ok', title: '物料移动与财务凭证已对应', detail: `BKPF 共命中 ${bkpfRes.rows.length} 张凭证` });
+    }
+
+    return {
+      serverName,
+      docType,
+      docNumber,
+      title: `物料凭证 ${docNumber}${mjahr ? ` / ${mjahr}` : ''}`,
+      subtitle: `记账日期 ${head.BUDAT ?? '-'} · 制单 ${head.USNAM ?? '-'} (${head.TCODE2 ?? ''})`,
+      overallStatus: blockers.some((b) => b.severity === 'warn') ? 'warn' : 'ok',
+      metrics: [
+        { label: '移动行数', value: String(msegRes.rows.length) },
+        { label: '过账日期', value: String(head.BUDAT ?? '-') },
+        { label: '关联会计凭证', value: `${bkpfRes.rows.length} 张`, tone: bkpfRes.rows.length > 0 ? 'ok' : 'neutral' },
+      ],
+      blockers,
+      stages: [
+        {
+          id: 'md-head',
+          title: '1. 物料凭证抬头',
+          tableName: 'MKPF',
+          status: 'ok',
+          summary: `${head.MBLNR} (${head.MJAHR}) · 过账 ${head.BUDAT ?? '-'}`,
+          columns: colsFromNames([
+            { name: 'MBLNR', label: '物料凭证', isKey: true },
+            { name: 'MJAHR', label: '年度', isKey: true },
+            { name: 'BUDAT', label: '过账日期' },
+            { name: 'BLART', label: '凭证类型' },
+            { name: 'XBLNR', label: '参考单号' },
+            { name: 'USNAM', label: '用户名' },
+            { name: 'TCODE2', label: '事务代码' },
+          ]),
+          rows: mkpfRes.rows,
+          whereHint: `mblnr = '${escDoc}'${yearClause}`,
+        },
+        {
+          id: 'md-items',
+          title: '2. 物料移动行项目',
+          tableName: 'MSEG',
+          status: msegRes.rows.length === 0 ? 'empty' : 'ok',
+          summary: `${msegRes.rows.length} 条库存移动明细`,
+          columns: colsFromNames([
+            { name: 'ZEILE', label: '行号', isKey: true },
+            { name: 'BWART', label: '移动类型' },
+            { name: 'MATNR', label: '物料' },
+            { name: 'WERKS', label: '工厂' },
+            { name: 'LGORT', label: '库位' },
+            { name: 'MENGE', label: '数量' },
+            { name: 'MEINS', label: '单位' },
+            { name: 'DMBTR', label: '本币金额' },
+            { name: 'WAERS', label: '币别' },
+            { name: 'SHKZG', label: '借/贷', fixedValues: SHKZG_LABELS },
+            { name: 'EBELN', label: '采购订单' },
+            { name: 'AUFNR', label: '生产订单' },
+          ]),
+          rows: msegRes.rows,
+          whereHint: `mblnr = '${escDoc}'${yearClause}`,
+        },
+        {
+          id: 'md-fi',
+          title: '3. 对应会计凭证',
+          tableName: 'BKPF',
+          status: bkpfRes.rows.length === 0 ? 'empty' : 'ok',
+          summary: `${bkpfRes.rows.length} 张关联财务凭证 (AWKEY = ${awkey || '-'})`,
+          columns: colsFromNames([
+            { name: 'BUKRS', label: '公司代码', isKey: true },
+            { name: 'BELNR', label: '会计凭证号', isKey: true },
+            { name: 'GJAHR', label: '年度', isKey: true },
+            { name: 'BLART', label: '凭证类型' },
+            { name: 'BUDAT', label: '过账日期' },
+            { name: 'AWKEY', label: '参考对象键值' },
+            { name: 'STBLG', label: '冲销凭证' },
+          ]),
+          rows: bkpfRes.rows,
+          whereHint: awkey ? `awkey = '${awkey}'` : undefined,
+        },
+      ],
+      ...(Object.keys(tcurx).length > 0 ? { currencyDecimals: tcurx } : {}),
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  // FI Accounting Document (BKPF + BSEG)
+  const bukrsClause = cleanBukrs ? ` AND bukrs = '${cleanBukrs.replace(/'/g, "''")}'` : '';
+  const gjahrClause = cleanGjahr ? ` AND gjahr = '${cleanGjahr}'` : '';
+  const [bkpfRes, tcurx] = await Promise.all([
+    runSqlRows(
+      ctx,
+      serverName,
+      `SELECT bukrs, belnr, gjahr, blart, budat, bldat, waers, usnam, tcode, awtyp, awkey, stblg, xblnr FROM bkpf WHERE belnr = '${escDoc}'${bukrsClause}${gjahrClause} ORDER BY gjahr DESCENDING, bukrs`,
+      10,
+    ),
+    fetchTcurxMap(ctx, serverName),
+  ]);
+
+  const head = bkpfRes.rows[0];
+  if (!head) {
+    throw new Error(`系统 ${serverName} 中未找到会计凭证 ${docNumber}`);
+  }
+  const hitBukrs = String(head.BUKRS ?? cleanBukrs ?? '').trim();
+  const hitGjahr = String(head.GJAHR ?? cleanGjahr ?? '').trim();
+  const bsegRes = await runSqlRows(
+    ctx,
+    serverName,
+    `SELECT buzei, bschl, koart, shkzg, hkont, lifnr, kunnr, wrbtr, dmbtr, sgtxt, ebeln, ebelp, aufnr FROM bseg WHERE bukrs = '${hitBukrs}' AND belnr = '${escDoc}' AND gjahr = '${hitGjahr}' ORDER BY buzei`,
+    200,
+  ).catch(() => ({ columns: [], rows: [] }));
+
+  const blockers: SapDocPanoramaBlocker[] = [];
+  if (String(head.STBLG ?? '').trim()) {
+    blockers.push({
+      severity: 'warn',
+      title: `该凭证已被冲销（冲销凭证 ${head.STBLG}）`,
+      detail: `BKPF-STBLG = ${head.STBLG}`,
+      stageTable: 'BKPF',
+    });
+  } else {
+    blockers.push({ severity: 'ok', title: '财务凭证已正常过账', detail: `来源对象 ${head.AWTYP ?? '-'} · AWKEY = ${head.AWKEY ?? '-'}` });
+  }
+
+  return {
+    serverName,
+    docType,
+    docNumber,
+    title: `会计凭证 ${docNumber} (${hitBukrs}/${hitGjahr})`,
+    subtitle: `类型 ${head.BLART ?? '-'} · 过账 ${head.BUDAT ?? '-'} · 事务码 ${head.TCODE ?? '-'}`,
+    overallStatus: blockers.some((b) => b.severity === 'warn') ? 'warn' : 'ok',
+    metrics: [
+      { label: '公司/年度', value: `${hitBukrs} / ${hitGjahr}` },
+      { label: '分录行数', value: String(bsegRes.rows.length) },
+      { label: '币别', value: String(head.WAERS ?? '-') },
+      { label: '冲销状态', value: head.STBLG ? `已冲销 (${head.STBLG})` : '正常', tone: head.STBLG ? 'warn' : 'ok' },
+    ],
+    blockers,
+    stages: [
+      {
+        id: 'fi-head',
+        title: '1. 会计凭证抬头',
+        tableName: 'BKPF',
+        status: head.STBLG ? 'warn' : 'ok',
+        summary: `${head.BLART ?? ''} · 来源 ${head.AWTYP ?? '-'} (${head.AWKEY ?? '-'})`,
+        columns: colsFromNames([
+          { name: 'BUKRS', label: '公司代码', isKey: true },
+          { name: 'BELNR', label: '会计凭证号', isKey: true },
+          { name: 'GJAHR', label: '年度', isKey: true },
+          { name: 'BLART', label: '凭证类型' },
+          { name: 'BUDAT', label: '过账日期' },
+          { name: 'WAERS', label: '币别' },
+          { name: 'AWTYP', label: '参考事务' },
+          { name: 'AWKEY', label: '参考键值' },
+          { name: 'STBLG', label: '冲销凭证' },
+        ]),
+        rows: bkpfRes.rows,
+        whereHint: `bukrs = '${hitBukrs}' AND belnr = '${escDoc}' AND gjahr = '${hitGjahr}'`,
+      },
+      {
+        id: 'fi-lines',
+        title: '2. 凭证借贷分录',
+        tableName: 'BSEG',
+        status: bsegRes.rows.length === 0 ? 'empty' : 'ok',
+        summary: `${bsegRes.rows.length} 条分录行`,
+        columns: colsFromNames([
+          { name: 'BUZEI', label: '行号', isKey: true },
+          { name: 'BSCHL', label: '记账码' },
+          { name: 'SHKZG', label: '借/贷', fixedValues: SHKZG_LABELS },
+          { name: 'HKONT', label: '总账科目' },
+          { name: 'LIFNR', label: '供应商' },
+          { name: 'KUNNR', label: '客户' },
+          { name: 'WRBTR', label: '凭证金额' },
+          { name: 'DMBTR', label: '本币金额' },
+          { name: 'SGTXT', label: '摘要' },
+          { name: 'EBELN', label: '采购订单' },
+        ]),
+        rows: bsegRes.rows,
+        whereHint: `bukrs = '${hitBukrs}' AND belnr = '${escDoc}' AND gjahr = '${hitGjahr}'`,
+      },
+    ],
+      ...(Object.keys(tcurx).length > 0 ? { currencyDecimals: tcurx } : {}),
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+const DEFAULT_VALUE_PROBE_TABLES = [
+  'EKKO',
+  'EKPO',
+  'EKBE',
+  'MKPF',
+  'MSEG',
+  'RSEG',
+  'VBAK',
+  'VBAP',
+  'LIKP',
+  'VBRK',
+  'BKPF',
+  'BSEG',
+  'MARA',
+  'LFA1',
+  'KNA1',
+  'AUFK',
+];
+
+const PROBE_PREFERRED_FIELDS = [
+  'EBELN',
+  'VBELN',
+  'MBLNR',
+  'BELNR',
+  'MATNR',
+  'LIFNR',
+  'KUNNR',
+  'AUFNR',
+  'BANFN',
+  'RSNUM',
+  'AWKEY',
+  'XBLNR',
+  'VGBEL',
+  'AUBEL',
+  'BUKRS',
+  'WERKS',
+];
+
+/**
+ * Searches SAP DDIC transparent tables by Chinese/English table or field description text.
+ */
+export async function searchSapTablesByFieldText(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string; keyword: string; tablePrefix?: string; limit?: number },
+): Promise<SapReverseTableSearchResult> {
+  const serverName = query.serverName.trim();
+  const keyword = String(query.keyword ?? '').trim();
+  if (keyword.length < 2) {
+    throw new Error('请输入至少 2 个字符的中文或英文关键字');
+  }
+  const escKw = keyword.replace(/'/g, "''").replace(/\*/g, '%');
+  const likeKw = escKw.includes('%') ? escKw : `%${escKw}%`;
+  const limit = Math.min(60, Math.max(5, Math.floor(query.limit ?? 35)));
+
+  let tabFilter = '';
+  const rawPrefix = String(query.tablePrefix ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/\*/g, '%');
+  if (rawPrefix) {
+    if (!/^[A-Z0-9_/$%~-]+$/.test(rawPrefix)) {
+      throw new Error('表名前缀仅支持字母、数字、下划线、斜杠或通配符 *');
+    }
+    const likePrefix = rawPrefix.includes('%') ? rawPrefix : `${rawPrefix}%`;
+    tabFilter = ` AND l~tabname LIKE '${likePrefix}'`;
+  }
+
+  const [tabHitsRes, fieldHitsRes] = await Promise.all([
+    runSqlRows(
+      ctx,
+      serverName,
+      `SELECT l~tabname, t~ddtext AS tabdesc FROM dd02l AS l INNER JOIN dd02t AS t ON t~tabname = l~tabname AND t~ddlanguage = @sy-langu AND t~as4local = 'A' WHERE l~as4local = 'A' AND l~tabclass = 'TRANSP' AND t~ddtext LIKE '${likeKw}'${tabFilter}`,
+      limit,
+    ).catch(() => ({ columns: [], rows: [] })),
+    runSqlRows(
+      ctx,
+      serverName,
+      `SELECT a~tabname, a~fieldname, a~keyflag, a~rollname, b~ddtext AS fielddesc, t~ddtext AS tabdesc FROM dd04t AS b INNER JOIN dd03l AS a ON a~rollname = b~rollname AND a~as4local = 'A' INNER JOIN dd02l AS l ON l~tabname = a~tabname AND l~as4local = 'A' AND l~tabclass = 'TRANSP' LEFT JOIN dd02t AS t ON t~tabname = a~tabname AND t~ddlanguage = @sy-langu AND t~as4local = 'A' WHERE b~ddlanguage = @sy-langu AND b~as4local = 'A' AND b~ddtext LIKE '${likeKw}'${tabFilter} ORDER BY a~keyflag DESCENDING, a~tabname`,
+      limit * 2,
+    ).catch(() => ({ columns: [], rows: [] })),
+  ]);
+
+  const seen = new Set<string>();
+  const items: SapReverseTableHit[] = [];
+
+  for (const r of tabHitsRes.rows) {
+    const tbl = String(r.TABNAME ?? '').trim().toUpperCase();
+    if (!tbl || seen.has(`T:${tbl}`)) continue;
+    seen.add(`T:${tbl}`);
+    const desc = typeof r.TABDESC === 'string' && r.TABDESC.trim() ? r.TABDESC.trim() : undefined;
+    items.push({
+      tableName: tbl,
+      ...(desc ? { tableDesc: desc } : {}),
+      matchKind: 'table',
+    });
+  }
+
+  for (const r of fieldHitsRes.rows) {
+    const tbl = String(r.TABNAME ?? '').trim().toUpperCase();
+    const fld = String(r.FIELDNAME ?? '').trim().toUpperCase();
+    if (!tbl || !fld || fld === 'MANDT' || fld === 'CLIENT' || seen.has(`F:${tbl}:${fld}`)) continue;
+    seen.add(`F:${tbl}:${fld}`);
+    const tDesc = typeof r.TABDESC === 'string' && r.TABDESC.trim() ? r.TABDESC.trim() : undefined;
+    const fDesc = typeof r.FIELDDESC === 'string' && r.FIELDDESC.trim() ? r.FIELDDESC.trim() : undefined;
+    const roll = String(r.ROLLNAME ?? '').trim().toUpperCase() || undefined;
+    items.push({
+      tableName: tbl,
+      ...(tDesc ? { tableDesc: tDesc } : {}),
+      fieldName: fld,
+      ...(fDesc ? { fieldDesc: fDesc } : {}),
+      ...(roll ? { dataElement: roll } : {}),
+      isKey: String(r.KEYFLAG ?? '').trim().toUpperCase() === 'X',
+      matchKind: 'field',
+    });
+  }
+
+  const rankHit = (h: SapReverseTableHit): number => {
+    const noisy =
+      h.tableName.startsWith('/') ||
+      /^(CNV_|ISSR_|RSDHA_|HRFPM_|PPH_)/.test(h.tableName) ||
+      /DUMMY$/.test(h.tableName);
+    if (h.matchKind === 'table' && !noisy) return /^(Z|Y)/.test(h.tableName) ? 0 : 1;
+    if (/^(Z|Y)/.test(h.tableName)) return h.isKey ? 2 : 3;
+    if (!noisy) return h.isKey ? 4 : 5;
+    return 6;
+  };
+
+  items.sort((a, b) => rankHit(a) - rankHit(b) || a.tableName.localeCompare(b.tableName));
+
+  return {
+    serverName,
+    keyword,
+    items: items.slice(0, limit),
+  };
+}
+
+function selectProbeFieldsForTable(schema: SapTableSchema, rawValue: string): Array<{ field: SapTableFieldMeta; probeVal: string }> {
+  const valLen = rawValue.length;
+  const isPureNumeric = /^\d+$/.test(rawValue);
+  const candidates = schema.fields.filter((f) => {
+    if (!f.fieldName || f.fieldName === 'MANDT' || f.fieldName === 'CLIENT') return false;
+    if (f.dataType === 'DATS' || f.dataType === 'TIMS' || f.dataType === 'CURR' || f.dataType === 'QUAN') {
+      return false;
+    }
+    if (f.length && f.length < valLen) return false;
+    if (!isPureNumeric && f.dataType === 'NUMC') return false;
+    return f.isKey || PROBE_PREFERRED_FIELDS.includes(f.fieldName);
+  });
+
+  candidates.sort((a, b) => {
+    const pa = PROBE_PREFERRED_FIELDS.indexOf(a.fieldName);
+    const pb = PROBE_PREFERRED_FIELDS.indexOf(b.fieldName);
+    const sa = (pa >= 0 ? 100 - pa : 0) + (a.isKey ? 20 : 0);
+    const sb = (pb >= 0 ? 100 - pb : 0) + (b.isKey ? 20 : 0);
+    return sb - sa || a.position - b.position;
+  });
+
+  return candidates.slice(0, 3).map((field) => ({
+    field,
+    probeVal: padSapAlphaValue(rawValue, {
+      fieldName: field.fieldName,
+      convExit: field.convExit,
+      length: field.length,
+      dataType: field.dataType,
+    }),
+  }));
+}
+
+/**
+ * Probes a single business identifier across a bounded set of SAP transparent tables
+ * to quickly discover which tables hold matching rows.
+ */
+export async function probeSapValueAcrossTables(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string; value: string; tables?: string[] },
+): Promise<SapValueProbeResult> {
+  const serverName = query.serverName.trim();
+  const rawValue = String(query.value ?? '').trim().toUpperCase();
+  if (!rawValue) {
+    throw new Error('请输入要探测的单号或关键字');
+  }
+  if (/[';]/.test(rawValue)) {
+    throw new Error('探测值中不能包含单引号或分号');
+  }
+
+  const requestedTables = (query.tables ?? [])
+    .map((t) => String(t ?? '').trim().toUpperCase())
+    .filter((t) => t && SAFE_TABLE_NAME_RE.test(t));
+  const targetTables = Array.from(
+    new Set(requestedTables.length > 0 ? requestedTables : DEFAULT_VALUE_PROBE_TABLES),
+  ).slice(0, 18);
+
+  const hits: SapValueProbeHit[] = [];
+  let idx = 0;
+  const concurrency = Math.min(4, targetTables.length || 1);
+
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (idx < targetTables.length) {
+        const tableName = targetTables[idx];
+        idx += 1;
+        try {
+          const schema = await getSapTableSchema(ctx, { serverName, tableName });
+          const pairs = selectProbeFieldsForTable(schema, rawValue);
+          if (pairs.length === 0) continue;
+
+          const whereClause = pairs
+            .map((p) => `${p.field.fieldName.toLowerCase()} = '${p.probeVal.replace(/'/g, "''")}'`)
+            .join(' OR ');
+          const sql = `SELECT * FROM ${tableName} WHERE ${whereClause}`;
+          const res = await runSqlRows(ctx, serverName, sql, 5);
+          if (res.rows.length === 0) continue;
+
+          const matchedFields = pairs
+            .filter((p) =>
+              res.rows.some(
+                (r) => String(r[p.field.fieldName] ?? '').trim().toUpperCase() === p.probeVal,
+              ),
+            )
+            .map((p) => p.field.fieldName);
+
+          hits.push({
+            tableName,
+            ...(schema.description ? { tableDesc: schema.description } : {}),
+            matchedFields: matchedFields.length > 0 ? matchedFields : pairs.map((p) => p.field.fieldName),
+            rowCount: res.rows.length,
+            truncated: res.rows.length >= 5,
+            whereClause,
+            sampleRow: res.rows[0],
+          });
+        } catch {
+          // Ignore tables missing on this SAP release or lacking authorization
+        }
+      }
+    }),
+  );
+
+  hits.sort((a, b) => targetTables.indexOf(a.tableName) - targetTables.indexOf(b.tableName));
+
+  return {
+    serverName,
+    value: rawValue,
+    scannedCount: targetTables.length,
+    hits,
+    fetchedAt: new Date().toISOString(),
   };
 }

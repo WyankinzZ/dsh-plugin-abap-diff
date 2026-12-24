@@ -10,6 +10,8 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapDocPanoramaResult,
+  SapDocPanoramaType,
   SapDumpDetail,
   SapDumpSummary,
   SapFunctionDescribeResult,
@@ -21,6 +23,7 @@ import type {
   SapObjectRef,
   SapPackageInventory,
   SapRelatedTablesResult,
+  SapReverseTableSearchResult,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
@@ -29,6 +32,7 @@ import type {
   SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
+  SapValueProbeResult,
   StorageStats,
   TrackerStateSummary,
   TrackingSession,
@@ -190,6 +194,33 @@ export const abapDiffApi = {
     fetchJson<SapRelatedTablesResult>(
       `${API_BASE}/sap/biz/related-tables?server=${encodeURIComponent(serverName)}&table=${encodeURIComponent(tableName)}&field=${encodeURIComponent(fieldName)}`,
     ),
+  searchSapTablesByFieldText: (
+    serverName: string,
+    opts: { keyword: string; tablePrefix?: string; limit?: number },
+  ) => {
+    const p = new URLSearchParams({ server: serverName, q: opts.keyword });
+    if (opts.tablePrefix) p.set('prefix', opts.tablePrefix);
+    if (opts.limit) p.set('limit', String(opts.limit));
+    return fetchJson<SapReverseTableSearchResult>(`${API_BASE}/sap/biz/reverse-search?${p.toString()}`);
+  },
+  probeSapValueAcrossTables: (payload: { serverName: string; value: string; tables?: string[] }) =>
+    fetchJson<SapValueProbeResult>(`${API_BASE}/sap/biz/value-probe`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getSapDocumentPanorama: (
+    serverName: string,
+    opts: { docType: SapDocPanoramaType; docNumber: string; companyCode?: string; fiscalYear?: string },
+  ) => {
+    const p = new URLSearchParams({
+      server: serverName,
+      type: opts.docType,
+      doc: opts.docNumber,
+    });
+    if (opts.companyCode) p.set('bukrs', opts.companyCode);
+    if (opts.fiscalYear) p.set('gjahr', opts.fiscalYear);
+    return fetchJson<SapDocPanoramaResult>(`${API_BASE}/sap/biz/doc-panorama?${p.toString()}`);
+  },
   querySapTableData: (payload: {
     serverName: string;
     tableName?: string;

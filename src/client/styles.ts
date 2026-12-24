@@ -484,6 +484,7 @@ const CSS = `
 }
 
 .abap-diff-search {
+  box-sizing: border-box;
   width: 100%;
   height: 28px;
   padding: 0 24px 0 26px;
@@ -2200,6 +2201,8 @@ const CSS = `
   border-radius: 4px;
   font-size: 10px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   border: 1px solid var(--abap-border);
   background: var(--abap-surface-subtle);
   color: var(--abap-text-2);
@@ -2785,6 +2788,8 @@ const CSS = `
   background: var(--abap-surface);
   color: var(--abap-text-2);
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -3886,6 +3891,7 @@ const CSS = `
 }
 
 .abap-conn-modal {
+  box-sizing: border-box;
   width: min(700px, 100%);
   max-height: 90vh;
   overflow: auto;
@@ -3899,6 +3905,12 @@ const CSS = `
   gap: 10px;
 }
 
+.abap-conn-modal *,
+.abap-conn-modal *::before,
+.abap-conn-modal *::after {
+  box-sizing: border-box;
+}
+
 .abap-conn-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3906,11 +3918,155 @@ const CSS = `
 }
 
 .abap-conn-field {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 11.5px;
   color: var(--abap-text-2);
+}
+
+.abap-fav-modal-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+  gap: 14px;
+  min-height: 300px;
+  align-items: stretch;
+}
+
+.abap-fav-modal-pane {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.abap-fav-modal-pane.form {
+  border-left: 1px solid var(--abap-border);
+  padding-left: 14px;
+}
+
+@media (max-width: 720px) {
+  .abap-fav-modal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .abap-fav-modal-pane.form {
+    border-left: none;
+    border-top: 1px solid var(--abap-border);
+    padding-left: 0;
+    padding-top: 12px;
+  }
+}
+
+/* ── Smart DDIC Decode Badges & Document 360 Panorama ───────────────────── */
+.abap-biz-fixed-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--abap-text-2);
+  background: var(--abap-surface-subtle);
+  border: 1px solid var(--abap-border);
+  text-decoration: none;
+}
+
+.abap-biz-curr-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--abap-accent);
+  background: var(--abap-accent-soft);
+}
+
+.abap-biz-alpha-hint {
+  font-size: 10px;
+  font-family: var(--abap-mono);
+  color: var(--abap-accent);
+  background: var(--abap-accent-soft);
+  padding: 2px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+}
+
+.abap-biz-pano-metrics {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.abap-biz-pano-metric {
+  min-width: 115px;
+  padding: 7px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--abap-border);
+  background: var(--abap-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.abap-biz-pano-metric.ok {
+  border-color: rgba(22, 163, 74, 0.35);
+}
+
+.abap-biz-pano-metric.warn {
+  border-color: rgba(217, 119, 6, 0.45);
+}
+
+.abap-biz-pano-metric.err {
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.abap-biz-pano-blocker {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--abap-border);
+  font-size: 11.5px;
+}
+
+.abap-biz-pano-blocker.ok {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.07);
+}
+
+.abap-biz-pano-blocker.warn {
+  border-color: rgba(217, 119, 6, 0.4);
+  background: rgba(217, 119, 6, 0.08);
+}
+
+.abap-biz-pano-blocker.err {
+  border-color: rgba(220, 38, 38, 0.42);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.abap-biz-pano-stage {
+  border: 1px solid var(--abap-border);
+  border-radius: 8px;
+  background: var(--abap-surface);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.abap-biz-pano-stage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  background: var(--abap-surface-subtle);
+  border-bottom: 1px solid var(--abap-border);
 }
 `;
 

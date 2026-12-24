@@ -396,6 +396,9 @@ export interface SapTableFieldMeta {
   fieldName: string;
   isKey: boolean;
   dataElement?: string;
+  domainName?: string;
+  convExit?: string;
+  fixedValues?: Record<string, string>;
   dataType?: string;
   length?: number;
   description?: string;
@@ -415,9 +418,64 @@ export interface SapTableColumnMeta {
   label?: string;
   type?: string;
   isKey?: boolean;
+  domainName?: string;
+  convExit?: string;
+  fixedValues?: Record<string, string>;
   sourceTable?: string;
   sourceAlias?: string;
   sourceField?: string;
+}
+
+export interface SapTableQueryResult {
+  serverName: string;
+  tableName?: string;
+  sql: string;
+  columns: SapTableColumnMeta[];
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  truncated: boolean;
+  currencyDecimals?: Record<string, number>;
+  fetchedAt: string;
+}
+
+export type SapDocPanoramaType = 'PO' | 'SO' | 'MATDOC' | 'FI';
+
+export interface SapDocPanoramaMetric {
+  label: string;
+  value: string;
+  tone?: 'neutral' | 'ok' | 'warn' | 'err';
+}
+
+export interface SapDocPanoramaBlocker {
+  severity: 'ok' | 'warn' | 'err';
+  title: string;
+  detail: string;
+  stageTable?: string;
+}
+
+export interface SapDocPanoramaStage {
+  id: string;
+  title: string;
+  tableName: string;
+  status: 'ok' | 'warn' | 'err' | 'empty';
+  summary: string;
+  columns: SapTableColumnMeta[];
+  rows: Array<Record<string, unknown>>;
+  whereHint?: string;
+}
+
+export interface SapDocPanoramaResult {
+  serverName: string;
+  docType: SapDocPanoramaType;
+  docNumber: string;
+  title: string;
+  subtitle?: string;
+  overallStatus: 'ok' | 'warn' | 'err';
+  metrics: SapDocPanoramaMetric[];
+  blockers: SapDocPanoramaBlocker[];
+  stages: SapDocPanoramaStage[];
+  currencyDecimals?: Record<string, number>;
+  fetchedAt: string;
 }
 
 export interface SapJoinPair {
@@ -449,15 +507,48 @@ export interface SapRelatedTablesResult {
   items: SapRelatedTableItem[];
 }
 
-export interface SapTableQueryResult {
+export interface SapReverseTableHit {
+  tableName: string;
+  tableDesc?: string;
+  fieldName?: string;
+  fieldDesc?: string;
+  dataElement?: string;
+  isKey?: boolean;
+  matchKind: 'table' | 'field';
+}
+
+export interface SapReverseTableSearchResult {
   serverName: string;
-  tableName?: string;
-  sql: string;
-  columns: SapTableColumnMeta[];
-  rows: Array<Record<string, unknown>>;
+  keyword: string;
+  items: SapReverseTableHit[];
+}
+
+export interface SapValueProbeHit {
+  tableName: string;
+  tableDesc?: string;
+  matchedFields: string[];
   rowCount: number;
   truncated: boolean;
+  whereClause: string;
+  sampleRow?: Record<string, unknown>;
+}
+
+export interface SapValueProbeResult {
+  serverName: string;
+  value: string;
+  scannedCount: number;
+  hits: SapValueProbeHit[];
   fetchedAt: string;
+}
+
+export interface CustomFieldDictEntry {
+  id: string;
+  tableName: string;
+  fieldName: string;
+  fieldLabel?: string;
+  statusMap: Record<string, string>;
+  note?: string;
+  updatedAt: string;
 }
 
 export interface SapTableCompareDiffField {
@@ -643,4 +734,52 @@ export interface McpConnectionTestResult {
   statusCode?: number;
   latencyMs: number;
   message: string;
+}
+
+export type SavedBizFilterOp =
+  | 'eq'
+  | 'ne'
+  | 'like'
+  | 'gt'
+  | 'ge'
+  | 'lt'
+  | 'le'
+  | 'in'
+  | 'empty'
+  | 'not_empty';
+
+export interface SavedBizQueryFilterRule {
+  field: string;
+  op: SavedBizFilterOp;
+  value: string;
+}
+
+export interface SavedBizQuery {
+  id: string;
+  label: string;
+  tableName?: string;
+  joins?: SapJoinClauseInput[];
+  selectedFields?: string[];
+  whereClause?: string;
+  filters?: SavedBizQueryFilterRule[];
+  filterJoin?: 'AND' | 'OR';
+  sql?: string;
+  maxRows?: number;
+  serverName?: string;
+  note?: string;
+  pinned?: boolean;
+  updatedAt?: string;
+}
+
+export interface SavedPanoramaFavorite {
+  id: string;
+  label: string;
+  docType: SapDocPanoramaType;
+  docNumber: string;
+  companyCode?: string;
+  fiscalYear?: string;
+  serverName?: string;
+  note?: string;
+  pinned?: boolean;
+  updatedAt?: string;
 }

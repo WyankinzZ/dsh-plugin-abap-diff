@@ -1990,7 +1990,7 @@ function FileRow({
             ).map(([kind, label]) => {
               const badge: QualityCheckBadge | undefined = record.quality?.[kind];
               if (!badge) return null;
-              const icon = badge.status === 'pass' ? '✓' : badge.status === 'warn' ? '⚠' : '✗';
+              const icon = badge.status === 'pass' ? '✓' : badge.status === 'warn' ? '!' : '✗';
               return (
                 <span
                   key={kind}

@@ -8,6 +8,8 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapDocPanoramaResult,
+  SapDocPanoramaType,
   SapDumpDetail,
   SapDumpSummary,
   SapFunctionDescribeResult,
@@ -18,6 +20,7 @@ import type {
   SapJoinClauseInput,
   SapPackageInventory,
   SapRelatedTablesResult,
+  SapReverseTableSearchResult,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
@@ -26,6 +29,7 @@ import type {
   SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
+  SapValueProbeResult,
   ServerProfile,
   TrackingSession,
 } from '../shared/types.ts';
@@ -72,6 +76,24 @@ export interface AbapDiffHttpHandlerOptions {
   probeServers?: (serverName?: string) => Promise<Record<string, SapSystemInfoSnapshot>>;
   getSapTableSchema?: (query: { serverName: string; tableName: string }) => Promise<SapTableSchema>;
   getSapRelatedTables?: (query: { serverName: string; tableName: string; fieldName: string }) => Promise<SapRelatedTablesResult>;
+  searchSapTablesByFieldText?: (query: {
+    serverName: string;
+    keyword: string;
+    tablePrefix?: string;
+    limit?: number;
+  }) => Promise<SapReverseTableSearchResult>;
+  probeSapValueAcrossTables?: (query: {
+    serverName: string;
+    value: string;
+    tables?: string[];
+  }) => Promise<SapValueProbeResult>;
+  getSapDocumentPanorama?: (query: {
+    serverName: string;
+    docType: SapDocPanoramaType;
+    docNumber: string;
+    companyCode?: string;
+    fiscalYear?: string;
+  }) => Promise<SapDocPanoramaResult>;
   querySapTableData?: (query: {
     serverName: string;
     tableName?: string;
@@ -777,6 +799,100 @@ export function createAbapDiffHttpHandler(
           return;
         }
         const result = await options.getSapRelatedTables({ serverName, tableName, fieldName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/doc-panorama') {
+        if (typeof options.getSapDocumentPanorama !== 'function') {
+          sendJson(res, 501, { error: 'SAP document panorama reader is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const rawType = (url.searchParams.get('type') ?? 'PO').trim().toUpperCase();
+        const docNumber = (url.searchParams.get('doc') ?? '').trim();
+        const companyCode = (url.searchParams.get('bukrs') ?? '').trim() || undefined;
+        const fiscalYear = (url.searchParams.get('gjahr') ?? '').trim() || undefined;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (rawType !== 'PO' && rawType !== 'SO' && rawType !== 'MATDOC' && rawType !== 'FI') {
+          sendJson(res, 400, { error: 'Invalid query parameter: type must be PO | SO | MATDOC | FI' });
+          return;
+        }
+        if (!docNumber) {
+          sendJson(res, 400, { error: 'Missing required query parameter: doc' });
+          return;
+        }
+        const result = await options.getSapDocumentPanorama({
+          serverName,
+          docType: rawType,
+          docNumber,
+          ...(companyCode ? { companyCode } : {}),
+          ...(fiscalYear ? { fiscalYear } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/reverse-search') {
+        if (typeof options.searchSapTablesByFieldText !== 'function') {
+          sendJson(res, 501, { error: 'SAP reverse table search is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const keyword = (url.searchParams.get('q') ?? '').trim();
+        const tablePrefix = (url.searchParams.get('prefix') ?? '').trim() || undefined;
+        const rawLimit = Number(url.searchParams.get('limit'));
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing required query parameter: server' });
+          return;
+        }
+        if (!keyword) {
+          sendJson(res, 400, { error: 'Missing required query parameter: q' });
+          return;
+        }
+        const result = await options.searchSapTablesByFieldText({
+          serverName,
+          keyword,
+          ...(tablePrefix ? { tablePrefix } : {}),
+          ...(Number.isFinite(rawLimit) && rawLimit > 0 ? { limit: rawLimit } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/value-probe') {
+        if (typeof options.probeSapValueAcrossTables !== 'function') {
+          sendJson(res, 501, { error: 'SAP value probe is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const value = typeof body.value === 'string' ? body.value.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!value) {
+          sendJson(res, 400, { error: 'Missing required field: value' });
+          return;
+        }
+        const tables = Array.isArray(body.tables)
+          ? body.tables.filter((t): t is string => typeof t === 'string')
+          : undefined;
+        const result = await options.probeSapValueAcrossTables({
+          serverName,
+          value,
+          ...(tables && tables.length > 0 ? { tables } : {}),
+        });
         sendJson(res, 200, result);
         return;
       }

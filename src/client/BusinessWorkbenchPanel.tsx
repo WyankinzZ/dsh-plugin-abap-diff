@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildWhereFromFilters,
+  formatSapCurrencyValue,
   isWriteExecutionBlocked,
+  padSapAlphaValue,
   parseTabularPasteText,
   rowsToCsvWithBom,
   type BizFilterOp,
   type BizFilterRule,
+  type SapAlphaFieldHint,
 } from '../shared/sap-business-guards.ts';
 import {
   classifyRelationKind,
@@ -19,6 +22,9 @@ import {
   type CrossTableJoinTemplate,
 } from '../shared/sap-table-relations.ts';
 import type {
+  CustomFieldDictEntry,
+  SapDocPanoramaResult,
+  SapDocPanoramaType,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapJobItem,
@@ -27,13 +33,38 @@ import type {
   SapRelatedTablesResult,
   SapSystemInfoSnapshot,
   SapTableCompareResult,
+  SapTableFieldMeta,
   SapTableQueryResult,
   SapTableSchema,
+  SavedBizQuery,
+  SavedPanoramaFavorite,
   ServerProfile,
   TouchedObjectRecord,
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
+import { BizCustomDictModal } from './BizCustomDictModal.tsx';
+import {
+  isFavoriteVisibleForServer,
+  readSavedPanoramaFavorites,
+  readSavedQueries,
+  sortFavoritesByPin,
+  upsertFavoriteItem,
+  writeSavedPanoramaFavorites,
+  writeSavedQueries,
+} from './biz-favorites-store.ts';
+import { BizFavoritesModal } from './BizFavoritesModal.tsx';
+import {
+  createDemoPanoramaCases,
+  createDemoQueryResult,
+  SAMPLE_DEMO_EKBE_SCHEMA,
+} from './biz-sample-data.ts';
 import { BizPeekDrawer } from './BizPeekDrawer.tsx';
+import { BizReverseSearchModal } from './BizReverseSearchModal.tsx';
+import {
+  readCustomDictEntries,
+  resolveCustomDictForField,
+  writeCustomDictEntries,
+} from './custom-dict-store.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import {
   buildBusinessBatchCreatePrompt,
@@ -43,24 +74,10 @@ import {
   buildBusinessUatChecklistPrompt,
 } from './prompt-templates.ts';
 
-type BizSubView = 'data' | 'compare' | 'logs' | 'sandbox';
+type BizSubView = 'data' | 'panorama' | 'compare' | 'logs' | 'sandbox';
 
 interface UiFilterRule extends BizFilterRule {
   id: string;
-}
-
-interface SavedBizQuery {
-  id: string;
-  label: string;
-  tableName?: string;
-  joins?: SapJoinClauseInput[];
-  selectedFields?: string[];
-  whereClause?: string;
-  filters?: BizFilterRule[];
-  filterJoin?: 'AND' | 'OR';
-  sql?: string;
-  maxRows?: number;
-  pinned?: boolean;
 }
 
 interface TraceSnapshot {
@@ -141,8 +158,6 @@ function nextAvailableJoinAlias(existing: SapJoinClauseInput[]): string | null {
   return null;
 }
 
-const SAVED_QUERIES_KEY = 'abap-diff:biz-saved-queries-v2';
-const LEGACY_SAVED_QUERIES_KEY = 'abap-diff:biz-saved-queries';
 const SAVED_JOIN_TEMPLATES_KEY = 'abap-diff:biz-join-templates-v1';
 
 interface JoinTemplateDraft {
@@ -190,68 +205,6 @@ function writeSavedJoinTemplates(list: CrossTableJoinTemplate[]): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(SAVED_JOIN_TEMPLATES_KEY, JSON.stringify(list.slice(0, 60)));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-const DEFAULT_STARTER_QUERIES: SavedBizQuery[] = [
-  { id: 'starter-t001', label: 'T001 公司代码', tableName: 'T001', maxRows: 50, pinned: true },
-  {
-    id: 'starter-mara',
-    label: 'MARA 物料主数据',
-    tableName: 'MARA',
-    filters: [{ field: 'LVORM', op: 'empty', value: '' }],
-    maxRows: 50,
-    pinned: true,
-  },
-  { id: 'starter-ekko', label: 'EKKO 采购订单', tableName: 'EKKO', maxRows: 50 },
-  { id: 'starter-mseg', label: 'MSEG 物料凭证', tableName: 'MSEG', maxRows: 50 },
-  {
-    id: 'starter-ztab',
-    label: 'Z自定义表清单',
-    tableName: 'DD02T',
-    sql: "SELECT tabname, ddtext FROM dd02t WHERE tabname LIKE 'Z%' AND ddlanguage = @sy-langu AND as4local = 'A'",
-    maxRows: 100,
-  },
-];
-
-function sortFavorites(list: SavedBizQuery[]): SavedBizQuery[] {
-  return [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-}
-
-function readSavedQueries(): SavedBizQuery[] {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(SAVED_QUERIES_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return sortFavorites(parsed);
-      }
-      const legacyRaw = window.localStorage.getItem(LEGACY_SAVED_QUERIES_KEY);
-      let migrated: SavedBizQuery[] = [];
-      if (legacyRaw) {
-        const parsedLegacy = JSON.parse(legacyRaw);
-        if (Array.isArray(parsedLegacy)) migrated = parsedLegacy;
-      }
-      const merged = sortFavorites([
-        ...migrated,
-        ...DEFAULT_STARTER_QUERIES.filter((d) => !migrated.some((m) => m.id === d.id || m.label === d.label)),
-      ]);
-      window.localStorage.setItem(SAVED_QUERIES_KEY, JSON.stringify(merged));
-      return merged;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return sortFavorites(DEFAULT_STARTER_QUERIES);
-}
-
-function writeSavedQueries(list: SavedBizQuery[]): void {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(SAVED_QUERIES_KEY, JSON.stringify(sortFavorites(list).slice(0, 50)));
     }
   } catch {
     // ignore storage errors
@@ -319,6 +272,14 @@ export function BusinessWorkbenchPanel({
   const [rowFilter, setRowFilter] = useState('');
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
+  const [reverseSearchOpen, setReverseSearchOpen] = useState(false);
+  const [customDict, setCustomDict] = useState<CustomFieldDictEntry[]>(() => readCustomDictEntries());
+  const [dictModalTarget, setDictModalTarget] = useState<{
+    open: boolean;
+    tableName?: string;
+    fieldName?: string;
+    fieldLabel?: string;
+  }>({ open: false });
   const [selectedRowIndices, setSelectedRowIndices] = useState<number[]>([]);
   const [batchDrillCol, setBatchDrillCol] = useState('');
   const [batchPickerOpen, setBatchPickerOpen] = useState(false);
@@ -338,10 +299,10 @@ export function BusinessWorkbenchPanel({
   const [activeTraceIdx, setActiveTraceIdx] = useState(-1);
   const [savedQueries, setSavedQueries] = useState<SavedBizQuery[]>(() => readSavedQueries());
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
-  const [showFavoritesManager, setShowFavoritesManager] = useState(false);
   const [showSaveBar, setShowSaveBar] = useState(false);
   const [editingFavId, setEditingFavId] = useState<string | null>(null);
   const [presetNameInput, setPresetNameInput] = useState('');
+  const [favoritesModalTab, setFavoritesModalTab] = useState<'data' | 'panorama' | null>(null);
 
   // Plan B: Pipeline, Smart Add-Join, Templates, Highlight & 1:N Peek Drawer state
   const [addJoinOpen, setAddJoinOpen] = useState(false);
@@ -367,6 +328,20 @@ export function BusinessWorkbenchPanel({
   const cellPopoverRef = useRef<HTMLDivElement>(null);
   const batchBarRef = useRef<HTMLDivElement>(null);
   const tableWrapRef = useRef<HTMLDivElement>(null);
+
+  // 1b. Document 360 Panorama state
+  const [panoType, setPanoType] = useState<SapDocPanoramaType>('PO');
+  const [panoDoc, setPanoDoc] = useState('');
+  const [panoBukrs, setPanoBukrs] = useState('');
+  const [panoGjahr, setPanoGjahr] = useState('');
+  const [panoResult, setPanoResult] = useState<SapDocPanoramaResult | null>(null);
+  const [panoLoading, setPanoLoading] = useState(false);
+  const [panoError, setPanoError] = useState<string | null>(null);
+  const [panoFavorites, setPanoFavorites] = useState<SavedPanoramaFavorite[]>(() => readSavedPanoramaFavorites());
+  const [activePanoFavId, setActivePanoFavId] = useState<string | null>(null);
+  const [showPanoSaveBar, setShowPanoSaveBar] = useState(false);
+  const [editingPanoFavId, setEditingPanoFavId] = useState<string | null>(null);
+  const [panoFavNameInput, setPanoFavNameInput] = useState('');
 
   // 2. Cross-System Compare state
   const [compareServerA, setCompareServerA] = useState<string>(servers[0] ?? 'abap-adt');
@@ -440,6 +415,8 @@ export function BusinessWorkbenchPanel({
     setJobs([]);
     setJobsError(null);
     setSpoolData(null);
+    setPanoResult(null);
+    setPanoError(null);
     setFnMeta(null);
     setFnMetaError(null);
     setExecError(null);
@@ -584,16 +561,6 @@ export function BusinessWorkbenchPanel({
     [joins.length, selectedServer, tableName],
   );
 
-  const computedVisualWhere = useMemo(
-    () => buildWhereFromFilters(visualFilters, filterJoin),
-    [filterJoin, visualFilters],
-  );
-
-  const combinedWherePreview = useMemo(() => {
-    const parts = [computedVisualWhere.trim(), whereClause.trim()].filter(Boolean);
-    return parts.join(' AND ');
-  }, [computedVisualWhere, whereClause]);
-
   const joinTablesMeta = useMemo(() => {
     const base = tableName.trim().toUpperCase();
     const list: Array<{ alias: string; tableName: string; schema: SapTableSchema | null }> = [];
@@ -606,6 +573,45 @@ export function BusinessWorkbenchPanel({
     }
     return list;
   }, [getCachedSchema, joins, tableName]);
+
+  const filterFieldMetaMap = useMemo(() => {
+    const map: Record<string, SapTableFieldMeta> = {};
+    const mergeDict = (tbl: string, f: SapTableFieldMeta): SapTableFieldMeta => {
+      const dict = resolveCustomDictForField(customDict, tbl, f.fieldName);
+      if (!dict) return f;
+      return {
+        ...f,
+        ...(dict.fieldLabel ? { description: dict.fieldLabel } : {}),
+        ...(dict.statusMap
+          ? { fixedValues: { ...(f.fixedValues ?? {}), ...dict.statusMap } }
+          : {}),
+      };
+    };
+    if (joins.length > 0) {
+      for (const jt of joinTablesMeta) {
+        for (const f of jt.schema?.fields ?? []) {
+          const enriched = mergeDict(jt.tableName, f);
+          map[`${jt.alias}~${f.fieldName}`] = enriched;
+          if (!map[f.fieldName]) map[f.fieldName] = enriched;
+        }
+      }
+    } else if (schema) {
+      for (const f of schema.fields) {
+        map[f.fieldName] = mergeDict(schema.tableName, f);
+      }
+    }
+    return map;
+  }, [customDict, joinTablesMeta, joins.length, schema]);
+
+  const computedVisualWhere = useMemo(
+    () => buildWhereFromFilters(visualFilters, filterJoin, filterFieldMetaMap as Record<string, SapAlphaFieldHint>),
+    [filterFieldMetaMap, filterJoin, visualFilters],
+  );
+
+  const combinedWherePreview = useMemo(() => {
+    const parts = [computedVisualWhere.trim(), whereClause.trim()].filter(Boolean);
+    return parts.join(' AND ');
+  }, [computedVisualWhere, whereClause]);
 
   const smartJoinCandidates = useMemo(
     () => suggestSmartJoinTargets(joinTablesMeta),
@@ -662,7 +668,9 @@ export function BusinessWorkbenchPanel({
 
       const effFilters = override?.filters ?? (isPresetRun ? exactPreset?.filters : undefined);
       const effFilterJoin = override?.filterJoin ?? (isPresetRun ? (exactPreset?.filterJoin ?? 'AND') : filterJoin);
-      const presetFilterWhere = effFilters ? buildWhereFromFilters(effFilters, effFilterJoin) : '';
+      const presetFilterWhere = effFilters
+        ? buildWhereFromFilters(effFilters, effFilterJoin, filterFieldMetaMap as Record<string, SapAlphaFieldHint>)
+        : '';
       const effExplicitWhere = override?.whereClause ?? (isPresetRun ? (exactPreset?.whereClause ?? '') : undefined);
       const whereToRun =
         override || isPresetRun
@@ -736,6 +744,7 @@ export function BusinessWorkbenchPanel({
       customSql,
       ensureTableSchema,
       filterJoin,
+      filterFieldMetaMap,
       getCachedSchema,
       joins,
       maxRows,
@@ -1323,14 +1332,52 @@ export function BusinessWorkbenchPanel({
     };
   };
 
+  const persistQueryFavorites = (next: SavedBizQuery[]) => {
+    const sorted = sortFavoritesByPin(next);
+    setSavedQueries(sorted);
+    writeSavedQueries(sorted);
+    if (activePresetId && !sorted.some((q) => q.id === activePresetId)) {
+      setActivePresetId(null);
+    }
+    if (editingFavId && !sorted.some((q) => q.id === editingFavId)) {
+      setEditingFavId(null);
+    }
+  };
+
+  const persistPanoFavorites = (next: SavedPanoramaFavorite[]) => {
+    const sorted = sortFavoritesByPin(next);
+    setPanoFavorites(sorted);
+    writeSavedPanoramaFavorites(sorted);
+    if (activePanoFavId && !sorted.some((p) => p.id === activePanoFavId)) {
+      setActivePanoFavId(null);
+    }
+    if (editingPanoFavId && !sorted.some((p) => p.id === editingPanoFavId)) {
+      setEditingPanoFavId(null);
+    }
+  };
+
+  const visibleQueryFavorites = useMemo(
+    () =>
+      sortFavoritesByPin(savedQueries).filter((q) =>
+        isFavoriteVisibleForServer(q.serverName, selectedServer),
+      ),
+    [savedQueries, selectedServer],
+  );
+
+  const visiblePanoFavorites = useMemo(
+    () =>
+      sortFavoritesByPin(panoFavorites).filter((p) =>
+        isFavoriteVisibleForServer(p.serverName, selectedServer),
+      ),
+    [panoFavorites, selectedServer],
+  );
+
   const handleSaveAsNewFavorite = () => {
     const label = presetNameInput.trim() || `${tableName.trim().toUpperCase() || '自定义'} 台账`;
     const newId = `fav-${Date.now()}`;
-    const existingPin = false;
-    const nextItem = buildFavoriteDraftFromCurrent(newId, label, existingPin);
-    const next = sortFavorites([nextItem, ...savedQueries]);
-    setSavedQueries(next);
-    writeSavedQueries(next);
+    const nextItem = buildFavoriteDraftFromCurrent(newId, label, false);
+    const next = upsertFavoriteItem(savedQueries, nextItem);
+    persistQueryFavorites(next);
     setActivePresetId(newId);
     setPresetNameInput('');
     setShowSaveBar(false);
@@ -1341,38 +1388,135 @@ export function BusinessWorkbenchPanel({
     const old = savedQueries.find((q) => q.id === targetId);
     if (!old) return;
     const label = presetNameInput.trim() || old.label;
-    const updated = buildFavoriteDraftFromCurrent(old.id, label, old.pinned);
-    const next = sortFavorites(savedQueries.map((q) => (q.id === targetId ? updated : q)));
-    setSavedQueries(next);
-    writeSavedQueries(next);
+    const updated: SavedBizQuery = {
+      ...buildFavoriteDraftFromCurrent(old.id, label, old.pinned),
+      ...(old.serverName ? { serverName: old.serverName } : {}),
+      ...(old.note ? { note: old.note } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    persistQueryFavorites(upsertFavoriteItem(savedQueries, updated));
     setPresetNameInput('');
     setShowSaveBar(false);
     setEditingFavId(null);
   };
 
-  const handleTogglePinFavorite = (id: string) => {
-    const next = sortFavorites(
-      savedQueries.map((q) => (q.id === id ? { ...q, pinned: !q.pinned } : q)),
-    );
-    setSavedQueries(next);
-    writeSavedQueries(next);
+  const buildPanoFavoriteDraft = (id: string, label: string, pinned = false): SavedPanoramaFavorite => ({
+    id,
+    label,
+    docType: panoType,
+    docNumber: panoDoc.trim().toUpperCase(),
+    ...(panoBukrs.trim() ? { companyCode: panoBukrs.trim().toUpperCase() } : {}),
+    ...(panoGjahr.trim() ? { fiscalYear: panoGjahr.trim() } : {}),
+    pinned,
+    updatedAt: new Date().toISOString(),
+  });
+
+  const handleSaveNewPanoFavorite = () => {
+    const cleanDoc = panoDoc.trim().toUpperCase();
+    if (!cleanDoc) return;
+    const label = panoFavNameInput.trim() || `${panoType} ${cleanDoc}`;
+    const newId = `fav-p-${Date.now()}`;
+    const item = buildPanoFavoriteDraft(newId, label, false);
+    persistPanoFavorites(upsertFavoriteItem(panoFavorites, item));
+    setActivePanoFavId(newId);
+    setPanoFavNameInput('');
+    setShowPanoSaveBar(false);
+    setEditingPanoFavId(null);
   };
 
-  const handleDeletePreset = (id: string) => {
-    const next = savedQueries.filter((q) => q.id !== id);
-    setSavedQueries(next);
-    writeSavedQueries(next);
-    if (activePresetId === id) setActivePresetId(null);
-    if (editingFavId === id) setEditingFavId(null);
+  const handleUpdatePanoFavorite = (targetId: string) => {
+    const old = panoFavorites.find((p) => p.id === targetId);
+    if (!old || !panoDoc.trim()) return;
+    const label = panoFavNameInput.trim() || old.label;
+    const updated: SavedPanoramaFavorite = {
+      ...buildPanoFavoriteDraft(old.id, label, old.pinned),
+      ...(old.serverName ? { serverName: old.serverName } : {}),
+      ...(old.note ? { note: old.note } : {}),
+    };
+    persistPanoFavorites(upsertFavoriteItem(panoFavorites, updated));
+    setPanoFavNameInput('');
+    setShowPanoSaveBar(false);
+    setEditingPanoFavId(null);
   };
 
-  const handleRestoreDefaultFavorites = () => {
-    const merged = sortFavorites([
-      ...savedQueries,
-      ...DEFAULT_STARTER_QUERIES.filter((d) => !savedQueries.some((s) => s.id === d.id)),
+  // ── 1b. Document 360 Panorama & Demo Sample Helpers ──────────────────────
+  const runDocumentPanorama = useCallback(
+    async (override?: {
+      docType?: SapDocPanoramaType;
+      docNumber?: string;
+      companyCode?: string;
+      fiscalYear?: string;
+    }) => {
+      const targetType = override?.docType ?? panoType;
+      const targetDoc = (override?.docNumber ?? panoDoc).trim().toUpperCase();
+      const targetBukrs = (override?.companyCode ?? panoBukrs).trim().toUpperCase();
+      const targetGjahr = (override?.fiscalYear ?? panoGjahr).trim();
+      if (!selectedServer || !targetDoc) return;
+      setPanoLoading(true);
+      setPanoError(null);
+      try {
+        const res = await abapDiffApi.getSapDocumentPanorama(selectedServer, {
+          docType: targetType,
+          docNumber: targetDoc,
+          ...(targetBukrs ? { companyCode: targetBukrs } : {}),
+          ...(targetGjahr ? { fiscalYear: targetGjahr } : {}),
+        });
+        setPanoResult(res);
+      } catch (err) {
+        setPanoResult(null);
+        setPanoError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPanoLoading(false);
+      }
+    },
+    [panoBukrs, panoDoc, panoGjahr, panoType, selectedServer],
+  );
+
+  const openDocumentPanorama = useCallback(
+    (docType: SapDocPanoramaType, docNumber: string, opts?: { companyCode?: string; fiscalYear?: string; runNow?: boolean }) => {
+      setSubView('panorama');
+      setPanoType(docType);
+      setPanoDoc(docNumber.trim().toUpperCase());
+      setPanoBukrs(opts?.companyCode ?? '');
+      setPanoGjahr(opts?.fiscalYear ?? '');
+      if (opts?.runNow !== false) {
+        void runDocumentPanorama({
+          docType,
+          docNumber: docNumber.trim().toUpperCase(),
+          companyCode: opts?.companyCode ?? '',
+          fiscalYear: opts?.fiscalYear ?? '',
+        });
+      }
+    },
+    [runDocumentPanorama],
+  );
+
+  const loadDemoDataQuery = () => {
+    const srv = selectedServer || 'abap-adt-cspc-100';
+    setTableName('EKBE');
+    setJoins([]);
+    setWhereClause('');
+    setSchema(SAMPLE_DEMO_EKBE_SCHEMA);
+    setSchemaCache((prev) => ({ ...prev, [`${srv}:EKBE`]: SAMPLE_DEMO_EKBE_SCHEMA }));
+    setSelectedFields(SAMPLE_DEMO_EKBE_SCHEMA.fields.map((f) => f.fieldName));
+    setVisualFilters([
+      { id: `flt-demo-1`, field: 'MATNR', op: 'eq', value: '47010903' },
+      { id: `flt-demo-2`, field: 'VGABE', op: 'eq', value: '1' },
     ]);
-    setSavedQueries(merged);
-    writeSavedQueries(merged);
+    setFilterJoin('AND');
+    setShowFiltersPanel(true);
+    setShowAdvancedSql(false);
+    setQueryError(null);
+    setQueryResult(createDemoQueryResult(srv));
+  };
+
+  const loadDemoPanorama = (kind: 'po_issue' | 'so_blocked') => {
+    const cases = createDemoPanoramaCases(selectedServer || 'abap-adt-cspc-100');
+    const picked = cases[kind];
+    setPanoType(picked.docType);
+    setPanoDoc(picked.docNumber);
+    setPanoError(null);
+    setPanoResult(picked);
   };
 
   // Global outside-click & Escape dismiss for popovers
@@ -1681,6 +1825,13 @@ export function BusinessWorkbenchPanel({
             </button>
             <button
               type="button"
+              className={`abap-diff-seg-btn ${subView === 'panorama' ? 'active' : ''}`}
+              onClick={() => setSubView('panorama')}
+            >
+              单据全景
+            </button>
+            <button
+              type="button"
               className={`abap-diff-seg-btn ${subView === 'compare' ? 'active' : ''}`}
               onClick={() => setSubView('compare')}
             >
@@ -1731,52 +1882,23 @@ export function BusinessWorkbenchPanel({
           {/* Favorites / Saved台账 Bar */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11, color: 'var(--abap-text-3)', fontWeight: 600 }}>收藏台账：</span>
-            {savedQueries.map((p) => {
+            {visibleQueryFavorites.map((p) => {
               const isAct = activePresetId === p.id;
               return (
-                <span
+                <button
                   key={p.id}
+                  type="button"
                   className="abap-biz-preset-chip"
                   style={{
-                    gap: 5,
+                    cursor: 'pointer',
                     ...(isAct ? { borderColor: 'var(--abap-accent)', color: 'var(--abap-accent)', fontWeight: 600 } : {}),
                   }}
+                  onClick={() => applyPreset(p)}
+                  title={p.note || (p.tableName ? `${p.tableName}${p.whereClause ? ` · ${p.whereClause}` : ''}` : p.label)}
                 >
-                  <span onClick={() => applyPreset(p)} style={{ cursor: 'pointer' }}>
-                    {p.pinned ? '★ ' : ''}
-                    {p.label}
-                  </span>
-                  {showFavoritesManager && (
-                    <>
-                      <span
-                        onClick={() => handleTogglePinFavorite(p.id)}
-                        style={{ cursor: 'pointer', fontSize: 10.5 }}
-                        title={p.pinned ? '取消置顶' : '置顶'}
-                      >
-                        {p.pinned ? '★' : '☆'}
-                      </span>
-                      <span
-                        onClick={() => {
-                          applyPreset(p);
-                          setEditingFavId(p.id);
-                          setPresetNameInput(p.label);
-                          setShowSaveBar(true);
-                        }}
-                        style={{ cursor: 'pointer', fontSize: 10.5 }}
-                        title="加载到当前并编辑"
-                      >
-                        ✎
-                      </span>
-                      <span
-                        onClick={() => handleDeletePreset(p.id)}
-                        style={{ opacity: 0.7, cursor: 'pointer', fontSize: 10, color: 'var(--abap-err)' }}
-                        title="删除收藏"
-                      >
-                        ✕
-                      </span>
-                    </>
-                  )}
-                </span>
+                  {p.pinned ? '★ ' : ''}
+                  {p.label}
+                </button>
               );
             })}
             <button
@@ -1786,32 +1908,20 @@ export function BusinessWorkbenchPanel({
                 setShowSaveBar((v) => !v);
                 if (!showSaveBar) {
                   const cur = savedQueries.find((q) => q.id === activePresetId);
-                  setPresetNameInput(cur?.label ?? `${tableName.trim().toUpperCase()} 台账`);
+                  setPresetNameInput(cur?.label ?? `${tableName.trim().toUpperCase() || '查询'} 台账`);
                   setEditingFavId(cur?.id ?? null);
                 }
               }}
-              title="将当前表、筛选条件与行数保存到收藏夹"
             >
               ☆ 收藏当前
             </button>
             <button
               type="button"
-              className={`abap-diff-btn sm ${showFavoritesManager ? 'active' : 'ghost'}`}
-              onClick={() => setShowFavoritesManager((v) => !v)}
-              title="增删改、置顶或恢复默认台账收藏"
+              className="abap-diff-btn sm ghost"
+              onClick={() => setFavoritesModalTab('data')}
             >
-              {showFavoritesManager ? '完成管理' : '管理收藏夹'}
+              管理收藏夹 ({savedQueries.length})
             </button>
-            {showFavoritesManager && (
-              <button
-                type="button"
-                className="abap-diff-btn sm ghost"
-                onClick={handleRestoreDefaultFavorites}
-                title="补回默认 5 个常用台账（保留已有自定义收藏）"
-              >
-                恢复默认
-              </button>
-            )}
           </div>
 
           {/* Save / Edit Favorite Strip */}
@@ -1968,6 +2078,14 @@ export function BusinessWorkbenchPanel({
             </div>
             <button
               type="button"
+              className={`abap-diff-btn sm ${reverseSearchOpen ? 'active' : ''}`}
+              onClick={() => setReverseSearchOpen(true)}
+              title="按中文字段名反查透明表或按单号探测落表"
+            >
+              反向搜表
+            </button>
+            <button
+              type="button"
               className={`abap-diff-btn sm ${showFiltersPanel || visualFilters.length > 0 ? 'active' : ''}`}
               onClick={() => {
                 if (visualFilters.length === 0) {
@@ -2021,6 +2139,27 @@ export function BusinessWorkbenchPanel({
               onClick={() => void runDataQuery()}
             >
               {queryLoading ? '查询中…' : '执行查询'}
+            </button>
+            <button
+              type="button"
+              className="abap-diff-btn sm ghost"
+              onClick={() =>
+                setDictModalTarget({
+                  open: true,
+                  tableName: queryResult?.tableName || tableName.trim().toUpperCase() || '*',
+                })
+              }
+              title="管理自定义字段中文别名与状态词典"
+            >
+              词典 ({customDict.length})
+            </button>
+            <button
+              type="button"
+              className="abap-diff-btn sm ghost"
+              onClick={loadDemoDataQuery}
+              title="载入示例测试数据"
+            >
+              示例
             </button>
 
             {/* Compact Curated + Custom CRUD Cross-Table Scenario Templates Dropdown */}
@@ -3595,29 +3734,77 @@ export function BusinessWorkbenchPanel({
                         ))}
                       </select>
 
-                      {needsValue && (
-                        <input
-                          type="text"
-                          className="abap-diff-search"
-                          style={{ flex: 1, minWidth: 160, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
-                          placeholder={
-                            flt.op === 'in'
-                              ? '多个值以逗号分隔，如 1000, 2000'
-                              : flt.op === 'like'
-                                ? '输入关键字或通配符'
-                                : '输入筛选值'
-                          }
-                          value={flt.value}
-                          onChange={(e) =>
-                            setVisualFilters((prev) =>
-                              prev.map((x) => (x.id === flt.id ? { ...x, value: e.target.value } : x)),
-                            )
-                          }
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') void runDataQuery();
-                          }}
-                        />
-                      )}
+                      {needsValue && (() => {
+                        const fltMeta = filterFieldMetaMap[flt.field] ?? filterFieldMetaMap[flt.field.replace(/^[A-Z0-9_]+~/, '')];
+                        const fixedEntries = fltMeta?.fixedValues ? Object.entries(fltMeta.fixedValues) : [];
+                        const useFixedSelect = fixedEntries.length > 0 && (flt.op === 'eq' || flt.op === 'ne');
+                        const paddedPreview =
+                          flt.op === 'eq' || flt.op === 'ne'
+                            ? padSapAlphaValue(flt.value, fltMeta ?? { fieldName: flt.field })
+                            : '';
+                        const showPadHint =
+                          Boolean(paddedPreview) && paddedPreview !== flt.value.trim();
+
+                        if (useFixedSelect) {
+                          const fixedOpts: CustomSelectOption[] = [
+                            ...(flt.value && !fltMeta?.fixedValues?.[flt.value]
+                              ? [{ value: flt.value, label: flt.value }]
+                              : []),
+                            ...fixedEntries.map(([code, txt]) => ({
+                              value: code,
+                              label: `${code} · ${txt}`,
+                            })),
+                          ];
+                          return (
+                            <CustomSelect
+                              searchable
+                              searchPlaceholder="搜索域代码或中文..."
+                              placeholder="选择域固定值"
+                              minTriggerWidth={190}
+                              maxTriggerWidth={280}
+                              menuMinWidth={240}
+                              options={fixedOpts}
+                              value={flt.value}
+                              onChange={(val) =>
+                                setVisualFilters((prev) =>
+                                  prev.map((x) => (x.id === flt.id ? { ...x, value: val } : x)),
+                                )
+                              }
+                            />
+                          );
+                        }
+
+                        return (
+                          <div style={{ flex: 1, minWidth: 160, display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <input
+                              type="text"
+                              className="abap-diff-search"
+                              style={{ flex: 1, minWidth: 120, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+                              placeholder={
+                                flt.op === 'in'
+                                  ? '多个值以逗号分隔，如 1000, 2000'
+                                  : flt.op === 'like'
+                                    ? '输入关键字或通配符'
+                                    : '输入筛选值（数字将按 ALPHA 自动补前导零）'
+                              }
+                              value={flt.value}
+                              onChange={(e) =>
+                                setVisualFilters((prev) =>
+                                  prev.map((x) => (x.id === flt.id ? { ...x, value: e.target.value } : x)),
+                                )
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void runDataQuery();
+                              }}
+                            />
+                            {showPadHint && (
+                              <span className="abap-biz-alpha-hint" title="执行查询时将自动按字段长度补齐前导零">
+                                补零→{paddedPreview}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <button
                         type="button"
@@ -4012,6 +4199,10 @@ export function BusinessWorkbenchPanel({
                           const colAlias = c.sourceAlias || 'T1';
                           const colTheme = getAliasTheme(colAlias);
                           const isFlashed = highlightAlias === colAlias;
+                          const colTable = c.sourceTable || queryResult.tableName || tableName.trim().toUpperCase();
+                          const colField = c.sourceField || c.name;
+                          const customEntry = resolveCustomDictForField(customDict, colTable, colField);
+                          const displayLabel = customEntry?.fieldLabel || c.label || c.name;
                           return (
                             <th
                               key={c.name}
@@ -4031,14 +4222,35 @@ export function BusinessWorkbenchPanel({
                                   setSortAsc(true);
                                 }
                               }}
-                              title={`${c.sourceTable ? `${c.sourceTable}.` : ''}${c.sourceField || c.name}（点击按此列排序）`}
+                              title={`${colTable ? `${colTable}.` : ''}${colField}（点击排序）`}
                             >
-                              <div>
-                                {c.isKey && <span style={{ color: 'var(--abap-warn)', marginRight: 3 }}>🔑</span>}
-                                {c.label || c.name}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+                                {c.isKey && (
+                                  <span style={{ color: 'var(--abap-warn)', fontWeight: 700, fontSize: 10 }}>
+                                    K
+                                  </span>
+                                )}
+                                <span>{displayLabel}</span>
                                 {sortCol === c.name ? (sortAsc ? ' ↑' : ' ↓') : ''}
+                                <button
+                                  type="button"
+                                  className="abap-diff-btn sm ghost"
+                                  style={{ padding: '0 3px', fontSize: 10, opacity: customEntry ? 1 : 0.45, marginLeft: 'auto' }}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    setDictModalTarget({
+                                      open: true,
+                                      tableName: colTable || '*',
+                                      fieldName: colField,
+                                      fieldLabel: displayLabel !== colField ? displayLabel : '',
+                                    });
+                                  }}
+                                  title={`为 ${colTable}.${colField} 配置中文别名或状态码词典`}
+                                >
+                                  词
+                                </button>
                               </div>
-                              {(joins.length > 0 || (c.label && c.label !== c.name)) && (
+                              {(joins.length > 0 || (displayLabel && displayLabel !== c.name)) && (
                                 <span className="abap-biz-th-sub">
                                   {joins.length > 0 && (
                                     <span
@@ -4052,9 +4264,7 @@ export function BusinessWorkbenchPanel({
                                       }}
                                     />
                                   )}
-                                  {joins.length > 0
-                                    ? `${c.sourceTable || colAlias}·${c.sourceField || c.name}`
-                                    : c.name}
+                                  {joins.length > 0 ? `${colTable || colAlias}·${colField}` : c.name}
                                 </span>
                               )}
                             </th>
@@ -4107,14 +4317,36 @@ export function BusinessWorkbenchPanel({
                               </td>
                               {queryResult.columns.map((c) => {
                                 const val = row[c.name] === null || row[c.name] === undefined ? '' : String(row[c.name]);
-                                const canDrill = val.trim().length > 0;
+                                const trimVal = val.trim();
+                                const canDrill = trimVal.length > 0;
                                 const isActiveCell =
                                   drillTarget?.activeRowIdx === idx &&
                                   drillTarget?.sourceField === (c.sourceField || c.name);
+                                const baseFieldName = (c.sourceField || c.name).toUpperCase();
+                                const colTableName = c.sourceTable || queryResult.tableName || tableName.trim().toUpperCase();
+                                const customEntry = resolveCustomDictForField(customDict, colTableName, baseFieldName);
+                                const mergedFixed =
+                                  c.fixedValues || customEntry?.statusMap
+                                    ? { ...(c.fixedValues ?? {}), ...(customEntry?.statusMap ?? {}) }
+                                    : undefined;
+                                const fixedMeaning = trimVal && mergedFixed ? mergedFixed[trimVal] : undefined;
+                                const isCurrencyAmountCol =
+                                  c.type === 'CURR' ||
+                                  /^(NETPR|NETWR|WRBTR|DMBTR|DMBE2|BRTWR)$/.test(baseFieldName);
+                                const rowCurrCode = isCurrencyAmountCol
+                                  ? String(row.WAERS ?? row.WAERK ?? row.HWAER ?? '').trim()
+                                  : '';
+                                const currFormatted = isCurrencyAmountCol
+                                  ? formatSapCurrencyValue(val, rowCurrCode, queryResult.currencyDecimals)
+                                  : null;
+                                const titleParts = [val];
+                                if (fixedMeaning) titleParts.push(`域值含义: ${fixedMeaning}`);
+                                if (currFormatted) titleParts.push(`按 TCURX(${currFormatted.decimals}位) 折算: ${currFormatted.display}`);
+                                if (canDrill) titleParts.push('点击顺手补列或追下一表');
                                 return (
                                   <td
                                     key={c.name}
-                                    title={canDrill ? `${val}（点击顺手补列或追下一表）` : val}
+                                    title={titleParts.join(' · ')}
                                     className={`${canDrill ? 'abap-biz-cell-drillable' : ''} ${isActiveCell ? 'abap-biz-cell-active' : ''}`}
                                     onClick={(e) => {
                                       if (canDrill) {
@@ -4128,7 +4360,13 @@ export function BusinessWorkbenchPanel({
                                       }
                                     }}
                                   >
-                                    {val}
+                                    <span>{val}</span>
+                                    {fixedMeaning && (
+                                      <span className="abap-biz-fixed-tag">{fixedMeaning}</span>
+                                    )}
+                                    {currFormatted && (
+                                      <span className="abap-biz-curr-tag">{currFormatted.display}</span>
+                                    )}
                                   </td>
                                 );
                               })}
@@ -4141,7 +4379,7 @@ export function BusinessWorkbenchPanel({
                 </div>
               ) : (
                 <div className="abap-diff-empty">
-                  点击上方收藏台账、选择「场景模板 ▾」或输入表名（如 `EKKO`、`MARA`、`Z*`）开始查数，支持积木式多表联查、点击补列与 1:N 行透视。
+                  输入表名或从上方选择收藏台账开始查询
                 </div>
               )}
 
@@ -4409,6 +4647,49 @@ export function BusinessWorkbenchPanel({
                         ▸ 透视本行
                       </button>
                     )}
+                    {(() => {
+                      const sf = drillTarget.sourceField.toUpperCase();
+                      const st = drillTarget.sourceTable.toUpperCase();
+                      const panoKind: SapDocPanoramaType | null =
+                        sf === 'EBELN'
+                          ? 'PO'
+                          : sf === 'MBLNR' || (sf === 'BELNR' && st === 'EKBE')
+                            ? 'MATDOC'
+                            : sf === 'BELNR' && (st === 'BKPF' || st === 'BSEG' || st === 'ACDOCA')
+                              ? 'FI'
+                              : sf === 'VBELN' && (st === 'VBAK' || st === 'VBAP')
+                                ? 'SO'
+                                : null;
+                      if (!panoKind || !activeVal) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="abap-diff-btn sm ghost"
+                          onClick={() => {
+                            setDrillTarget(null);
+                            setDrillAnchor(null);
+                            openDocumentPanorama(panoKind, activeVal);
+                          }}
+                          title="打开单据 360° 全景透视与卡点诊断"
+                        >
+                          单据全景
+                        </button>
+                      );
+                    })()}
+                    <button
+                      type="button"
+                      className="abap-diff-btn sm ghost"
+                      onClick={() => {
+                        const t = drillTarget.sourceTable;
+                        const f = drillTarget.sourceField;
+                        setDrillTarget(null);
+                        setDrillAnchor(null);
+                        setDictModalTarget({ open: true, tableName: t, fieldName: f });
+                      }}
+                      title="为该字段维护项目状态码中文译文"
+                    >
+                      词典
+                    </button>
                     <button
                       type="button"
                       className="abap-diff-btn sm ghost"
@@ -4445,7 +4726,7 @@ export function BusinessWorkbenchPanel({
                 {/* Section 1: Horizontal VLOOKUP / Quick Merge into Current Table */}
                 {!showAdvancedSql && mergeRowHops.length > 0 && (
                   <div className="abap-biz-pop-section">
-                    <div className="abap-biz-pop-sec-title">顺手补字段到当前表（横向拼列）</div>
+                    <div className="abap-biz-pop-sec-title">横向拼列</div>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                       {mergeRowHops.slice(0, 4).map((hop) => (
                         <button
@@ -4475,7 +4756,7 @@ export function BusinessWorkbenchPanel({
                 {/* Section 2: Vertical Drilldown to Next Table */}
                 {drillRowHops.length > 0 && (
                   <div className="abap-biz-pop-section">
-                    <div className="abap-biz-pop-sec-title">带着此值追下一表（纵向跳查）</div>
+                    <div className="abap-biz-pop-sec-title">纵向跳查</div>
                     <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
                       {drillRowHops.slice(0, 4).map((hop) => (
                         <button
@@ -4626,6 +4907,346 @@ export function BusinessWorkbenchPanel({
               </div>
             );
           })()}
+        </div>
+      )}
+
+      {/* ── 1b. 单据 360° 全景透视与卡点诊断 ───────────────────────────────── */}
+      {subView === 'panorama' && (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: 12, gap: 10, overflow: 'auto' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <div className="abap-diff-segmented">
+              {(
+                [
+                  ['PO', '采购订单 PO'],
+                  ['SO', '销售订单 SO'],
+                  ['MATDOC', '物料凭证'],
+                  ['FI', '会计凭证'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className={`abap-diff-seg-btn ${panoType === kind ? 'active' : ''}`}
+                  onClick={() => setPanoType(kind)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              className="abap-diff-search"
+              style={{ width: 170, paddingLeft: 9, fontFamily: 'var(--abap-mono)' }}
+              placeholder={
+                panoType === 'PO'
+                  ? '采购单号如 4500155753'
+                  : panoType === 'SO'
+                    ? '销售单号如 10000886'
+                    : panoType === 'MATDOC'
+                      ? '物料凭证如 5001886757'
+                      : '会计凭证如 5001727349'
+              }
+              value={panoDoc}
+              onChange={(e) => setPanoDoc(e.target.value.toUpperCase())}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void runDocumentPanorama();
+              }}
+            />
+            {(() => {
+              const targetField =
+                panoType === 'PO' ? 'EBELN' : panoType === 'SO' ? 'VBELN' : panoType === 'MATDOC' ? 'MBLNR' : 'BELNR';
+              const padded = padSapAlphaValue(panoDoc, { fieldName: targetField });
+              if (!padded || padded === panoDoc.trim().toUpperCase()) return null;
+              return <span className="abap-biz-alpha-hint">补零→{padded}</span>;
+            })()}
+            {panoType === 'FI' && (
+              <input
+                type="text"
+                className="abap-diff-search"
+                style={{ width: 95, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+                placeholder="公司代码"
+                value={panoBukrs}
+                onChange={(e) => setPanoBukrs(e.target.value.toUpperCase())}
+              />
+            )}
+            {(panoType === 'FI' || panoType === 'MATDOC') && (
+              <input
+                type="text"
+                className="abap-diff-search"
+                style={{ width: 80, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+                placeholder="年度"
+                value={panoGjahr}
+                onChange={(e) => setPanoGjahr(e.target.value)}
+              />
+            )}
+            <button
+              type="button"
+              className="abap-diff-btn sm primary"
+              disabled={panoLoading || !panoDoc.trim()}
+              onClick={() => void runDocumentPanorama()}
+            >
+              {panoLoading ? '诊断中…' : '全景诊断'}
+            </button>
+            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
+              <button
+                type="button"
+                className="abap-diff-btn sm ghost"
+                onClick={() => loadDemoPanorama('po_issue')}
+              >
+                PO 示例
+              </button>
+              <button
+                type="button"
+                className="abap-diff-btn sm ghost"
+                onClick={() => loadDemoPanorama('so_blocked')}
+              >
+                SO 示例
+              </button>
+            </div>
+          </div>
+
+          {/* Customizable Panorama Favorites Bar */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 11, color: 'var(--abap-text-3)', fontWeight: 600 }}>收藏单据：</span>
+            {visiblePanoFavorites.map((p) => {
+              const isAct = activePanoFavId === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="abap-biz-preset-chip"
+                  style={{
+                    cursor: 'pointer',
+                    ...(isAct ? { borderColor: 'var(--abap-accent)', color: 'var(--abap-accent)', fontWeight: 600 } : {}),
+                  }}
+                  title={p.note || `${p.docType} ${p.docNumber}`}
+                  onClick={() => {
+                    setActivePanoFavId(p.id);
+                    openDocumentPanorama(p.docType, p.docNumber, {
+                      companyCode: p.companyCode,
+                      fiscalYear: p.fiscalYear,
+                      runNow: true,
+                    });
+                  }}
+                >
+                  {p.pinned ? '★ ' : ''}
+                  {p.label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              className="abap-diff-btn sm"
+              disabled={!panoDoc.trim()}
+              onClick={() => {
+                setShowPanoSaveBar((v) => !v);
+                if (!showPanoSaveBar) {
+                  const cur = panoFavorites.find((p) => p.id === activePanoFavId);
+                  setPanoFavNameInput(cur?.label ?? `${panoType} ${panoDoc.trim().toUpperCase()}`);
+                  setEditingPanoFavId(cur?.id ?? null);
+                }
+              }}
+            >
+              ☆ 收藏当前
+            </button>
+            <button
+              type="button"
+              className="abap-diff-btn sm ghost"
+              onClick={() => setFavoritesModalTab('panorama')}
+            >
+              管理收藏夹 ({panoFavorites.length})
+            </button>
+          </div>
+
+          {showPanoSaveBar && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                padding: '7px 10px',
+                borderRadius: 6,
+                border: '1px solid var(--abap-border)',
+                background: 'var(--abap-surface-subtle)',
+              }}
+            >
+              <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                {editingPanoFavId ? '更新单据收藏：' : '收藏当前单据：'}
+              </span>
+              <input
+                type="text"
+                className="abap-diff-search"
+                style={{ width: 210, paddingLeft: 8 }}
+                placeholder="输入收藏名称"
+                value={panoFavNameInput}
+                onChange={(e) => setPanoFavNameInput(e.target.value)}
+              />
+              {editingPanoFavId && (
+                <button
+                  type="button"
+                  className="abap-diff-btn sm primary"
+                  onClick={() => handleUpdatePanoFavorite(editingPanoFavId)}
+                >
+                  更新原收藏
+                </button>
+              )}
+              <button
+                type="button"
+                className={`abap-diff-btn sm ${editingPanoFavId ? '' : 'primary'}`}
+                onClick={handleSaveNewPanoFavorite}
+              >
+                {editingPanoFavId ? '另存为新收藏' : '保存收藏'}
+              </button>
+              <button
+                type="button"
+                className="abap-diff-btn sm ghost"
+                onClick={() => {
+                  setShowPanoSaveBar(false);
+                  setEditingPanoFavId(null);
+                }}
+              >
+                取消
+              </button>
+            </div>
+          )}
+
+          {panoError && <div className="abap-diff-error">{panoError}</div>}
+
+          {panoResult ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 14 }}>{panoResult.title}</strong>
+                  {panoResult.subtitle && (
+                    <span style={{ fontSize: 12, color: 'var(--abap-text-2)' }}>{panoResult.subtitle}</span>
+                  )}
+                </div>
+                <span style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>系统：{panoResult.serverName}</span>
+              </div>
+
+              <div className="abap-biz-pano-metrics">
+                {panoResult.metrics.map((m, i) => (
+                  <div key={i} className={`abap-biz-pano-metric ${m.tone ?? 'neutral'}`}>
+                    <span style={{ fontSize: 10.5, color: 'var(--abap-text-3)' }}>{m.label}</span>
+                    <strong style={{ fontSize: 13.5, fontFamily: 'var(--abap-mono)' }}>{m.value}</strong>
+                  </div>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                {panoResult.blockers.map((b, i) => (
+                  <div key={i} className={`abap-biz-pano-blocker ${b.severity}`}>
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                        <span
+                          className="abap-biz-dot"
+                          style={{
+                            background:
+                              b.severity === 'err'
+                                ? 'var(--abap-err, #dc2626)'
+                                : b.severity === 'warn'
+                                  ? 'var(--abap-warn, #d97706)'
+                                  : 'var(--abap-ok, #16a34a)',
+                          }}
+                        />
+                        <span>{b.title}</span>
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--abap-text-2)', marginTop: 2 }}>{b.detail}</div>
+                    </div>
+                    {b.stageTable && (
+                      <span className="abap-biz-preset-chip" style={{ fontSize: 10.5, fontFamily: 'var(--abap-mono)' }}>
+                        {b.stageTable}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {panoResult.stages.map((st) => (
+                <div key={st.id} className="abap-biz-pano-stage">
+                  <div className="abap-biz-pano-stage-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 12 }}>{st.title}</strong>
+                      <code style={{ fontSize: 11, fontFamily: 'var(--abap-mono)', color: 'var(--abap-accent)' }}>
+                        {st.tableName}
+                      </code>
+                      <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{st.summary}</span>
+                    </div>
+                    {st.whereHint && (
+                      <button
+                        type="button"
+                        className="abap-diff-btn sm"
+                        onClick={() => {
+                          setSubView('data');
+                          setTableName(st.tableName);
+                          setJoins([]);
+                          setVisualFilters([]);
+                          setWhereClause(st.whereHint ?? '');
+                          setShowAdvancedSql(false);
+                          void ensureTableSchema(st.tableName, { updatePrimary: true });
+                          void runDataQuery(undefined, {
+                            tableName: st.tableName,
+                            joins: [],
+                            whereClause: st.whereHint ?? '',
+                            filters: [],
+                            fields: [],
+                          });
+                        }}
+                      >
+                        在数据查询中打开
+                      </button>
+                    )}
+                  </div>
+                  {st.rows.length > 0 ? (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="abap-biz-table">
+                        <thead>
+                          <tr>
+                            {st.columns.map((c) => (
+                              <th key={c.name} style={{ cursor: 'default' }}>
+                                <div>{c.label || c.name}</div>
+                                {c.label && c.label !== c.name && <span className="abap-biz-th-sub">{c.name}</span>}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {st.rows.map((r, rIdx) => (
+                            <tr key={rIdx}>
+                              {st.columns.map((c) => {
+                                const val = r[c.name] === null || r[c.name] === undefined ? '' : String(r[c.name]);
+                                const t = val.trim();
+                                const fixed = t && c.fixedValues ? c.fixedValues[t] : undefined;
+                                const isAmt = c.type === 'CURR' || /^(NETWR|WRBTR|DMBTR|NETPR)$/.test(c.name);
+                                const curr = isAmt ? String(r.WAERS ?? r.WAERK ?? '').trim() : '';
+                                const currFmt = isAmt ? formatSapCurrencyValue(val, curr, panoResult.currencyDecimals) : null;
+                                return (
+                                  <td key={c.name} title={val}>
+                                    <span>{val}</span>
+                                    {fixed && <span className="abap-biz-fixed-tag">{fixed}</span>}
+                                    {currFmt && <span className="abap-biz-curr-tag">{currFmt.display}</span>}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div style={{ padding: '10px 12px', fontSize: 11.5, color: 'var(--abap-text-3)' }}>
+                      该环节暂无关联记录
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="abap-diff-empty">
+              输入业务单号执行全景诊断
+            </div>
+          )}
         </div>
       )}
 
@@ -4818,7 +5439,7 @@ export function BusinessWorkbenchPanel({
             </>
           ) : (
             <div className="abap-diff-empty">
-              选择两端系统（例如 TEST 100 vs QAS 100）并输入表名（如 `TVARVC`、`Z*` 配置表），可自动按主键对齐并高亮遗漏配置或字段差异。
+              选择两端系统并输入表名
             </div>
           )}
         </div>
@@ -4863,7 +5484,7 @@ export function BusinessWorkbenchPanel({
           <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
               {jobsError && <div className="abap-diff-error">{jobsError}</div>}
               {jobs.length === 0 && !jobsLoading ? (
-                <div className="abap-diff-empty">暂无后台作业记录，可点击上方「查询 SM37」。</div>
+                <div className="abap-diff-empty">暂无后台作业</div>
               ) : (
                 jobs.map((j) => (
                   <div key={`${j.name}:${j.count}`} className="abap-explorer-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
@@ -5000,7 +5621,7 @@ export function BusinessWorkbenchPanel({
                   if (e.target.checked) setAutoCommit(false);
                 }}
               />
-              TESTRUN 试跑（不落库）
+              TESTRUN
             </label>
 
             {!testRunOnly && (
@@ -5121,10 +5742,6 @@ export function BusinessWorkbenchPanel({
                     </button>
                   </div>
 
-                  <div style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>
-                    提示：点击「I」参数自动写入左侧 JSON；点击「T」表参数设为右侧行项目表名。
-                  </div>
-
                   <div className="abap-biz-field-grid">
                     {filteredFnParams.length === 0 ? (
                       <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)', padding: 12 }}>无匹配参数</div>
@@ -5177,7 +5794,7 @@ export function BusinessWorkbenchPanel({
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--abap-text-2)' }}>
-                主入参（IMPORTING / 抬头结构 JSON）
+                主入参 JSON
               </div>
               <textarea
                 rows={7}
@@ -5199,7 +5816,7 @@ export function BusinessWorkbenchPanel({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--abap-text-2)' }}>
-                  Excel / CSV 批导粘贴（行项目表:
+                  批导数据（表参:
                 </span>
                 <input
                   type="text"
@@ -5224,7 +5841,7 @@ export function BusinessWorkbenchPanel({
                   background: 'var(--abap-surface)',
                   color: 'var(--abap-text)',
                 }}
-                placeholder="可直接从 Excel 复制多行粘贴（首行为字段名，如 MATERIAL\tPLANT\tQUANTITY）"
+                placeholder="首行为字段名，支持从 Excel 直接粘贴"
                 value={batchPasteText}
                 onChange={(e) => setBatchPasteText(e.target.value)}
               />
@@ -5262,7 +5879,7 @@ export function BusinessWorkbenchPanel({
           </div>
 
           {sandboxLedger.length === 0 ? (
-            <div className="abap-diff-empty">暂无执行记录，先在测试端勾选「TESTRUN 试跑」校验或点击「复制 AI 造数指令」。</div>
+            <div className="abap-diff-empty">暂无执行记录</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {sandboxLedger.map((rec) => (
@@ -5283,6 +5900,84 @@ export function BusinessWorkbenchPanel({
             </div>
           )}
         </div>
+      )}
+
+      {reverseSearchOpen && (
+        <BizReverseSearchModal
+          serverName={selectedServer}
+          onSelectTable={({ tableName: nextTbl, whereClause: nextWhere }) => {
+            setSubView('data');
+            setTableName(nextTbl);
+            setJoins([]);
+            setVisualFilters([]);
+            setWhereClause(nextWhere ?? '');
+            setShowAdvancedSql(false);
+            setActivePresetId(null);
+            void ensureTableSchema(nextTbl, { updatePrimary: true });
+            if (nextWhere) {
+              void runDataQuery(undefined, {
+                tableName: nextTbl,
+                joins: [],
+                whereClause: nextWhere,
+                filters: [],
+                fields: [],
+              });
+            }
+          }}
+          onClose={() => setReverseSearchOpen(false)}
+        />
+      )}
+
+      {dictModalTarget.open && (
+        <BizCustomDictModal
+          entries={customDict}
+          initialTable={dictModalTarget.tableName}
+          initialField={dictModalTarget.fieldName}
+          initialLabel={dictModalTarget.fieldLabel}
+          onSaveEntries={(next) => {
+            setCustomDict(next);
+            writeCustomDictEntries(next);
+          }}
+          onClose={() => setDictModalTarget({ open: false })}
+        />
+      )}
+
+      {favoritesModalTab && (
+        <BizFavoritesModal
+          initialTab={favoritesModalTab}
+          serverName={selectedServer}
+          servers={servers}
+          queryFavorites={savedQueries}
+          panoramaFavorites={panoFavorites}
+          currentQuery={{
+            tableName,
+            joins,
+            selectedFields,
+            whereClause,
+            filters: visualFilters.map(({ field, op, value }) => ({ field, op, value })),
+            filterJoin,
+            sql: customSql,
+            maxRows,
+          }}
+          currentPanorama={{
+            docType: panoType,
+            docNumber: panoDoc,
+            companyCode: panoBukrs,
+            fiscalYear: panoGjahr,
+          }}
+          onSaveQueryFavorites={persistQueryFavorites}
+          onApplyQueryFavorite={(item) => applyPreset(item)}
+          onSavePanoramaFavorites={persistPanoFavorites}
+          onApplyPanoramaFavorite={(item) => {
+            setActivePanoFavId(item.id);
+            openDocumentPanorama(item.docType, item.docNumber, {
+              companyCode: item.companyCode,
+              fiscalYear: item.fiscalYear,
+              runNow: true,
+            });
+          }}
+          onClose={() => setFavoritesModalTab(null)}
+        />
       )}
     </div>
   );

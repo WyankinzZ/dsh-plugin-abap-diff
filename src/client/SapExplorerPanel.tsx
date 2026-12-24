@@ -1370,7 +1370,7 @@ export function SapExplorerPanel({
                 {activePackageName && (
                   <div className="abap-diff-group-card">
                     <div className="abap-diff-group-header" style={{ justifyContent: 'space-between' }}>
-                      <span>📦 开发包 {activePackageName}</span>
+                      <span>开发包 {activePackageName}</span>
                       <button
                         type="button"
                         className="abap-diff-btn sm"
@@ -1593,7 +1593,7 @@ export function SapExplorerPanel({
                           onClick={() => void ensurePackageLoaded(activeTarget.serverName, activeTarget.packageName!)}
                           title="在左侧打开所属开发包对象树"
                         >
-                          📦 {activeTarget.packageName}
+                          {activeTarget.packageName}
                         </button>
                       )}
                     </>

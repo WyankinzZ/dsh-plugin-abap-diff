@@ -241,6 +241,94 @@ function escapeAbapSqlLiteral(val: string): string {
   return `'${val.replace(/'/g, "''")}'`;
 }
 
+const STANDARD_ALPHA_LENGTHS: Record<string, number> = {
+  EBELN: 10,
+  MATNR: 18,
+  LIFNR: 10,
+  LIFRE: 10,
+  KUNNR: 10,
+  KUNAG: 10,
+  KUNRG: 10,
+  VBELN: 10,
+  VGBEL: 10,
+  AUBEL: 10,
+  VBELV: 10,
+  MBLNR: 10,
+  SMBLN: 10,
+  BELNR: 10,
+  AUFNR: 12,
+  BANFN: 10,
+  RSNUM: 10,
+  KOSTL: 10,
+  SAKNR: 10,
+  HKONT: 10,
+  EBELP: 5,
+  POSNR: 6,
+  ZEILE: 4,
+  BUZEI: 3,
+  RSPOS: 4,
+};
+
+export interface SapAlphaFieldHint {
+  fieldName?: string;
+  convExit?: string;
+  length?: number;
+  dataType?: string;
+}
+
+/**
+ * Pads purely numeric SAP document/master-data identifiers with leading zeros when
+ * the DDIC domain uses conversion exit ALPHA (or matches well-known SAP key fields).
+ */
+export function padSapAlphaValue(rawVal: string, meta?: SapAlphaFieldHint): string {
+  const trimmed = String(rawVal ?? '').trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return trimmed;
+  const baseField = String(meta?.fieldName ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/^[A-Z0-9_]+~/, '');
+  const isAlpha =
+    meta?.convExit === 'ALPHA' ||
+    meta?.convExit === 'MATN1' ||
+    (meta?.dataType === 'NUMC' && (meta.length ?? 0) > 0 && (meta.length ?? 0) <= 20) ||
+    baseField in STANDARD_ALPHA_LENGTHS;
+  if (!isAlpha) return trimmed;
+  const targetLen =
+    meta?.length && meta.length > 0 && meta.length <= 20
+      ? meta.length
+      : STANDARD_ALPHA_LENGTHS[baseField] ?? 0;
+  if (!targetLen || trimmed.length >= targetLen) return trimmed;
+  return trimmed.padStart(targetLen, '0');
+}
+
+/**
+ * Adjusts SAP DB currency values when the currency key uses non-2 decimal places in TCURX
+ * (e.g., JPY=0 stores 10000 in DB as "100.00"; BHD=3 stores 10.500 in DB as "105.00").
+ */
+export function formatSapCurrencyValue(
+  rawVal: unknown,
+  currCode: string | undefined,
+  currencyDecimals?: Record<string, number>,
+): { display: string; adjusted: boolean; decimals: number } | null {
+  const curr = String(currCode ?? '').trim().toUpperCase();
+  if (!curr || !currencyDecimals || !(curr in currencyDecimals)) return null;
+  const dec = currencyDecimals[curr];
+  if (typeof dec !== 'number' || !Number.isFinite(dec) || dec === 2) return null;
+  const rawStr = String(rawVal ?? '').trim().replace(/,/g, '');
+  if (!rawStr) return null;
+  const num = Number(rawStr);
+  if (!Number.isFinite(num)) return null;
+  const scaled = num * 10 ** (2 - dec);
+  return {
+    display: `${scaled.toLocaleString('en-US', {
+      minimumFractionDigits: Math.max(0, dec),
+      maximumFractionDigits: Math.max(0, dec),
+    })} ${curr}`,
+    adjusted: true,
+    decimals: dec,
+  };
+}
+
 /**
  * Converts user-friendly visual filter rows into a safe ABAP SQL WHERE expression
  * without requiring business users to write SQL syntax or quotes manually.
@@ -248,12 +336,14 @@ function escapeAbapSqlLiteral(val: string): string {
 export function buildWhereFromFilters(
   filters: BizFilterRule[],
   joinOp: 'AND' | 'OR' = 'AND',
+  fieldMetaMap?: Record<string, SapAlphaFieldHint>,
 ): string {
   const clauses: string[] = [];
   for (const item of filters) {
     const field = String(item.field ?? '').trim().toUpperCase();
     if (!field || !SAFE_TABLE_NAME_RE.test(field)) continue;
     const rawVal = String(item.value ?? '').trim();
+    const meta = fieldMetaMap?.[field] ?? fieldMetaMap?.[field.replace(/^[A-Z0-9_]+~/, '')] ?? { fieldName: field };
 
     if (item.op === 'empty') {
       clauses.push(`${field} = ''`);
@@ -266,7 +356,7 @@ export function buildWhereFromFilters(
     if (item.op === 'in') {
       const parts = rawVal
         .split(/[,，;\n]+/)
-        .map((v) => v.trim())
+        .map((v) => padSapAlphaValue(v, meta))
         .filter(Boolean);
       if (parts.length === 0) continue;
       clauses.push(`${field} IN (${parts.map(escapeAbapSqlLiteral).join(', ')})`);
@@ -281,7 +371,8 @@ export function buildWhereFromFilters(
     }
     const sym = OP_MAP[item.op];
     if (sym) {
-      clauses.push(`${field} ${sym} ${escapeAbapSqlLiteral(rawVal)}`);
+      const valToUse = item.op === 'eq' || item.op === 'ne' ? padSapAlphaValue(rawVal, meta) : rawVal;
+      clauses.push(`${field} ${sym} ${escapeAbapSqlLiteral(valToUse)}`);
     }
   }
   const sep = joinOp === 'OR' ? ' OR ' : ' AND ';

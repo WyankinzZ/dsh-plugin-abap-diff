@@ -7,7 +7,9 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   buildWhereFromFilters,
+  formatSapCurrencyValue,
   isWriteExecutionBlocked,
+  padSapAlphaValue,
   parseTabularPasteText,
   rowsToCsvWithBom,
   validateReadOnlySelectSql,
@@ -32,15 +34,32 @@ import {
 } from './mcp-config-manager.ts';
 import { createAbapDiffHttpHandler } from './routes.ts';
 import {
+  formatStatusMapText,
+  parseStatusMapText,
+  resolveCustomDictForField,
+} from '../client/custom-dict-store.ts';
+import type { SavedBizQuery, SavedPanoramaFavorite } from '../shared/types.ts';
+import {
+  deleteFavoriteItem,
+  filterPanoramaFavorites,
+  filterQueryFavorites,
+  isFavoriteVisibleForServer,
+  sortFavoritesByPin,
+  upsertFavoriteItem,
+} from '../client/biz-favorites-store.ts';
+import {
   compareSapTableData,
   describeSapFunction,
   executeSapFunction,
+  getSapDocumentPanorama,
   getSapRelatedTables,
   getSapTableSchema,
   listSapAppLogs,
   listSapJobs,
+  probeSapValueAcrossTables,
   querySapTableData,
   readSapSpool,
+  searchSapTablesByFieldText,
 } from './sap-business.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
@@ -765,5 +784,331 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
     assert.equal(peekTabs[0].matchValue, '4500000123');
     assert.equal(peekTabs[0].kind, 'detail');
     assert.ok(peekTabs.some((t) => t.tableName === 'LFA1' && t.matchValue === '0000100023'));
+  });
+
+  it('B10: pads ALPHA leading zeros, enriches DD07T/TCURX metadata, and diagnoses PO/MATDOC/FI panoramas', async () => {
+    assert.equal(padSapAlphaValue('47010903', { fieldName: 'MATNR', convExit: 'MATN1', length: 18 }), '000000000047010903');
+    assert.equal(padSapAlphaValue('1234', { fieldName: 'BELNR' }), '0000001234');
+    assert.equal(padSapAlphaValue('4500*', { fieldName: 'EBELN', length: 10 }), '4500*');
+
+    const where = buildWhereFromFilters(
+      [
+        { field: 'MATNR', op: 'eq', value: '47010903' },
+        { field: 'LIFNR', op: 'in', value: '810082, 7002340' },
+      ],
+      'AND',
+      {
+        MATNR: { fieldName: 'MATNR', convExit: 'MATN1', length: 18 },
+        LIFNR: { fieldName: 'LIFNR', convExit: 'ALPHA', length: 10 },
+      },
+    );
+    assert.equal(
+      where,
+      "MATNR = '000000000047010903' AND LIFNR IN ('0000810082', '0007002340')",
+    );
+
+    const jpy = formatSapCurrencyValue('1500.00', 'JPY', { JPY: 0, BHD: 3 });
+    assert.ok(jpy?.adjusted);
+    assert.equal(jpy?.display, '150,000 JPY');
+    const bhd = formatSapCurrencyValue('105.00', 'BHD', { JPY: 0, BHD: 3 });
+    assert.equal(bhd?.display, '10.500 BHD');
+    assert.equal(formatSapCurrencyValue('100.00', 'CNY', { JPY: 0 }), null);
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc-100__SAP', {
+      execute: async (args: any) => {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        const sql = String(args?.params?.sql_query ?? '');
+        if (sql.includes('FROM dd02t')) {
+          return wrap({ Columns: [{ Name: 'DDTEXT' }], Rows: [{ DDTEXT: '采购凭证历史' }] });
+        }
+        if (sql.includes('FROM dd03l AS a LEFT JOIN dd04t')) {
+          return wrap({
+            Columns: [
+              { Name: 'FIELDNAME' },
+              { Name: 'KEYFLAG' },
+              { Name: 'ROLLNAME' },
+              { Name: 'DOMNAME' },
+              { Name: 'DATATYPE' },
+              { Name: 'LENG' },
+              { Name: 'POSITION' },
+              { Name: 'DDTEXT' },
+            ],
+            Rows: [
+              { FIELDNAME: 'EBELN', KEYFLAG: 'X', ROLLNAME: 'EBELN', DOMNAME: 'EBELN', DATATYPE: 'CHAR', LENG: 10, POSITION: 1, DDTEXT: '采购凭证号' },
+              { FIELDNAME: 'VGABE', KEYFLAG: 'X', ROLLNAME: 'VGABE', DOMNAME: 'VGABE', DATATYPE: 'CHAR', LENG: 1, POSITION: 2, DDTEXT: '事务类型' },
+              { FIELDNAME: 'WRBTR', KEYFLAG: '', ROLLNAME: 'WRBTR', DOMNAME: 'WERT7', DATATYPE: 'CURR', LENG: 13, POSITION: 3, DDTEXT: '金额' },
+              { FIELDNAME: 'WAERS', KEYFLAG: '', ROLLNAME: 'WAERS', DOMNAME: 'WAERS', DATATYPE: 'CUKY', LENG: 5, POSITION: 4, DDTEXT: '币别' },
+            ],
+          });
+        }
+        if (sql.includes('FROM dd01l')) {
+          return wrap({ Columns: [{ Name: 'DOMNAME' }, { Name: 'CONVEXIT' }], Rows: [{ DOMNAME: 'EBELN', CONVEXIT: 'ALPHA' }] });
+        }
+        if (sql.includes('FROM dd07t')) {
+          return wrap({
+            Columns: [{ Name: 'DOMNAME' }, { Name: 'DOMVALUE_L' }, { Name: 'DDTEXT' }],
+            Rows: [
+              { DOMNAME: 'VGABE', DOMVALUE_L: '1', DDTEXT: '收货' },
+              { DOMNAME: 'VGABE', DOMVALUE_L: '2', DDTEXT: '发票接收' },
+            ],
+          });
+        }
+        if (sql.includes('FROM tcurx')) {
+          return wrap({ Columns: [{ Name: 'CURRKEY' }, { Name: 'CURRDEC' }], Rows: [{ CURRKEY: 'JPY', CURRDEC: 0 }] });
+        }
+        if (/FROM\s+ekbe/i.test(sql) && /SELECT\s+ebelp,\s*vgabe/i.test(sql)) {
+          return wrap({
+            Columns: [{ Name: 'EBELP' }, { Name: 'VGABE' }, { Name: 'GJAHR' }, { Name: 'BELNR' }, { Name: 'MENGE' }, { Name: 'WRBTR' }, { Name: 'WAERS' }, { Name: 'SHKZG' }],
+            Rows: [
+              { EBELP: '00010', VGABE: '1', GJAHR: '2026', BELNR: '5001886757', MENGE: '2.000', WRBTR: '20000.00', WAERS: 'CNY', SHKZG: 'S' },
+              { EBELP: '00010', VGABE: '2', GJAHR: '2026', BELNR: '5200152304', MENGE: '1.000', WRBTR: '10000.00', WAERS: 'CNY', SHKZG: 'S' },
+            ],
+          });
+        }
+        if (/FROM\s+ekbe/i.test(sql)) {
+          return wrap({
+            Columns: [{ Name: 'EBELN' }, { Name: 'VGABE' }, { Name: 'WRBTR' }, { Name: 'WAERS' }],
+            Rows: [{ EBELN: '4500155753', VGABE: '1', WRBTR: '1500.00', WAERS: 'JPY' }],
+          });
+        }
+        if (sql.includes('FROM ekko AS a')) {
+          return wrap({
+            Rows: [{ EBELN: '4500155753', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', NAME1: 'CSPC SUPPLIER', AEDAT: '20261217', FRGRL: 'X', FRGKE: 'B', LOEKZ: '' }],
+          });
+        }
+        if (sql.includes('FROM ekpo')) {
+          return wrap({
+            Rows: [{ EBELP: '00010', MATNR: '000000000047010903', TXZ01: 'VALVE', WERKS: 'A050', MENGE: '2.000', MEINS: 'EA', NETWR: '20000.00', LOEKZ: '', ELIKZ: '', EREKZ: '' }],
+          });
+        }
+        if (sql.includes('FROM rseg')) {
+          return wrap({
+            Rows: [{ BELNR: '5200152304', GJAHR: '2026', BUZEI: '000001', EBELP: '00010', MATNR: '000000000047010903', MENGE: '1.000', WRBTR: '10000.00', WAERS: 'CNY', SHKZG: 'S' }],
+          });
+        }
+        if (sql.includes('FROM bkpf')) {
+          return wrap({
+            Rows: [{ BUKRS: 'CN01', BELNR: '5001727349', GJAHR: '2026', BLART: 'WE', BUDAT: '20261218', AWKEY: '50018867572026', STBLG: '' }],
+          });
+        }
+        return wrap({ Columns: [], Rows: [] });
+      },
+    });
+
+    const schemaRes = await getSapTableSchema(ctx, { serverName: 'abap-adt-cspc-100', tableName: 'EKBE' });
+    assert.equal(schemaRes.fields.find((f) => f.fieldName === 'EBELN')?.convExit, 'ALPHA');
+    assert.equal(schemaRes.fields.find((f) => f.fieldName === 'VGABE')?.fixedValues?.['1'], '收货');
+
+    const qRes = await querySapTableData(ctx, { serverName: 'abap-adt-cspc-100', tableName: 'EKBE', whereClause: "ebeln = '4500155753'" });
+    assert.equal(qRes.columns.find((c) => c.name === 'VGABE')?.fixedValues?.['1'], '收货');
+    assert.equal(qRes.currencyDecimals?.JPY, 0);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-biz-pano-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        getSapDocumentPanorama: (q) => getSapDocumentPanorama(ctx, q),
+      });
+
+      const panoR = makeRes();
+      await handler(
+        makeReq('GET', '/dsh-abap-diff/sap/biz/doc-panorama?server=abap-adt-cspc-100&type=PO&doc=4500155753'),
+        panoR.res,
+      );
+      assert.equal(panoR.read().status, 200);
+      const pano = panoR.read().json;
+      assert.equal(pano.overallStatus, 'err');
+      assert.equal(pano.stages.length, 5);
+      assert.ok(pano.blockers.some((b: any) => b.title.includes('审批冻结')));
+      assert.ok(pano.blockers.some((b: any) => b.title.includes('GR/IR 待清')));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('B11: supports reverse table search, value probe across tables, and custom Z* field glossary', async () => {
+    const parsed = parseStatusMapText('P=待发送\nE: 报错\nS：成功');
+    assert.deepEqual(parsed, { P: '待发送', E: '报错', S: '成功' });
+    assert.ok(formatStatusMapText(parsed).includes('E=报错'));
+
+    const resolved = resolveCustomDictForField(
+      [
+        {
+          id: '1',
+          tableName: '*',
+          fieldName: 'ZSTAT',
+          fieldLabel: '全局状态',
+          statusMap: { P: '待发', X: '废弃' },
+          updatedAt: '',
+        },
+        {
+          id: '2',
+          tableName: 'ZMM_LOG',
+          fieldName: 'ZSTAT',
+          fieldLabel: '领料接口状态',
+          statusMap: { P: '待发送', E: '过账报错' },
+          updatedAt: '',
+        },
+      ],
+      'ZMM_LOG',
+      'T1~ZSTAT',
+    );
+    assert.equal(resolved?.fieldLabel, '领料接口状态');
+    assert.equal(resolved?.statusMap?.P, '待发送');
+    assert.equal(resolved?.statusMap?.X, '废弃');
+    assert.equal(resolved?.statusMap?.E, '过账报错');
+
+    const { ctx, registeredTools } = createBizHarness();
+    const seenProbeWheres: string[] = [];
+    registeredTools.set('mcp__abap-adt-cspc-100__SAP', {
+      execute: async (args: any) => {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        const sql = String(args?.params?.sql_query ?? '');
+        if (sql.includes('FROM dd02l AS l INNER JOIN dd02t')) {
+          return wrap({
+            Rows: [{ TABNAME: 'ZMM_INVOICE', TABDESC: '最终发票核销日志表' }],
+          });
+        }
+        if (sql.includes('FROM dd04t AS b INNER JOIN dd03l')) {
+          return wrap({
+            Rows: [
+              { TABNAME: '/1FB/MD___0001', FIELDNAME: 'EREKZ', KEYFLAG: '', ROLLNAME: 'EREKZ', FIELDDESC: '最终发票标识', TABDESC: 'BW Noise' },
+              { TABNAME: 'EKPO', FIELDNAME: 'EREKZ', KEYFLAG: '', ROLLNAME: 'EREKZ', FIELDDESC: '最终发票标识', TABDESC: '采购凭证项目' },
+            ],
+          });
+        }
+        if (sql.includes('FROM dd02t')) {
+          const tab = /tabname = '([^']+)'/.exec(sql)?.[1] ?? '';
+          return wrap({ Rows: [{ DDTEXT: tab === 'EKPO' ? '采购凭证项目' : '物料凭证行' }] });
+        }
+        if (sql.includes('FROM dd03l AS a LEFT JOIN dd04t')) {
+          const tab = /a~tabname = '([^']+)'/.exec(sql)?.[1] ?? '';
+          if (tab === 'EKPO') {
+            return wrap({
+              Rows: [
+                { FIELDNAME: 'EBELN', KEYFLAG: 'X', ROLLNAME: 'EBELN', DOMNAME: 'EBELN', DATATYPE: 'CHAR', LENG: 10, POSITION: 1 },
+                { FIELDNAME: 'MATNR', KEYFLAG: '', ROLLNAME: 'MATNR', DOMNAME: 'MATNR', DATATYPE: 'CHAR', LENG: 18, POSITION: 2 },
+              ],
+            });
+          }
+          return wrap({
+            Rows: [
+              { FIELDNAME: 'MBLNR', KEYFLAG: 'X', ROLLNAME: 'MBLNR', DOMNAME: 'BELNR', DATATYPE: 'CHAR', LENG: 10, POSITION: 1 },
+              { FIELDNAME: 'MATNR', KEYFLAG: '', ROLLNAME: 'MATNR', DOMNAME: 'MATNR', DATATYPE: 'CHAR', LENG: 18, POSITION: 2 },
+            ],
+          });
+        }
+        if (sql.includes('FROM dd01l')) {
+          return wrap({
+            Rows: [
+              { DOMNAME: 'MATNR', CONVEXIT: 'MATN1' },
+              { DOMNAME: 'EBELN', CONVEXIT: 'ALPHA' },
+            ],
+          });
+        }
+        if (/SELECT \* FROM EKPO WHERE/i.test(sql)) {
+          seenProbeWheres.push(sql);
+          return wrap({
+            Rows: [{ EBELN: '4500155753', MATNR: '000000000047010903' }],
+          });
+        }
+        if (/SELECT \* FROM MSEG WHERE/i.test(sql)) {
+          seenProbeWheres.push(sql);
+          return wrap({ Rows: [] });
+        }
+        return wrap({ Columns: [], Rows: [] });
+      },
+    });
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-biz-rev-'));
+    try {
+      const git = new ShadowGitRepo(path.join(tmpDir, 'repo'));
+      const store = new SessionStore(tmpDir, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        searchSapTablesByFieldText: (q) => searchSapTablesByFieldText(ctx, q),
+        probeSapValueAcrossTables: (q) => probeSapValueAcrossTables(ctx, q),
+      });
+
+      const revR = makeRes();
+      await handler(
+        makeReq('GET', `/dsh-abap-diff/sap/biz/reverse-search?server=abap-adt-cspc-100&q=${encodeURIComponent('最终发票')}`),
+        revR.res,
+      );
+      assert.equal(revR.read().status, 200);
+      const revItems = revR.read().json.items;
+      assert.equal(revItems[0].tableName, 'ZMM_INVOICE');
+      assert.ok(revItems.findIndex((x: any) => x.tableName === 'EKPO') < revItems.findIndex((x: any) => x.tableName === '/1FB/MD___0001'));
+
+      const probeR = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/value-probe', {
+          serverName: 'abap-adt-cspc-100',
+          value: '47010903',
+          tables: ['EKPO', 'MSEG'],
+        }),
+        probeR.res,
+      );
+      assert.equal(probeR.read().status, 200);
+      assert.equal(probeR.read().json.scannedCount, 2);
+      assert.equal(probeR.read().json.hits.length, 1);
+      assert.equal(probeR.read().json.hits[0].tableName, 'EKPO');
+      assert.deepEqual(probeR.read().json.hits[0].matchedFields, ['MATNR']);
+      assert.ok(seenProbeWheres.some((s) => s.includes("matnr = '000000000047010903'")));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('B12: manages query & panorama favorites with CRUD, pinning, search & server scoping', () => {
+    const q1 = { id: 'q1', label: 'EKKO 采购抬头', tableName: 'EKKO', whereClause: "BUKRS = 'CN01'", pinned: false };
+    const q2 = { id: 'q2', label: 'ZMM 日志', tableName: 'ZMM_LOG', serverName: 'abap-adt-cspc-100', pinned: true };
+    let queries: SavedBizQuery[] = upsertFavoriteItem<SavedBizQuery>([], q1);
+    queries = upsertFavoriteItem(queries, q2);
+    assert.equal(queries[0].id, 'q2'); // pinned stays first
+
+    // Update q1
+    queries = upsertFavoriteItem(queries, { ...q1, label: 'EKKO 已更新', pinned: true });
+    assert.equal(queries.find((q) => q.id === 'q1')?.label, 'EKKO 已更新');
+
+    // Filter by keyword, pinned, and server scope
+    assert.equal(filterQueryFavorites(queries, { keyword: 'ZMM_LOG' }).length, 1);
+    assert.equal(filterQueryFavorites(queries, { mode: 'server', serverName: 'abap-adt-cspc-qas' }).length, 0);
+    assert.equal(isFavoriteVisibleForServer(q2.serverName, 'abap-adt-cspc-100'), true);
+    assert.equal(isFavoriteVisibleForServer(q2.serverName, 'abap-adt-cspc-qas'), false);
+
+    // Delete q2
+    queries = deleteFavoriteItem(queries, 'q2');
+    assert.equal(queries.length, 1);
+
+    // Panorama favorites CRUD
+    let panos: SavedPanoramaFavorite[] = upsertFavoriteItem<SavedPanoramaFavorite>([], {
+      id: 'p1',
+      label: '测试采购订单',
+      docType: 'PO' as const,
+      docNumber: '4500155753',
+      pinned: false,
+    });
+    panos = upsertFavoriteItem(panos, {
+      id: 'p2',
+      label: '核心财务凭证',
+      docType: 'FI' as const,
+      docNumber: '5001727349',
+      companyCode: 'CN01',
+      fiscalYear: '2026',
+      serverName: 'abap-adt-cspc-100',
+      pinned: true,
+    });
+    assert.equal(sortFavoritesByPin(panos)[0].id, 'p2');
+    assert.equal(filterPanoramaFavorites(panos, { keyword: '5001727349' }).length, 1);
+    assert.equal(filterPanoramaFavorites(panos, { mode: 'pinned' }).length, 1);
+    panos = deleteFavoriteItem(panos, 'p1');
+    assert.equal(panos.length, 1);
+    assert.equal(panos[0].docNumber, '5001727349');
   });
 });
