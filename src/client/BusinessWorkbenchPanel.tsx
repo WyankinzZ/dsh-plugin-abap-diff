@@ -43,6 +43,9 @@ import type {
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
 import { BizCustomDictModal } from './BizCustomDictModal.tsx';
+import { BizErCanvas } from './BizErCanvas.tsx';
+import { groupQueryColumnsByAlias } from './biz-er-layout.ts';
+import { BizJoinPipelineBar } from './BizJoinPipelineBar.tsx';
 import {
   isFavoriteVisibleForServer,
   readSavedPanoramaFavorites,
@@ -75,6 +78,20 @@ import {
 } from './prompt-templates.ts';
 
 type BizSubView = 'data' | 'panorama' | 'compare' | 'logs' | 'sandbox';
+type BizJoinViewMode = 'header' | 'pipeline' | 'canvas';
+const JOIN_VIEW_MODE_KEY = 'abap-diff:biz-join-view-mode';
+
+function readJoinViewMode(): BizJoinViewMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const v = window.localStorage.getItem(JOIN_VIEW_MODE_KEY);
+      if (v === 'header' || v === 'pipeline' || v === 'canvas') return v;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'header';
+}
 
 interface UiFilterRule extends BizFilterRule {
   id: string;
@@ -323,7 +340,20 @@ export function BusinessWorkbenchPanel({
   const [tplDraftError, setTplDraftError] = useState<string | null>(null);
   const [highlightAlias, setHighlightAlias] = useState<string | null>(null);
   const [peekRowIdx, setPeekRowIdx] = useState<number | null>(null);
+  const [joinViewMode, setJoinViewModeState] = useState<BizJoinViewMode>(() => readJoinViewMode());
+  const setJoinViewMode = (mode: BizJoinViewMode) => {
+    setJoinViewModeState(mode);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(JOIN_VIEW_MODE_KEY, mode);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+  const [erInitialEdgeAlias, setErInitialEdgeAlias] = useState<string | null>(null);
   const pipelineRef = useRef<HTMLDivElement>(null);
+  const addJoinAnchorRef = useRef<HTMLDivElement>(null);
   const templatesMenuRef = useRef<HTMLDivElement>(null);
   const cellPopoverRef = useRef<HTMLDivElement>(null);
   const batchBarRef = useRef<HTMLDivElement>(null);
@@ -408,6 +438,7 @@ export function BusinessWorkbenchPanel({
     setAddJoinDdicResult(null);
     setActiveConnectorAlias(null);
     setActiveNodeAlias(null);
+    setErInitialEdgeAlias(null);
     setPeekRowIdx(null);
     setTraceSteps([]);
     setActiveTraceIdx(-1);
@@ -986,6 +1017,57 @@ export function BusinessWorkbenchPanel({
     }
   };
 
+  const handleToggleJoinType = (alias: string) => {
+    const nextJoins: SapJoinClauseInput[] = joins.map((j) =>
+      j.alias === alias ? { ...j, joinType: j.joinType === 'LEFT' ? 'INNER' : 'LEFT' } : j,
+    );
+    setJoins(nextJoins);
+    if (queryResult) {
+      void runDataQuery(undefined, {
+        tableName: tableName.trim().toUpperCase(),
+        joins: nextJoins,
+        whereClause,
+        filters: visualFilters,
+        filterJoin,
+        fields: selectedFields,
+        maxRows,
+      });
+    }
+  };
+
+  const handleResetSingleTable = () => {
+    setJoins([]);
+    setActiveConnectorAlias(null);
+    setActiveNodeAlias(null);
+    setErInitialEdgeAlias(null);
+    setJoinFieldAliasTab('ALL');
+    const nextFields = selectedFields
+      .filter((f) => f.startsWith('T1~') || !f.includes('~'))
+      .map((f) => f.replace(/^T1~/, ''));
+    const nextFilters = visualFilters
+      .filter((f) => !f.field.includes('~') || f.field.startsWith('T1~'))
+      .map((f) => ({ ...f, field: f.field.replace(/^T1~/, '') }));
+    setSelectedFields(nextFields);
+    setVisualFilters(nextFilters);
+    if (queryResult) {
+      void runDataQuery(undefined, {
+        tableName: tableName.trim().toUpperCase(),
+        joins: [],
+        whereClause,
+        filters: nextFilters,
+        filterJoin,
+        fields: nextFields,
+        maxRows,
+      });
+    }
+  };
+
+  const handleToggleFieldSelect = (selectKey: string) => {
+    setSelectedFields((prev) =>
+      prev.includes(selectKey) ? prev.filter((x) => x !== selectKey) : [...prev, selectKey],
+    );
+  };
+
   const handleRematchJoinOnPairs = async (alias: string) => {
     const idx = joins.findIndex((j) => j.alias === alias);
     if (idx < 0 || !selectedServer) return;
@@ -1538,8 +1620,8 @@ export function BusinessWorkbenchPanel({
       }
       if (
         (addJoinOpen || activeConnectorAlias || activeNodeAlias) &&
-        pipelineRef.current &&
-        !pipelineRef.current.contains(target)
+        (!pipelineRef.current || !pipelineRef.current.contains(target)) &&
+        (!addJoinAnchorRef.current || !addJoinAnchorRef.current.contains(target))
       ) {
         setAddJoinOpen(false);
         setActiveConnectorAlias(null);
@@ -2121,17 +2203,19 @@ export function BusinessWorkbenchPanel({
                 清空
               </button>
             )}
-            <select
-              className="abap-diff-btn sm"
-              value={maxRows}
-              onChange={(e) => setMaxRows(Number(e.target.value))}
+            <CustomSelect
+              minTriggerWidth={82}
+              menuMinWidth={100}
               title="最大返回行数（未加条件的大表上限 50）"
-            >
-              <option value={50}>50 行</option>
-              <option value={100}>100 行</option>
-              <option value={200}>200 行</option>
-              <option value={500}>500 行</option>
-            </select>
+              options={[
+                { value: '50', label: '50 行' },
+                { value: '100', label: '100 行' },
+                { value: '200', label: '200 行' },
+                { value: '500', label: '500 行' },
+              ]}
+              value={String(maxRows)}
+              onChange={(val) => setMaxRows(Number(val) || 100)}
+            />
             <button
               type="button"
               className="abap-diff-btn sm primary"
@@ -2791,828 +2875,61 @@ export function BusinessWorkbenchPanel({
             </button>
           </div>
 
-          {/* Single-Row Color-Coded Interactive Join Pipeline */}
-          {!showAdvancedSql && (
-            <div ref={pipelineRef} className="abap-biz-pipeline">
-              {/* Primary T1 Node */}
-              {(() => {
-                const baseClean = tableName.trim().toUpperCase();
-                const t1Theme = getAliasTheme('T1');
-                const t1Schema = getCachedSchema(baseClean);
-                const t1Open = activeNodeAlias === 'T1';
-                const t1Fields = (t1Schema?.fields ?? []).filter((f) => f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT');
-                const t1KeyPrefix = joins.length > 0 ? 'T1~' : '';
-                const t1SelCount = t1Fields.filter((f) => selectedFields.includes(`${t1KeyPrefix}${f.fieldName}`)).length;
-                return (
-                  <div style={{ position: 'relative' }}>
-                    <button
-                      type="button"
-                      className={`abap-biz-pipe-node ${t1Open ? 'open' : ''}`}
-                      style={{
-                        borderColor: t1Open ? t1Theme.color : t1Theme.border,
-                        background: t1Theme.soft,
-                      }}
-                      onClick={() => {
-                        setAddJoinOpen(false);
-                        setActiveConnectorAlias(null);
-                        setNodeFieldSearch('');
-                        if (!t1Schema && baseClean) {
-                          void ensureTableSchema(baseClean, { updatePrimary: true }).catch(() => null);
-                        }
-                        setActiveNodeAlias((cur) => (cur === 'T1' ? null : 'T1'));
-                      }}
-                      title={`主表 ${baseClean || '(未填)'}${t1Schema?.description ? ` · ${t1Schema.description}` : ''}（点击快捷控列/定位）`}
-                    >
-                      <span className="abap-biz-dot" style={{ background: t1Theme.color }} />
-                      <strong style={{ fontFamily: 'var(--abap-mono)' }}>{baseClean || '主表'}</strong>
-                      {t1Schema?.description && (
-                        <span className="abap-biz-pipe-desc">{t1Schema.description}</span>
-                      )}
-                      {t1Fields.length > 0 && (
-                        <span className="abap-biz-pipe-cnt">{t1SelCount || t1Fields.length}列</span>
-                      )}
-                    </button>
+          {/* Classic 1-Row Join Pipeline Bar (switchable via 表头 | 管道 | 关系图) */}
+          {!showAdvancedSql && joinViewMode === 'pipeline' && (
+            <BizJoinPipelineBar
+              baseTable={tableName.trim().toUpperCase()}
+              joins={joins}
+              tableMetas={joinTablesMeta}
+              selectedFields={selectedFields}
+              smartJoinCandidates={smartJoinCandidates}
+              busy={addJoinLoading || queryLoading}
+              onScrollToAlias={scrollToTableAlias}
+              onOpenFieldPicker={(alias) => {
+                setJoinFieldAliasTab(joins.length > 0 ? alias : 'ALL');
+                setFieldPickerOpen(true);
+              }}
+              onToggleJoinType={handleToggleJoinType}
+              onEditJoinEdge={(alias) => {
+                setErInitialEdgeAlias(alias);
+                setJoinViewMode('canvas');
+              }}
+              onOpenAddJoin={() => {
+                setFieldPickerOpen(false);
+                setAddJoinSearch('');
+                setAddJoinOpen(true);
+              }}
+              onSmartAddJoin={(opts) => void handleSmartAddJoin(opts)}
+              onRemoveJoin={handleRemoveJoin}
+              onResetSingleTable={handleResetSingleTable}
+            />
+          )}
 
-                    {t1Open && (
-                      <div className="abap-biz-node-popover">
-                        <div className="abap-biz-pop-head">
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                            <span className="abap-biz-dot" style={{ background: t1Theme.color }} />
-                            <strong style={{ fontFamily: 'var(--abap-mono)' }}>{baseClean}</strong>
-                            {t1Schema?.description && (
-                              <span style={{ fontSize: 11, color: 'var(--abap-text-3)', fontWeight: 400 }}>
-                                {t1Schema.description}
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            {queryResult && (
-                              <button
-                                type="button"
-                                className="abap-diff-btn sm ghost"
-                                onClick={() => {
-                                  setActiveNodeAlias(null);
-                                  scrollToTableAlias('T1');
-                                }}
-                              >
-                                定位列
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm primary"
-                              onClick={() => {
-                                setActiveNodeAlias(null);
-                                void runDataQuery();
-                              }}
-                            >
-                              刷新
-                            </button>
-                          </div>
-                        </div>
-                        {t1Fields.length === 0 ? (
-                          <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)', padding: '6px 2px' }}>
-                            正在加载字段字典…
-                          </div>
-                        ) : (
-                          <>
-                            <input
-                              type="text"
-                              className="abap-diff-search"
-                              style={{ width: '100%', paddingLeft: 8 }}
-                              placeholder="筛选主表字段..."
-                              value={nodeFieldSearch}
-                              onChange={(e) => setNodeFieldSearch(e.target.value)}
-                              autoFocus
-                            />
-                            <div className="abap-biz-node-fields">
-                              {t1Fields
-                                .filter((f) => {
-                                  const q = nodeFieldSearch.trim().toLowerCase();
-                                  if (!q) return true;
-                                  return (
-                                    f.fieldName.toLowerCase().includes(q) ||
-                                    (f.description ?? '').toLowerCase().includes(q)
-                                  );
-                                })
-                                .slice(0, 60)
-                                .map((f) => {
-                                  const sk = `${t1KeyPrefix}${f.fieldName}`;
-                                  const checked = selectedFields.includes(sk);
-                                  return (
-                                    <label key={sk} className={`abap-biz-mini-field ${checked ? 'checked' : ''}`}>
-                                      <input
-                                        type="checkbox"
-                                        checked={checked}
-                                        onChange={() =>
-                                          setSelectedFields((prev) =>
-                                            prev.includes(sk) ? prev.filter((x) => x !== sk) : [...prev, sk],
-                                          )
-                                        }
-                                      />
-                                      <span style={{ fontFamily: 'var(--abap-mono)', fontWeight: 600 }}>{f.fieldName}</span>
-                                      {f.description && (
-                                        <span style={{ color: 'var(--abap-text-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                          {f.description}
-                                        </span>
-                                      )}
-                                    </label>
-                                  );
-                                })}
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* Joined Table Connectors & Nodes */}
-              {joins.map((j, joinIdx) => {
-                const theme = getAliasTheme(j.alias);
-                const rightSchema = getCachedSchema(j.tableName);
-                const connOpen = activeConnectorAlias === j.alias;
-                const nodeOpen = activeNodeAlias === j.alias;
-                const validPairs = j.onPairs.filter((p) => p.leftField.trim() && p.rightField.trim());
-                const pairSummary =
-                  validPairs.length > 0
-                    ? validPairs
-                        .map((p) => (p.leftField === p.rightField ? p.leftField : `${p.leftField}=${p.rightField}`))
-                        .join(' & ')
-                    : '待配关联键';
-                const hasIncompleteOn = validPairs.length === 0;
-
-                const prevTables = joinTablesMeta.slice(0, joinIdx + 1);
-                const leftFieldOpts: CustomSelectOption[] = prevTables.flatMap((pt) =>
-                  (pt.schema?.fields ?? [])
-                    .filter((f) => f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT')
-                    .map((f) => ({
-                      value: `${pt.alias}~${f.fieldName}`,
-                      label: `[${pt.tableName}] ${f.fieldName}${f.description ? ` · ${f.description}` : ''}`,
-                      badge: f.isKey ? '主键' : undefined,
-                    })),
-                );
-                const rightFields = (rightSchema?.fields ?? []).filter(
-                  (f) => f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT',
-                );
-                const rightFieldOpts: CustomSelectOption[] = rightFields.map((f) => ({
-                  value: f.fieldName,
-                  label: f.description ? `${f.fieldName} · ${f.description}` : f.fieldName,
-                  badge: f.isKey ? '主键' : undefined,
-                }));
-                const nodeSelCount = rightFields.filter((f) =>
-                  selectedFields.includes(`${j.alias}~${f.fieldName}`),
-                ).length;
-
-                return (
-                  <React.Fragment key={j.alias}>
-                    {/* Interactive Connector Badge */}
-                    <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
-                      <span className="abap-biz-pipe-wire" />
-                      <button
-                        type="button"
-                        className={`abap-biz-pipe-conn ${connOpen ? 'open' : ''} ${hasIncompleteOn ? 'warn' : ''}`}
-                        onClick={() => {
-                          setAddJoinOpen(false);
-                          setActiveNodeAlias(null);
-                          setActiveConnectorAlias((cur) => (cur === j.alias ? null : j.alias));
-                        }}
-                        title={`${j.joinType === 'LEFT' ? 'LEFT JOIN（保留主表全部，空则留白）' : 'INNER JOIN（仅保留匹配行）'} · ON ${pairSummary}（点击调整关联关系）`}
-                      >
-                        <span className="abap-biz-join-sym">{j.joinType === 'LEFT' ? '⟕' : '⋈'}</span>
-                        <span className="abap-biz-conn-label">{pairSummary}</span>
-                      </button>
-                      <span className="abap-biz-pipe-arrow">▸</span>
-
-                      {connOpen && (
-                        <div className="abap-biz-conn-popover">
-                          <div className="abap-biz-pop-head">
-                            <span>
-                              连接关系：
-                              <strong style={{ fontFamily: 'var(--abap-mono)', color: theme.color }}>
-                                {j.tableName}
-                              </strong>
-                            </span>
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm ghost"
-                              onClick={() => void handleRematchJoinOnPairs(j.alias)}
-                              title="重新按主键与数据元素自动匹配关联键"
-                            >
-                              ↻ 自动匹配键
-                            </button>
-                          </div>
-
-                          {/* Business-friendly Join Type Cards */}
-                          <div className="abap-biz-jtype-row">
-                            <button
-                              type="button"
-                              className={`abap-biz-jtype-card ${j.joinType === 'LEFT' ? 'active' : ''}`}
-                              onClick={() =>
-                                setJoins((prev) =>
-                                  prev.map((x) => (x.alias === j.alias ? { ...x, joinType: 'LEFT' } : x)),
-                                )
-                              }
-                            >
-                              <div className="abap-biz-jtype-title">⟕ 保留主表 (LEFT)</div>
-                              <div className="abap-biz-jtype-desc">主表行全保留，未匹配则留白</div>
-                            </button>
-                            <button
-                              type="button"
-                              className={`abap-biz-jtype-card ${j.joinType === 'INNER' ? 'active' : ''}`}
-                              onClick={() =>
-                                setJoins((prev) =>
-                                  prev.map((x) => (x.alias === j.alias ? { ...x, joinType: 'INNER' } : x)),
-                                )
-                              }
-                            >
-                              <div className="abap-biz-jtype-title">⋈ 仅匹配行 (INNER)</div>
-                              <div className="abap-biz-jtype-desc">两表都命中才展示</div>
-                            </button>
-                          </div>
-
-                          {/* ON Pairs */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                            {j.onPairs.map((pair, pIdx) => (
-                              <div key={pIdx} style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                                <span style={{ fontSize: 10.5, fontFamily: 'var(--abap-mono)', color: 'var(--abap-text-3)', width: 24 }}>
-                                  {pIdx === 0 ? 'ON' : 'AND'}
-                                </span>
-                                {leftFieldOpts.length > 0 ? (
-                                  <CustomSelect
-                                    searchable
-                                    searchPlaceholder="搜索左表字段..."
-                                    placeholder="选择左表字段"
-                                    minTriggerWidth={175}
-                                    maxTriggerWidth={210}
-                                    menuMinWidth={260}
-                                    options={leftFieldOpts}
-                                    value={pair.leftField ? `${pair.leftAlias}~${pair.leftField}` : ''}
-                                    onChange={(val) => {
-                                      const [la, lf] = val.split('~', 2);
-                                      setJoins((prev) =>
-                                        prev.map((x) =>
-                                          x.alias === j.alias
-                                            ? {
-                                                ...x,
-                                                onPairs: x.onPairs.map((op, i) =>
-                                                  i === pIdx ? { ...op, leftAlias: la || 'T1', leftField: lf || '' } : op,
-                                                ),
-                                              }
-                                            : x,
-                                        ),
-                                      );
-                                    }}
-                                  />
-                                ) : (
-                                  <input
-                                    type="text"
-                                    className="abap-diff-search"
-                                    style={{ width: 145, paddingLeft: 7, fontFamily: 'var(--abap-mono)' }}
-                                    placeholder="T1~EBELN"
-                                    value={pair.leftField ? `${pair.leftAlias}~${pair.leftField}` : ''}
-                                    onChange={(e) => {
-                                      const raw = e.target.value.toUpperCase();
-                                      const [la, lf] = raw.includes('~') ? raw.split('~', 2) : ['T1', raw];
-                                      setJoins((prev) =>
-                                        prev.map((x) =>
-                                          x.alias === j.alias
-                                            ? {
-                                                ...x,
-                                                onPairs: x.onPairs.map((op, i) =>
-                                                  i === pIdx ? { ...op, leftAlias: la || 'T1', leftField: lf || '' } : op,
-                                                ),
-                                              }
-                                            : x,
-                                        ),
-                                      );
-                                    }}
-                                  />
-                                )}
-                                <span style={{ fontWeight: 600 }}>=</span>
-                                {rightFieldOpts.length > 0 ? (
-                                  <CustomSelect
-                                    searchable
-                                    searchPlaceholder={`搜索 ${j.tableName} 字段...`}
-                                    placeholder={`${j.tableName} 字段`}
-                                    minTriggerWidth={160}
-                                    maxTriggerWidth={195}
-                                    menuMinWidth={240}
-                                    options={rightFieldOpts}
-                                    value={pair.rightField}
-                                    onChange={(val) =>
-                                      setJoins((prev) =>
-                                        prev.map((x) =>
-                                          x.alias === j.alias
-                                            ? {
-                                                ...x,
-                                                onPairs: x.onPairs.map((op, i) =>
-                                                  i === pIdx ? { ...op, rightField: val } : op,
-                                                ),
-                                              }
-                                            : x,
-                                        ),
-                                      )
-                                    }
-                                  />
-                                ) : (
-                                  <input
-                                    type="text"
-                                    className="abap-diff-search"
-                                    style={{ width: 120, paddingLeft: 7, fontFamily: 'var(--abap-mono)' }}
-                                    placeholder="右表字段"
-                                    value={pair.rightField}
-                                    onChange={(e) => {
-                                      const v = e.target.value.toUpperCase();
-                                      setJoins((prev) =>
-                                        prev.map((x) =>
-                                          x.alias === j.alias
-                                            ? {
-                                                ...x,
-                                                onPairs: x.onPairs.map((op, i) =>
-                                                  i === pIdx ? { ...op, rightField: v } : op,
-                                                ),
-                                              }
-                                            : x,
-                                        ),
-                                      );
-                                    }}
-                                  />
-                                )}
-                                {j.onPairs.length > 1 && (
-                                  <button
-                                    type="button"
-                                    className="abap-diff-btn sm ghost"
-                                    onClick={() =>
-                                      setJoins((prev) =>
-                                        prev.map((x) =>
-                                          x.alias === j.alias
-                                            ? { ...x, onPairs: x.onPairs.filter((_, i) => i !== pIdx) }
-                                            : x,
-                                        ),
-                                      )
-                                    }
-                                  >
-                                    ✕
-                                  </button>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm ghost"
-                              onClick={() =>
-                                setJoins((prev) =>
-                                  prev.map((x) =>
-                                    x.alias === j.alias
-                                      ? { ...x, onPairs: [...x.onPairs, { leftAlias: 'T1', leftField: '', rightField: '' }] }
-                                      : x,
-                                  ),
-                                )
-                              }
-                            >
-                              + ON 条件
-                            </button>
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm primary"
-                              onClick={() => {
-                                setActiveConnectorAlias(null);
-                                void runDataQuery();
-                              }}
-                            >
-                              应用并刷新
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Joined Table Node Capsule */}
-                    <div style={{ position: 'relative' }}>
-                      <div
-                        className={`abap-biz-pipe-node ${nodeOpen ? 'open' : ''}`}
-                        style={{
-                          borderColor: nodeOpen ? theme.color : theme.border,
-                          background: theme.soft,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="abap-biz-pipe-node-btn"
-                          onClick={() => {
-                            setAddJoinOpen(false);
-                            setActiveConnectorAlias(null);
-                            setNodeFieldSearch('');
-                            if (!rightSchema && j.tableName) {
-                              void ensureTableSchema(j.tableName).catch(() => null);
-                            }
-                            setActiveNodeAlias((cur) => (cur === j.alias ? null : j.alias));
-                          }}
-                          title={`${j.tableName}${rightSchema?.description ? ` · ${rightSchema.description}` : ''}（点击控列或定位）`}
-                        >
-                          <span className="abap-biz-dot" style={{ background: theme.color }} />
-                          <strong style={{ fontFamily: 'var(--abap-mono)' }}>{j.tableName}</strong>
-                          {rightSchema?.description && (
-                            <span className="abap-biz-pipe-desc">{rightSchema.description}</span>
-                          )}
-                          {rightFields.length > 0 && (
-                            <span className="abap-biz-pipe-cnt">{nodeSelCount}列</span>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className="abap-biz-pipe-rm"
-                          onClick={() => handleRemoveJoin(j.alias)}
-                          title={`移除关联表 ${j.tableName}`}
-                        >
-                          ✕
-                        </button>
-                      </div>
-
-                      {nodeOpen && (
-                        <div className="abap-biz-node-popover">
-                          <div className="abap-biz-pop-head">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span className="abap-biz-dot" style={{ background: theme.color }} />
-                              <strong style={{ fontFamily: 'var(--abap-mono)' }}>{j.tableName}</strong>
-                              {rightSchema?.description && (
-                                <span style={{ fontSize: 11, color: 'var(--abap-text-3)', fontWeight: 400 }}>
-                                  {rightSchema.description}
-                                </span>
-                              )}
-                            </div>
-                            <div style={{ display: 'flex', gap: 4 }}>
-                              {queryResult && (
-                                <button
-                                  type="button"
-                                  className="abap-diff-btn sm ghost"
-                                  onClick={() => {
-                                    setActiveNodeAlias(null);
-                                    scrollToTableAlias(j.alias);
-                                  }}
-                                >
-                                  定位列
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="abap-diff-btn sm primary"
-                                onClick={() => {
-                                  setActiveNodeAlias(null);
-                                  void runDataQuery();
-                                }}
-                              >
-                                刷新
-                              </button>
-                            </div>
-                          </div>
-                          {rightFields.length === 0 ? (
-                            <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)', padding: '6px 2px' }}>
-                              正在加载 {j.tableName} 字段…
-                            </div>
-                          ) : (
-                            <>
-                              <input
-                                type="text"
-                                className="abap-diff-search"
-                                style={{ width: '100%', paddingLeft: 8 }}
-                                placeholder={`筛选 ${j.tableName} 字段...`}
-                                value={nodeFieldSearch}
-                                onChange={(e) => setNodeFieldSearch(e.target.value)}
-                                autoFocus
-                              />
-                              <div className="abap-biz-node-fields">
-                                {rightFields
-                                  .filter((f) => {
-                                    const q = nodeFieldSearch.trim().toLowerCase();
-                                    if (!q) return true;
-                                    return (
-                                      f.fieldName.toLowerCase().includes(q) ||
-                                      (f.description ?? '').toLowerCase().includes(q)
-                                    );
-                                  })
-                                  .slice(0, 60)
-                                  .map((f) => {
-                                    const sk = `${j.alias}~${f.fieldName}`;
-                                    const checked = selectedFields.includes(sk);
-                                    return (
-                                      <label key={sk} className={`abap-biz-mini-field ${checked ? 'checked' : ''}`}>
-                                        <input
-                                          type="checkbox"
-                                          checked={checked}
-                                          onChange={() =>
-                                            setSelectedFields((prev) =>
-                                              prev.includes(sk) ? prev.filter((x) => x !== sk) : [...prev, sk],
-                                            )
-                                          }
-                                        />
-                                        <span style={{ fontFamily: 'var(--abap-mono)', fontWeight: 600 }}>{f.fieldName}</span>
-                                        {f.description && (
-                                          <span style={{ color: 'var(--abap-text-3)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                            {f.description}
-                                          </span>
-                                        )}
-                                      </label>
-                                    );
-                                  })}
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </React.Fragment>
-                );
-              })}
-
-              {/* Smart "+ 关联表" Trigger & Popover */}
-              {joins.length < 5 && (
-                <div style={{ position: 'relative' }}>
-                  <button
-                    type="button"
-                    className={`abap-biz-pipe-add ${addJoinOpen ? 'active' : ''}`}
-                    disabled={addJoinLoading || !tableName.trim()}
-                    onClick={() => {
-                      setActiveConnectorAlias(null);
-                      setActiveNodeAlias(null);
-                      setAddJoinOpen((v) => {
-                        const next = !v;
-                        if (next) {
-                          setAddJoinSearch('');
-                          setAddJoinDdicError(null);
-                          const cleanBase = tableName.trim().toUpperCase();
-                          if (cleanBase && !getCachedSchema(cleanBase)) {
-                            void ensureTableSchema(cleanBase, { updatePrimary: true }).catch(() => null);
-                          }
-                          if (!addJoinDdicField) {
-                            const firstKey =
-                              getCachedSchema(cleanBase)?.fields.find(
-                                (f) => f.isKey && f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT',
-                              )?.fieldName ?? '';
-                            if (firstKey) setAddJoinDdicField(`T1~${firstKey}`);
-                          }
-                        }
-                        return next;
-                      });
-                    }}
-                    title="从智能推荐或 SAP 数据字典一键关联下一张表"
-                  >
-                    {addJoinLoading ? '联表中…' : '+ 关联表'}
-                  </button>
-
-                  {addJoinOpen && (() => {
-                    const q = addJoinSearch.trim().toUpperCase();
-                    const qLower = addJoinSearch.trim().toLowerCase();
-                    const filteredSmart = smartJoinCandidates.filter(
-                      (c) =>
-                        !qLower ||
-                        c.tableName.toLowerCase().includes(qLower) ||
-                        c.title.toLowerCase().includes(qLower) ||
-                        c.leftField.toLowerCase().includes(qLower),
-                    );
-                    const exactInList =
-                      q &&
-                      (filteredSmart.some((c) => c.tableName === q) ||
-                        addJoinDdicResult?.items.some((i) => i.tableName === q));
-
-                    return (
-                      <div className="abap-biz-addjoin-popover">
-                        <div style={{ display: 'flex', gap: 5 }}>
-                          <input
-                            type="text"
-                            className="abap-diff-search"
-                            style={{ flex: 1, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
-                            placeholder="搜索推荐表，或输入任意表名如 EKPO / Z* 回车"
-                            value={addJoinSearch}
-                            onChange={(e) => setAddJoinSearch(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && q) {
-                                const hit = filteredSmart.find((c) => c.tableName === q);
-                                if (hit) {
-                                  void handleSmartAddJoin({
-                                    tableName: hit.tableName,
-                                    sourceAlias: hit.sourceAlias,
-                                    leftField: hit.leftField,
-                                    rightField: hit.rightField,
-                                    joinType: hit.recommendedJoinType,
-                                  });
-                                } else {
-                                  void handleSmartAddJoin({ tableName: q });
-                                }
-                              }
-                            }}
-                            autoFocus
-                          />
-                          {q && !exactInList && (
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm primary"
-                              disabled={addJoinLoading}
-                              onClick={() => void handleSmartAddJoin({ tableName: q })}
-                            >
-                              关联 {q}
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Section 1: Smart Curated + Field-Inferred Recommendations */}
-                        {filteredSmart.length > 0 && (
-                          <div className="abap-biz-pop-section">
-                            <div className="abap-biz-pop-sec-title">智能推荐关联（1 次点击自动匹配 ON 并查询）</div>
-                            <div className="abap-biz-addjoin-list">
-                              {filteredSmart.map((cand) => (
-                                <button
-                                  key={`${cand.sourceAlias}-${cand.tableName}`}
-                                  type="button"
-                                  className="abap-biz-addjoin-item"
-                                  disabled={addJoinLoading}
-                                  onClick={() =>
-                                    void handleSmartAddJoin({
-                                      tableName: cand.tableName,
-                                      sourceAlias: cand.sourceAlias,
-                                      leftField: cand.leftField,
-                                      rightField: cand.rightField,
-                                      joinType: cand.recommendedJoinType,
-                                    })
-                                  }
-                                >
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                                    <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 12 }}>
-                                      {cand.tableName}
-                                    </strong>
-                                    <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                      {cand.title}
-                                    </span>
-                                  </div>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                                    <span className={`abap-biz-kind-pill ${cand.kind}`}>
-                                      {cand.recommendedJoinType === 'LEFT' ? '⟕ 补列' : '⋈ 明细'}
-                                    </span>
-                                    <span style={{ fontSize: 10, fontFamily: 'var(--abap-mono)', color: 'var(--abap-text-3)' }}>
-                                      {cand.leftField}
-                                    </span>
-                                  </div>
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Section 2: SAP DDIC Live Discovery (supports Z* tables!) */}
-                        <div className="abap-biz-pop-section">
-                          <div className="abap-biz-pop-sec-title">从 SAP 数据字典发现外键 / 同字段表（支持 Z* 表）</div>
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <CustomSelect
-                                searchable
-                                fullWidth
-                                searchPlaceholder="搜索字段英文名或中文描述..."
-                                placeholder="选择字段以检索关联表…"
-                                menuMinWidth={320}
-                                value={addJoinDdicField}
-                                onChange={(val) => setAddJoinDdicField(val)}
-                                options={joinTablesMeta.flatMap((jt) => {
-                                  const tColor = getAliasTheme(jt.alias).color;
-                                  return (jt.schema?.fields ?? [])
-                                    .filter((f) => f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT')
-                                    .map((f) => ({
-                                      value: `${jt.alias}~${f.fieldName}`,
-                                      label: f.description ? `${f.fieldName} · ${f.description}` : f.fieldName,
-                                      badge: f.isKey ? '主键' : jt.tableName,
-                                      description: joins.length > 0 ? `${jt.tableName} (${jt.alias})` : undefined,
-                                      dotColor: tColor,
-                                    }));
-                                })}
-                              />
-                            </div>
-                            <button
-                              type="button"
-                              className="abap-diff-btn sm"
-                              style={{ flexShrink: 0 }}
-                              disabled={addJoinDdicLoading || !addJoinDdicField}
-                              onClick={() => void handleLoadAddJoinDdic()}
-                            >
-                              {addJoinDdicLoading ? '检索中…' : '查数据字典'}
-                            </button>
-                          </div>
-                          {addJoinDdicError && <div className="abap-diff-error">{addJoinDdicError}</div>}
-                          {addJoinDdicResult && (
-                            <div className="abap-biz-addjoin-list" style={{ maxHeight: 150, marginTop: 4 }}>
-                              {addJoinDdicResult.items
-                                .filter(
-                                  (item) =>
-                                    !qLower ||
-                                    item.tableName.toLowerCase().includes(qLower) ||
-                                    (item.description ?? '').toLowerCase().includes(qLower),
-                                )
-                                .slice(0, 25)
-                                .map((item) => {
-                                  const [srcAl, srcFld] = addJoinDdicField.includes('~')
-                                    ? addJoinDdicField.split('~', 2)
-                                    : ['T1', addJoinDdicField];
-                                  return (
-                                    <button
-                                      key={`${item.tableName}-${item.fieldName}`}
-                                      type="button"
-                                      className="abap-biz-addjoin-item"
-                                      disabled={addJoinLoading}
-                                      onClick={() =>
-                                        void handleSmartAddJoin({
-                                          tableName: item.tableName,
-                                          sourceAlias: srcAl || 'T1',
-                                          leftField: srcFld || item.fieldName,
-                                          rightField: item.fieldName,
-                                        })
-                                      }
-                                    >
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                                        {item.relation === 'fk' && (
-                                          <span className="abap-biz-kind-pill lookup">外键</span>
-                                        )}
-                                        <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}>
-                                          {item.tableName}
-                                        </strong>
-                                        {item.description && (
-                                          <span style={{ fontSize: 11, color: 'var(--abap-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                            {item.description}
-                                          </span>
-                                        )}
-                                      </div>
-                                      <span style={{ fontSize: 10, fontFamily: 'var(--abap-mono)', color: 'var(--abap-text-3)' }}>
-                                        {item.fieldName}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
-
-              {/* Quick 1-click Join Hints when still on single table */}
-              {joins.length === 0 && smartJoinCandidates.length > 0 && (
-                <div className="abap-biz-pipe-hints">
-                  <span style={{ fontSize: 10.5, color: 'var(--abap-text-3)' }}>快捷拼表:</span>
-                  {smartJoinCandidates.slice(0, 3).map((cand) => (
-                    <button
-                      key={cand.tableName}
-                      type="button"
-                      className="abap-biz-hint-pill"
-                      disabled={addJoinLoading}
-                      onClick={() =>
-                        void handleSmartAddJoin({
-                          tableName: cand.tableName,
-                          sourceAlias: cand.sourceAlias,
-                          leftField: cand.leftField,
-                          rightField: cand.rightField,
-                          joinType: cand.recommendedJoinType,
-                        })
-                      }
-                      title={`${cand.reason}（${cand.recommendedJoinType} JOIN ON ${cand.leftField} = ${cand.rightField}）`}
-                    >
-                      + {cand.tableName}
-                      <span style={{ opacity: 0.72 }}>{cand.title}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {joins.length > 0 && (
-                <button
-                  type="button"
-                  className="abap-diff-btn sm ghost"
-                  style={{ marginLeft: 'auto', fontSize: 11 }}
-                  onClick={() => {
-                    setJoins([]);
-                    setActiveConnectorAlias(null);
-                    setActiveNodeAlias(null);
-                    setJoinFieldAliasTab('ALL');
-                    setSelectedFields((prev) =>
-                      prev
-                        .filter((f) => f.startsWith('T1~') || !f.includes('~'))
-                        .map((f) => f.replace(/^T1~/, '')),
-                    );
-                    setVisualFilters((prev) =>
-                      prev
-                        .filter((f) => !f.field.includes('~') || f.field.startsWith('T1~'))
-                        .map((f) => ({ ...f, field: f.field.replace(/^T1~/, '') })),
-                    );
-                  }}
-                  title="恢复为单表查询"
-                >
-                  重置单表
-                </button>
-              )}
-            </div>
+          {/* Plan A: Adaptive Interactive Visual ER Relation Canvas */}
+          {!showAdvancedSql && joinViewMode === 'canvas' && (
+            <BizErCanvas
+              serverName={selectedServer}
+              baseTable={tableName.trim().toUpperCase()}
+              joins={joins}
+              tableMetas={joinTablesMeta}
+              selectedFields={selectedFields}
+              smartJoinCandidates={smartJoinCandidates}
+              initialEdgeAlias={erInitialEdgeAlias}
+              busy={addJoinLoading || queryLoading}
+              onToggleField={handleToggleFieldSelect}
+              onSmartAddJoin={(opts) => void handleSmartAddJoin(opts)}
+              onUpdateJoin={(alias, updater) =>
+                setJoins((prev) => prev.map((j) => (j.alias === alias ? updater(j) : j)))
+              }
+              onRemoveJoin={handleRemoveJoin}
+              onResetSingleTable={handleResetSingleTable}
+              onApplyQuery={() => void runDataQuery()}
+              onClose={() => {
+                setJoinViewMode('header');
+                setErInitialEdgeAlias(null);
+              }}
+              onEnsureSchema={(tbl) => void ensureTableSchema(tbl)}
+            />
           )}
 
           {/* Visual No-SQL Filter Builder */}
@@ -3621,14 +2938,16 @@ export function BusinessWorkbenchPanel({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 600 }}>筛选条件</span>
-                  <select
-                    className="abap-diff-btn sm"
+                  <CustomSelect
+                    minTriggerWidth={132}
+                    menuMinWidth={148}
+                    options={[
+                      { value: 'AND', label: '同时满足 (AND)' },
+                      { value: 'OR', label: '任一满足 (OR)' },
+                    ]}
                     value={filterJoin}
-                    onChange={(e) => setFilterJoin(e.target.value as 'AND' | 'OR')}
-                  >
-                    <option value="AND">同时满足 (AND)</option>
-                    <option value="OR">任一满足 (OR)</option>
-                  </select>
+                    onChange={(v) => setFilterJoin(v as 'AND' | 'OR')}
+                  />
                   <button type="button" className="abap-diff-btn sm" onClick={handleAddVisualFilter}>
                     + 新增一行
                   </button>
@@ -3716,23 +3035,19 @@ export function BusinessWorkbenchPanel({
                         />
                       )}
 
-                      <select
-                        className="abap-diff-btn sm"
+                      <CustomSelect
+                        minTriggerWidth={116}
+                        menuMinWidth={142}
+                        options={FILTER_OP_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
                         value={flt.op}
-                        onChange={(e) =>
+                        onChange={(val) =>
                           setVisualFilters((prev) =>
                             prev.map((x) =>
-                              x.id === flt.id ? { ...x, op: e.target.value as BizFilterOp } : x,
+                              x.id === flt.id ? { ...x, op: val as BizFilterOp } : x,
                             ),
                           )
                         }
-                      >
-                        {FILTER_OP_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
+                      />
 
                       {needsValue && (() => {
                         const fltMeta = filterFieldMetaMap[flt.field] ?? filterFieldMetaMap[flt.field.replace(/^[A-Z0-9_]+~/, '')];
@@ -3902,6 +3217,30 @@ export function BusinessWorkbenchPanel({
                     </span>
                   )}
 
+                  {!showAdvancedSql && (
+                    <div className="abap-diff-segmented" title="切换多表关联展示方式">
+                      {(
+                        [
+                          ['header', '表头'],
+                          ['pipeline', '管道'],
+                          ['canvas', joins.length > 0 ? `关系图 (${joins.length + 1})` : '关系图'],
+                        ] as const
+                      ).map(([mode, label]) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`abap-diff-seg-btn ${joinViewMode === mode ? 'active' : ''}`}
+                          onClick={() => {
+                            setErInitialEdgeAlias(null);
+                            setJoinViewMode(mode);
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
                   {joins.length > 0 && (
                     <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
                       {joinTablesMeta.map((jt) => {
@@ -3921,15 +3260,201 @@ export function BusinessWorkbenchPanel({
                       })}
                     </div>
                   )}
-
-                  {queryResult && joins.length === 0 && (
-                    <span style={{ fontSize: 10.5, color: 'var(--abap-text-3)' }}>
-                      点单元格补列/追表 · 点 ▸ 透视本行
-                    </span>
-                  )}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginLeft: 'auto' }}>
+                  {/* Plan B: Smart + 拼表 Popover Anchor (triggered from toolbar OR rightmost table header) */}
+                  {!showAdvancedSql && joins.length < 5 && (
+                    <div ref={addJoinAnchorRef} style={{ position: 'relative' }}>
+                      <button
+                        type="button"
+                        className={`abap-diff-btn sm ${addJoinOpen ? 'active' : ''}`}
+                        disabled={addJoinLoading}
+                        onClick={() => {
+                          setFieldPickerOpen(false);
+                          setAddJoinSearch('');
+                          setAddJoinOpen((v) => !v);
+                        }}
+                        title="拼入关联表列到当前结果右侧"
+                      >
+                        {addJoinLoading ? '拼表中…' : '+ 拼表'}
+                      </button>
+
+                      {addJoinOpen && (() => {
+                        const qTrim = addJoinSearch.trim().toUpperCase();
+                        const qLower = addJoinSearch.trim().toLowerCase();
+                        const filteredSmart = smartJoinCandidates.filter(
+                          (c) =>
+                            !qLower ||
+                            c.tableName.toLowerCase().includes(qLower) ||
+                            c.title.toLowerCase().includes(qLower) ||
+                            c.leftField.toLowerCase().includes(qLower),
+                        );
+                        return (
+                          <div className="abap-biz-addjoin-popover align-right">
+                            <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+                              <input
+                                type="text"
+                                className="abap-diff-search"
+                                style={{ flex: 1, padding: '0 9px', fontFamily: 'var(--abap-mono)' }}
+                                placeholder="输入表名如 MAKT / EKPO / Z*..."
+                                value={addJoinSearch}
+                                onChange={(e) => setAddJoinSearch(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && qTrim) {
+                                    void handleSmartAddJoin({ tableName: qTrim });
+                                  }
+                                }}
+                                autoFocus
+                              />
+                              {qTrim && (
+                                <button
+                                  type="button"
+                                  className="abap-diff-btn sm primary"
+                                  disabled={addJoinLoading}
+                                  onClick={() => void handleSmartAddJoin({ tableName: qTrim })}
+                                >
+                                  拼入 {qTrim}
+                                </button>
+                              )}
+                            </div>
+
+                            {filteredSmart.length > 0 && (
+                              <div className="abap-biz-pop-section">
+                                <div className="abap-biz-pop-sec-title">推荐关联表</div>
+                                <div className="abap-biz-addjoin-list">
+                                  {filteredSmart.map((cand) => (
+                                    <button
+                                      key={`${cand.sourceAlias}-${cand.tableName}`}
+                                      type="button"
+                                      className="abap-biz-addjoin-item"
+                                      disabled={addJoinLoading}
+                                      onClick={() =>
+                                        void handleSmartAddJoin({
+                                          tableName: cand.tableName,
+                                          sourceAlias: cand.sourceAlias,
+                                          leftField: cand.leftField,
+                                          rightField: cand.rightField,
+                                          joinType: cand.recommendedJoinType,
+                                        })
+                                      }
+                                    >
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                        <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 12 }}>
+                                          {cand.tableName}
+                                        </strong>
+                                        <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {cand.title}
+                                        </span>
+                                      </div>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                                        <span className={`abap-biz-kind-pill ${cand.kind}`}>
+                                          {cand.recommendedJoinType}
+                                        </span>
+                                        <span style={{ fontSize: 10, fontFamily: 'var(--abap-mono)', color: 'var(--abap-text-3)' }}>
+                                          {cand.leftField}
+                                        </span>
+                                      </div>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="abap-biz-pop-section">
+                              <div className="abap-biz-pop-sec-title">数据字典外键 / 同元素表 (含 Z*)</div>
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <CustomSelect
+                                    searchable
+                                    fullWidth
+                                    searchPlaceholder="搜索字段英文名或中文描述..."
+                                    placeholder="选择字段..."
+                                    menuMinWidth={300}
+                                    value={addJoinDdicField}
+                                    onChange={(val) => setAddJoinDdicField(val)}
+                                    options={joinTablesMeta.flatMap((jt) => {
+                                      const tColor = getAliasTheme(jt.alias).color;
+                                      return (jt.schema?.fields ?? [])
+                                        .filter((f) => f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT')
+                                        .map((f) => ({
+                                          value: `${jt.alias}~${f.fieldName}`,
+                                          label: f.description ? `${f.fieldName} · ${f.description}` : f.fieldName,
+                                          badge: f.isKey ? '主键' : jt.tableName,
+                                          description: joins.length > 0 ? `${jt.tableName} (${jt.alias})` : undefined,
+                                          dotColor: tColor,
+                                        }));
+                                    })}
+                                  />
+                                </div>
+                                <button
+                                  type="button"
+                                  className="abap-diff-btn sm"
+                                  style={{ flexShrink: 0 }}
+                                  disabled={addJoinDdicLoading || !addJoinDdicField}
+                                  onClick={() => void handleLoadAddJoinDdic()}
+                                >
+                                  {addJoinDdicLoading ? '检索中…' : '查字典'}
+                                </button>
+                              </div>
+                              {addJoinDdicError && <div className="abap-diff-error">{addJoinDdicError}</div>}
+                              {addJoinDdicResult && (
+                                <div className="abap-biz-addjoin-list" style={{ maxHeight: 140, marginTop: 4 }}>
+                                  {addJoinDdicResult.items
+                                    .filter(
+                                      (item) =>
+                                        !qLower ||
+                                        item.tableName.toLowerCase().includes(qLower) ||
+                                        (item.description ?? '').toLowerCase().includes(qLower),
+                                    )
+                                    .slice(0, 25)
+                                    .map((item) => {
+                                      const [srcAl, srcFld] = addJoinDdicField.includes('~')
+                                        ? addJoinDdicField.split('~', 2)
+                                        : ['T1', addJoinDdicField];
+                                      return (
+                                        <button
+                                          key={`${item.tableName}-${item.fieldName}`}
+                                          type="button"
+                                          className="abap-biz-addjoin-item"
+                                          disabled={addJoinLoading}
+                                          onClick={() =>
+                                            void handleSmartAddJoin({
+                                              tableName: item.tableName,
+                                              sourceAlias: srcAl || 'T1',
+                                              leftField: srcFld || item.fieldName,
+                                              rightField: item.fieldName,
+                                            })
+                                          }
+                                        >
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                                            {item.relation === 'fk' && (
+                                              <span className="abap-biz-kind-pill lookup">外键</span>
+                                            )}
+                                            <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}>
+                                              {item.tableName}
+                                            </strong>
+                                            {item.description && (
+                                              <span style={{ fontSize: 11, color: 'var(--abap-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                                {item.description}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <span style={{ fontSize: 10, fontFamily: 'var(--abap-mono)', color: 'var(--abap-text-3)' }}>
+                                            {item.fieldName}
+                                          </span>
+                                        </button>
+                                      );
+                                    })}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+                  )}
+
                   {/* Integrated Column Picker Popover Trigger */}
                   {pickerAllTablesFields.length > 0 && (
                     <div ref={fieldPickerRef} style={{ position: 'relative' }}>
@@ -4167,13 +3692,21 @@ export function BusinessWorkbenchPanel({
                 </div>
               </div>
 
-              {/* Scrollable Data Table */}
-              {queryResult ? (
+              {/* Scrollable Data Table with Plan B Dual-Row Grouped Table Header */}
+              {queryResult ? (() => {
+                const showTrailingJoinCol = !showAdvancedSql && joins.length < 5;
+                const colGroups = groupQueryColumnsByAlias(
+                  queryResult.columns,
+                  queryResult.tableName || tableName.trim().toUpperCase(),
+                  joins,
+                );
+                return (
                 <div ref={tableWrapRef} className="abap-biz-table-wrap borderless">
-                  <table className="abap-biz-table">
+                  <table className="abap-biz-table grouped">
                     <thead>
+                      {/* Row 1: Excel / Airtable-style Colored Table Group Banner */}
                       <tr>
-                        <th style={{ width: 68, cursor: 'default' }}>
+                        <th rowSpan={2} style={{ width: 68, cursor: 'default', verticalAlign: 'middle' }}>
                           <label
                             style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}
                             title="全选/取消当前页结果行（用于批量 IN 钻取）"
@@ -4195,9 +3728,114 @@ export function BusinessWorkbenchPanel({
                             <span>#</span>
                           </label>
                         </th>
+
+                        {colGroups.map((grp) => {
+                          const grpSchema = getCachedSchema(grp.tableName);
+                          const onSummary = grp.join
+                            ? grp.join.onPairs
+                                .filter((p) => p.leftField || p.rightField)
+                                .map((p) => (p.leftField === p.rightField ? p.leftField : `${p.leftField}=${p.rightField}`))
+                                .slice(0, 2)
+                                .join('+') || 'ON'
+                            : '';
+                          return (
+                            <th
+                              key={grp.key}
+                              colSpan={grp.colSpan}
+                              className="abap-biz-group-th"
+                              style={{
+                                boxShadow: `inset 0 2.5px 0 0 ${grp.theme.color}, inset 0 -1px 0 0 var(--abap-border)`,
+                                backgroundImage: `linear-gradient(${grp.theme.soft}, ${grp.theme.soft})`,
+                              }}
+                            >
+                              <div className="abap-biz-group-th-inner">
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                                  <span className="abap-biz-dot" style={{ background: grp.theme.color }} />
+                                  <span style={{ fontFamily: 'var(--abap-mono)' }}>{grp.tableName}</span>
+                                  {grpSchema?.description && (
+                                    <span style={{ fontWeight: 400, color: 'var(--abap-text-2)', fontSize: 11 }}>
+                                      {grpSchema.description}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                                  {grp.join && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="abap-biz-group-badge"
+                                        onClick={() => handleToggleJoinType(grp.alias)}
+                                        title="点击切换 LEFT / INNER JOIN"
+                                      >
+                                        {grp.join.joinType}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="abap-biz-group-badge"
+                                        onClick={() => {
+                                          setErInitialEdgeAlias(grp.alias);
+                                          setJoinViewMode('canvas');
+                                        }}
+                                        title="在关系图中编辑 ON 关联条件"
+                                      >
+                                        {onSummary}
+                                      </button>
+                                    </>
+                                  )}
+                                  {pickerAllTablesFields.length > 0 && (
+                                    <button
+                                      type="button"
+                                      className="abap-biz-group-badge"
+                                      onClick={() => {
+                                        setJoinFieldAliasTab(joins.length > 0 ? grp.alias : 'ALL');
+                                        setFieldPickerOpen(true);
+                                      }}
+                                      title={`选择 ${grp.tableName} 的显示列`}
+                                    >
+                                      列
+                                    </button>
+                                  )}
+                                  {grp.join && (
+                                    <button
+                                      type="button"
+                                      className="abap-biz-group-badge"
+                                      style={{ color: 'var(--abap-err)' }}
+                                      onClick={() => handleRemoveJoin(grp.alias)}
+                                      title={`移除关联表 ${grp.tableName}`}
+                                    >
+                                      ✕
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </th>
+                          );
+                        })}
+
+                        {showTrailingJoinCol && (
+                          <th rowSpan={2} className="abap-biz-addcol-th">
+                            <button
+                              type="button"
+                              className="abap-diff-btn sm ghost"
+                              style={{ padding: '0 6px', height: 24, fontSize: 11, whiteSpace: 'nowrap' }}
+                              onClick={() => {
+                                setFieldPickerOpen(false);
+                                setAddJoinSearch('');
+                                setAddJoinOpen(true);
+                              }}
+                              title="在表格右侧拼入关联表列"
+                            >
+                              + 拼表
+                            </button>
+                          </th>
+                        )}
+                      </tr>
+
+                      {/* Row 2: Field Column Headers */}
+                      <tr>
                         {queryResult.columns.map((c) => {
                           const colAlias = c.sourceAlias || 'T1';
-                          const colTheme = getAliasTheme(colAlias);
                           const isFlashed = highlightAlias === colAlias;
                           const colTable = c.sourceTable || queryResult.tableName || tableName.trim().toUpperCase();
                           const colField = c.sourceField || c.name;
@@ -4208,13 +3846,6 @@ export function BusinessWorkbenchPanel({
                               key={c.name}
                               data-alias={colAlias}
                               className={isFlashed ? 'abap-biz-th-flash' : undefined}
-                              style={
-                                joins.length > 0
-                                  ? {
-                                      boxShadow: `inset 0 2.5px 0 0 ${colTheme.color}, inset 0 -1px 0 0 var(--abap-border-strong)`,
-                                    }
-                                  : undefined
-                              }
                               onClick={() => {
                                 if (sortCol === c.name) setSortAsc((v) => !v);
                                 else {
@@ -4250,22 +3881,8 @@ export function BusinessWorkbenchPanel({
                                   词
                                 </button>
                               </div>
-                              {(joins.length > 0 || (displayLabel && displayLabel !== c.name)) && (
-                                <span className="abap-biz-th-sub">
-                                  {joins.length > 0 && (
-                                    <span
-                                      className="abap-biz-dot"
-                                      style={{
-                                        background: colTheme.color,
-                                        width: 5,
-                                        height: 5,
-                                        marginRight: 4,
-                                        verticalAlign: 'middle',
-                                      }}
-                                    />
-                                  )}
-                                  {joins.length > 0 ? `${colTable || colAlias}·${colField}` : c.name}
-                                </span>
+                              {displayLabel && displayLabel !== colField && (
+                                <span className="abap-biz-th-sub">{colField}</span>
                               )}
                             </th>
                           );
@@ -4276,7 +3893,7 @@ export function BusinessWorkbenchPanel({
                       {filteredSortedRows.length === 0 ? (
                         <tr>
                           <td
-                            colSpan={queryResult.columns.length + 1}
+                            colSpan={queryResult.columns.length + (showTrailingJoinCol ? 2 : 1)}
                             style={{ textAlign: 'center', color: 'var(--abap-text-3)', padding: 24 }}
                           >
                             无匹配记录
@@ -4370,6 +3987,7 @@ export function BusinessWorkbenchPanel({
                                   </td>
                                 );
                               })}
+                              {showTrailingJoinCol && <td className="abap-biz-addcol-td" />}
                             </tr>
                           );
                         })
@@ -4377,7 +3995,8 @@ export function BusinessWorkbenchPanel({
                     </tbody>
                   </table>
                 </div>
-              ) : (
+                );
+              })() : (
                 <div className="abap-diff-empty">
                   输入表名或从上方选择收藏台账开始查询
                 </div>
@@ -4491,22 +4110,23 @@ export function BusinessWorkbenchPanel({
                     </span>
                     <span style={{ opacity: 0.5 }}>·</span>
                     <span style={{ fontSize: 11, color: 'var(--abap-text-2)' }}>按</span>
-                    <select
-                      className="abap-diff-btn sm"
+                    <CustomSelect
+                      searchable
+                      minTriggerWidth={150}
+                      maxTriggerWidth={240}
+                      menuMinWidth={240}
+                      options={queryResult.columns
+                        .filter((c) => c.name !== 'MANDT' && c.name !== 'CLIENT')
+                        .map((c) => ({
+                          value: c.name,
+                          label: c.label ? `${c.name} · ${c.label}` : c.name,
+                        }))}
                       value={activeColName}
-                      onChange={(e) => {
-                        setBatchDrillCol(e.target.value);
+                      onChange={(val) => {
+                        setBatchDrillCol(val);
                         setBatchTargetField('');
                       }}
-                    >
-                      {queryResult.columns
-                        .filter((c) => c.name !== 'MANDT' && c.name !== 'CLIENT')
-                        .map((c) => (
-                          <option key={c.name} value={c.name}>
-                            {c.label ? `${c.name} · ${c.label}` : c.name}
-                          </option>
-                        ))}
-                    </select>
+                    />
                     <button
                       type="button"
                       className="abap-diff-btn sm primary"
@@ -5465,17 +5085,19 @@ export function BusinessWorkbenchPanel({
               value={jobUser}
               onChange={(e) => setJobUser(e.target.value)}
             />
-            <select
-              className="abap-diff-btn sm"
+            <CustomSelect
+              minTriggerWidth={128}
+              menuMinWidth={160}
+              options={[
+                { value: '', label: '全部状态' },
+                { value: 'F', label: 'F · 已完成' },
+                { value: 'A', label: 'A · 已取消(异常)' },
+                { value: 'R', label: 'R · 运行中' },
+                { value: 'S', label: 'S · 已释放' },
+              ]}
               value={jobStatus}
-              onChange={(e) => setJobStatus(e.target.value)}
-            >
-              <option value="">全部状态</option>
-              <option value="F">F · 已完成</option>
-              <option value="A">A · 已取消(异常)</option>
-              <option value="R">R · 运行中</option>
-              <option value="S">S · 已释放</option>
-            </select>
+              onChange={(val) => setJobStatus(val)}
+            />
             <button type="button" className="abap-diff-btn sm primary" disabled={jobsLoading} onClick={() => void loadJobs()}>
               {jobsLoading ? '查询中…' : '查询 SM37'}
             </button>
@@ -5602,15 +5224,17 @@ export function BusinessWorkbenchPanel({
               {fnMetaLoading ? '解析中…' : '解析接口参数'}
             </button>
 
-            <select
-              className="abap-diff-btn sm"
+            <CustomSelect
+              minTriggerWidth={168}
+              menuMinWidth={190}
+              options={[
+                { value: 'rfc', label: '标准 RFC (3300)' },
+                { value: 'debug_rfc', label: 'ADT Debug CALL_RFC' },
+                { value: 'abap', label: 'ADT execute_abap 沙盒' },
+              ]}
               value={execMode}
-              onChange={(e) => setExecMode(e.target.value as 'rfc' | 'debug_rfc' | 'abap')}
-            >
-              <option value="rfc">标准 RFC (3300)</option>
-              <option value="debug_rfc">ADT Debug CALL_RFC</option>
-              <option value="abap">ADT execute_abap 沙盒</option>
-            </select>
+              onChange={(val) => setExecMode(val as 'rfc' | 'debug_rfc' | 'abap')}
+            />
 
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer' }}>
               <input

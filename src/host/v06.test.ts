@@ -48,6 +48,10 @@ import {
   upsertFavoriteItem,
 } from '../client/biz-favorites-store.ts';
 import {
+  computeErCanvasLayout,
+  groupQueryColumnsByAlias,
+} from '../client/biz-er-layout.ts';
+import {
   compareSapTableData,
   describeSapFunction,
   executeSapFunction,
@@ -1110,5 +1114,65 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
     panos = deleteFavoriteItem(panos, 'p1');
     assert.equal(panos.length, 1);
     assert.equal(panos[0].docNumber, '5001727349');
+  });
+
+  it('B13: computes star/tree ER canvas layout and grouped table column spans', () => {
+    const joins = [
+      {
+        alias: 'T2',
+        tableName: 'MAKT',
+        joinType: 'LEFT' as const,
+        onPairs: [{ leftAlias: 'T1', leftField: 'MATNR', rightField: 'MATNR' }],
+      },
+      {
+        alias: 'T3',
+        tableName: 'MARC',
+        joinType: 'LEFT' as const,
+        onPairs: [{ leftAlias: 'T1', leftField: 'MATNR', rightField: 'MATNR' }],
+      },
+      {
+        alias: 'T4',
+        tableName: 'MARD',
+        joinType: 'INNER' as const,
+        onPairs: [
+          { leftAlias: 'T3', leftField: 'MATNR', rightField: 'MATNR' },
+          { leftAlias: 'T3', leftField: 'WERKS', rightField: 'WERKS' },
+        ],
+      },
+    ];
+
+    const layout = computeErCanvasLayout('MARA', joins);
+    assert.equal(layout.nodes.length, 4);
+    assert.equal(layout.edges.length, 3);
+    const n1 = layout.nodes.find((n) => n.alias === 'T1')!;
+    const n2 = layout.nodes.find((n) => n.alias === 'T2')!;
+    const n3 = layout.nodes.find((n) => n.alias === 'T3')!;
+    const n4 = layout.nodes.find((n) => n.alias === 'T4')!;
+    assert.equal(n1.depth, 0);
+    assert.equal(n2.depth, 1);
+    assert.equal(n3.depth, 1); // Star branch: MAKT and MARC share depth 1
+    assert.equal(n4.depth, 2); // Tree branch: MARD hangs off MARC at depth 2
+    assert.equal(n1.height, 150); // Adaptive height for 2 leaf rows (fits cleanly without clipping)
+    assert.ok(n2.y < n3.y);
+    assert.equal(layout.edges.find((e) => e.toAlias === 'T4')?.fromAlias, 'T3');
+    assert.equal(layout.edges.find((e) => e.toAlias === 'T4')?.onSummary, 'MATNR+WERKS');
+
+    const groups = groupQueryColumnsByAlias(
+      [
+        { name: 'T1_MATNR', sourceAlias: 'T1', sourceTable: 'MARA', sourceField: 'MATNR' },
+        { name: 'T1_MTART', sourceAlias: 'T1', sourceTable: 'MARA', sourceField: 'MTART' },
+        { name: 'T2_MAKTX', sourceAlias: 'T2', sourceTable: 'MAKT', sourceField: 'MAKTX' },
+        { name: 'T3_WERKS', sourceAlias: 'T3', sourceTable: 'MARC', sourceField: 'WERKS' },
+      ],
+      'MARA',
+      joins,
+    );
+    assert.equal(groups.length, 3);
+    assert.equal(groups[0].tableName, 'MARA');
+    assert.equal(groups[0].colSpan, 2);
+    assert.equal(groups[1].tableName, 'MAKT');
+    assert.equal(groups[1].colSpan, 1);
+    assert.equal(groups[2].tableName, 'MARC');
+    assert.equal(groups[2].colSpan, 1);
   });
 });

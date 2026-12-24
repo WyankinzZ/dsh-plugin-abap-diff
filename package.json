@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、SE16N 中文查数、跨系统对数、SLG1/SM37 自诊与受控测试造数。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
