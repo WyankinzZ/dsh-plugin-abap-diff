@@ -101,6 +101,12 @@ interface SapExplorerPanelProps {
   defaultTransport?: string;
   onSetDefaultTransport?: (tr: string) => void;
   onCopyPrompt?: (text: string, label: string) => void;
+  onOpenFlowCanvas?: (payload: {
+    serverName: string;
+    objectType: string;
+    objectName: string;
+    sourceText: string;
+  }) => void;
 }
 
 const RECENT_STORAGE_KEY = 'abap-diff:explorer-recent';
@@ -226,6 +232,7 @@ export function SapExplorerPanel({
   defaultTransport = '',
   onSetDefaultTransport,
   onCopyPrompt,
+  onOpenFlowCanvas,
 }: SapExplorerPanelProps) {
   const [subView, setSubView] = useState<ExplorerSubView>('objects');
   const [selectedServer, setSelectedServer] = useState<string>(servers[0] ?? 'abap-adt');
@@ -1638,6 +1645,23 @@ export function SapExplorerPanel({
                         }}
                       >
                         {tablePreviewOn ? '隐藏数据' : '数据预览'}
+                      </button>
+                    )}
+                    {sourceResp?.sourceText && onOpenFlowCanvas && (
+                      <button
+                        type="button"
+                        className="abap-diff-btn sm primary"
+                        onClick={() =>
+                          onOpenFlowCanvas({
+                            serverName: activeTarget.serverName,
+                            objectType: sourceResp.objectType || activeTarget.objectType,
+                            objectName: sourceResp.objectName || activeTarget.objectName,
+                            sourceText: sourceResp.sourceText,
+                          })
+                        }
+                        title="在逻辑视图中查看该源码的数据流、分支与依赖"
+                      >
+                        逻辑
                       </button>
                     )}
                     <button

@@ -26,6 +26,7 @@ import {
   subscribeConversationFocus,
   subscribeTrackerState,
 } from './api.ts';
+import { AbapFlowStudio, type AbapFlowExternalTarget } from './AbapFlowStudio.tsx';
 import { BusinessWorkbenchPanel } from './BusinessWorkbenchPanel.tsx';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { DiffViewer } from './DiffViewer.tsx';
@@ -49,7 +50,7 @@ interface SelectionKey {
 }
 
 type GroupMode = 'turns' | 'server' | 'transport' | 'type';
-type WorkbenchTab = 'diff' | 'explorer' | 'business' | 'mcp' | 'connections';
+type WorkbenchTab = 'diff' | 'explorer' | 'flow' | 'business' | 'mcp' | 'connections';
 
 const ONLY_CHANGED_STORAGE_KEY = 'abap-diff:only-changed-sessions';
 
@@ -145,6 +146,8 @@ export function AbapDiffWorkbench() {
   const [onlyQualityIssue, setOnlyQualityIssue] = useState(false);
   const [focusMcpEventId, setFocusMcpEventId] = useState<string | null>(null);
   const [explorerTarget, setExplorerTarget] = useState<(SapObjectRef & { serverName?: string }) | null>(null);
+  const [flowTarget, setFlowTarget] = useState<AbapFlowExternalTarget | null>(null);
+  const [bizTableTarget, setBizTableTarget] = useState<{ serverName?: string; tableName: string } | null>(null);
   const [defaultTransport, setDefaultTransport] = useState<string>(readDefaultTransportPref);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<TrackingSession | null>(null);
@@ -946,6 +949,13 @@ export function AbapDiffWorkbench() {
             </button>
             <button
               type="button"
+              className={`abap-diff-seg-btn ${activeTab === 'flow' ? 'active' : ''}`}
+              onClick={() => setActiveTab('flow')}
+            >
+              <span>逻辑</span>
+            </button>
+            <button
+              type="button"
               className={`abap-diff-seg-btn ${activeTab === 'business' ? 'active' : ''}`}
               onClick={() => setActiveTab('business')}
             >
@@ -1567,6 +1577,23 @@ export function AbapDiffWorkbench() {
           defaultTransport={defaultTransport}
           onSetDefaultTransport={handleSetDefaultTransport}
           onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
+          onOpenFlowCanvas={(payload) => {
+            setFlowTarget(payload);
+            setActiveTab('flow');
+          }}
+        />
+      ) : activeTab === 'flow' ? (
+        <AbapFlowStudio
+          servers={state?.serversDetected ?? []}
+          serverProfiles={state?.settings?.serverProfiles}
+          serverInfos={state?.serverInfos}
+          externalTarget={flowTarget}
+          onConsumeExternalTarget={() => setFlowTarget(null)}
+          onOpenTableInBusiness={(tableName, serverName) => {
+            setBizTableTarget({ tableName, serverName });
+            setActiveTab('business');
+          }}
+          onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
         />
       ) : activeTab === 'business' ? (
         <BusinessWorkbenchPanel
@@ -1576,6 +1603,8 @@ export function AbapDiffWorkbench() {
           sessionTitle={sessionDetail?.title}
           touchedObjects={effectiveSessionFiles}
           defaultTransport={defaultTransport}
+          initialTableTarget={bizTableTarget}
+          onConsumeInitialTableTarget={() => setBizTableTarget(null)}
           onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
         />
       ) : activeTab === 'connections' ? (

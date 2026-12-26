@@ -43,6 +43,7 @@ import type {
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
 import { BizCustomDictModal } from './BizCustomDictModal.tsx';
+import { BizErrorDetectivePanel } from './BizErrorDetectivePanel.tsx';
 import { BizErCanvas } from './BizErCanvas.tsx';
 import { groupQueryColumnsByAlias } from './biz-er-layout.ts';
 import { BizJoinPipelineBar } from './BizJoinPipelineBar.tsx';
@@ -63,6 +64,7 @@ import {
 } from './biz-sample-data.ts';
 import { BizPeekDrawer } from './BizPeekDrawer.tsx';
 import { BizReverseSearchModal } from './BizReverseSearchModal.tsx';
+import { BizSandboxPanel } from './BizSandboxPanel.tsx';
 import {
   readCustomDictEntries,
   resolveCustomDictForField,
@@ -77,7 +79,7 @@ import {
   buildBusinessUatChecklistPrompt,
 } from './prompt-templates.ts';
 
-type BizSubView = 'data' | 'panorama' | 'compare' | 'logs' | 'sandbox';
+type BizSubView = 'data' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox';
 type BizJoinViewMode = 'header' | 'pipeline' | 'canvas';
 const JOIN_VIEW_MODE_KEY = 'abap-diff:biz-join-view-mode';
 
@@ -248,6 +250,8 @@ interface BusinessWorkbenchPanelProps {
   sessionTitle?: string;
   touchedObjects?: TouchedObjectRecord[];
   defaultTransport?: string;
+  initialTableTarget?: { serverName?: string; tableName: string } | null;
+  onConsumeInitialTableTarget?: () => void;
   onCopyPrompt?: (text: string, label: string) => void;
 }
 
@@ -258,6 +262,8 @@ export function BusinessWorkbenchPanel({
   sessionTitle = '当前变更会话',
   touchedObjects = [],
   defaultTransport = '',
+  initialTableTarget,
+  onConsumeInitialTableTarget,
   onCopyPrompt,
 }: BusinessWorkbenchPanelProps) {
   const [subView, setSubView] = useState<BizSubView>('data');
@@ -1573,6 +1579,27 @@ export function BusinessWorkbenchPanel({
     [runDocumentPanorama],
   );
 
+  useEffect(() => {
+    if (!initialTableTarget?.tableName) return;
+    const cleanTbl = initialTableTarget.tableName.trim().toUpperCase();
+    if (initialTableTarget.serverName && servers.includes(initialTableTarget.serverName)) {
+      setSelectedServer(initialTableTarget.serverName);
+    }
+    setSubView('data');
+    setTableName(cleanTbl);
+    setJoins([]);
+    setVisualFilters([]);
+    setWhereClause('');
+    setShowAdvancedSql(false);
+    void runDataQuery(undefined, {
+      tableName: cleanTbl,
+      joins: [],
+      whereClause: '',
+      filters: [],
+    });
+    onConsumeInitialTableTarget?.();
+  }, [initialTableTarget, onConsumeInitialTableTarget, runDataQuery, servers]);
+
   const loadDemoDataQuery = () => {
     const srv = selectedServer || 'abap-adt-cspc-100';
     setTableName('EKBE');
@@ -1911,6 +1938,13 @@ export function BusinessWorkbenchPanel({
               onClick={() => setSubView('panorama')}
             >
               单据全景
+            </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${subView === 'detective' ? 'active' : ''}`}
+              onClick={() => setSubView('detective')}
+            >
+              异常诊断
             </button>
             <button
               type="button"
@@ -4870,6 +4904,33 @@ export function BusinessWorkbenchPanel({
         </div>
       )}
 
+      {/* ── 1.8 异常诊断 ──────────────────────────────────────────────────── */}
+      {subView === 'detective' && (
+        <BizErrorDetectivePanel
+          serverName={selectedServer}
+          savedPanoramas={visiblePanoFavorites}
+          onOpenTable={(tbl, where) => {
+            const cleanTbl = tbl.trim().toUpperCase();
+            setSubView('data');
+            setTableName(cleanTbl);
+            setJoins([]);
+            setVisualFilters([]);
+            setWhereClause(where ?? '');
+            setShowAdvancedSql(false);
+            void runDataQuery(undefined, {
+              tableName: cleanTbl,
+              joins: [],
+              whereClause: where ?? '',
+              filters: [],
+            });
+          }}
+          onOpenPanorama={(docType, docNum, bukrs) => {
+            openDocumentPanorama(docType, docNum, { companyCode: bukrs });
+          }}
+          onCopyPrompt={onCopyPrompt}
+        />
+      )}
+
       {/* ── 2. 跨端对数（DEV 100 vs QAS 100 配置/数据 Diff） ────────────────── */}
       {subView === 'compare' && (
         <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: 12, gap: 10, overflow: 'hidden' }}>
@@ -5183,347 +5244,17 @@ export function BusinessWorkbenchPanel({
         </div>
       )}
 
-      {/* ── 4. 造数沙盒（受控 BAPI / Excel 批导试跑台账） ────────────────────── */}
+      {/* ── 4. 造数沙盒（业务向低输入造数台） ─────────────────────────────────── */}
       {subView === 'sandbox' && (
-        <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {writeGuard.blocked && (
-            <div className="abap-biz-guard-banner">
-              <span>{writeGuard.reason}（仅开放参数查看与生成测试指令）</span>
-            </div>
-          )}
-
-          {/* FM Header & Presets */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {['BAPI_PO_CREATE1', 'BAPI_GOODSMVT_CREATE', 'BAPI_MATERIAL_SAVEDATA', 'STFC_CONNECTION'].map((presetFn) => (
-              <button
-                key={presetFn}
-                type="button"
-                className="abap-biz-preset-chip"
-                onClick={() => setFnName(presetFn)}
-              >
-                {presetFn}
-              </button>
-            ))}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <input
-              type="text"
-              className="abap-diff-search"
-              style={{ maxWidth: 260, paddingLeft: 9, fontFamily: 'var(--abap-mono)' }}
-              placeholder="输入 BAPI 或 RFC 函数名"
-              value={fnName}
-              onChange={(e) => setFnName(e.target.value.toUpperCase())}
-            />
-            <button
-              type="button"
-              className="abap-diff-btn sm"
-              disabled={fnMetaLoading}
-              onClick={() => void loadFunctionMeta()}
-            >
-              {fnMetaLoading ? '解析中…' : '解析接口参数'}
-            </button>
-
-            <CustomSelect
-              minTriggerWidth={168}
-              menuMinWidth={190}
-              options={[
-                { value: 'rfc', label: '标准 RFC (3300)' },
-                { value: 'debug_rfc', label: 'ADT Debug CALL_RFC' },
-                { value: 'abap', label: 'ADT execute_abap 沙盒' },
-              ]}
-              value={execMode}
-              onChange={(val) => setExecMode(val as 'rfc' | 'debug_rfc' | 'abap')}
-            />
-
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={testRunOnly}
-                onChange={(e) => {
-                  setTestRunOnly(e.target.checked);
-                  if (e.target.checked) setAutoCommit(false);
-                }}
-              />
-              TESTRUN
-            </label>
-
-            {!testRunOnly && (
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--abap-warn)', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={autoCommit}
-                  onChange={(e) => setAutoCommit(e.target.checked)}
-                />
-                成功后自动 BAPI_COMMIT
-              </label>
-            )}
-
-            <button
-              type="button"
-              className="abap-diff-btn sm primary"
-              disabled={execLoading || writeGuard.blocked}
-              onClick={() => void handleRunSandbox()}
-            >
-              {execLoading ? '执行中…' : testRunOnly ? '执行试跑校验' : '执行测试造数'}
-            </button>
-
-            <button
-              type="button"
-              className="abap-diff-btn sm"
-              onClick={() =>
-                onCopyPrompt?.(
-                  buildBusinessBatchCreatePrompt(
-                    selectedServer,
-                    fnName,
-                    testRunOnly,
-                    fnParamsJson,
-                    batchTableParam,
-                    JSON.stringify(parsedBatchRows, null, 2),
-                  ),
-                  'AI 批量造数提示词',
-                )
-              }
-            >
-              复制 AI 造数指令
-            </button>
-          </div>
-
-          {fnMetaError && <div className="abap-diff-error">{fnMetaError}</div>}
-          {execError && <div className="abap-diff-error">{execError}</div>}
-
-          {/* FM Metadata compact bar + Popover Grid */}
-          {fnMeta && (
-            <div ref={fnPickerRef} className="abap-biz-field-bar">
-              <strong style={{ fontSize: 12, fontFamily: 'var(--abap-mono)' }}>{fnMeta.functionName}</strong>
-              {fnMeta.description && (
-                <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{fnMeta.description}</span>
-              )}
-              <button
-                type="button"
-                className={`abap-diff-btn sm ${fnPickerOpen ? 'active' : ''}`}
-                onClick={() => setFnPickerOpen((v) => !v)}
-              >
-                接口参数 ({fnMeta.params.length}) {fnPickerOpen ? '▴' : '▾'}
-              </button>
-              <span style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>
-                入参 {fnMeta.params.filter((p) => p.paramType === 'I').length} · 表参 {fnMeta.params.filter((p) => p.paramType === 'T').length} · 必填 {fnMeta.params.filter((p) => !p.optional).length}
-              </span>
-              {fnMeta.params
-                .filter((p) => !p.optional && p.paramType === 'I')
-                .slice(0, 3)
-                .map((p) => (
-                  <button
-                    key={p.name}
-                    type="button"
-                    className="abap-biz-preset-chip"
-                    style={{ fontSize: 10.5 }}
-                    onClick={() => insertParamToJson(p.name, p.structure)}
-                    title="点击填入主入参 JSON"
-                  >
-                    {p.name} *
-                  </button>
-                ))}
-
-              {fnPickerOpen && (
-                <div className="abap-biz-field-popover">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <input
-                      type="text"
-                      className="abap-diff-search"
-                      style={{ flex: 1, minWidth: 180, paddingLeft: 9 }}
-                      placeholder="搜索参数名或参考结构，如 POHEADER / ITEM / RETURN…"
-                      value={fnParamSearch}
-                      onChange={(e) => setFnParamSearch(e.target.value)}
-                      autoFocus
-                    />
-                    <div className="abap-diff-segmented">
-                      {(
-                        [
-                          ['all', `全部 ${fnMeta.params.length}`],
-                          ['I', '入参 I'],
-                          ['T', '表参 T'],
-                          ['E', '出参 E'],
-                          ['req', '必填 *'],
-                        ] as const
-                      ).map(([kind, label]) => (
-                        <button
-                          key={kind}
-                          type="button"
-                          className={`abap-diff-seg-btn ${fnParamKind === kind ? 'active' : ''}`}
-                          onClick={() => setFnParamKind(kind)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      className="abap-diff-btn sm ghost"
-                      onClick={() => setFnPickerOpen(false)}
-                    >
-                      关闭
-                    </button>
-                  </div>
-
-                  <div className="abap-biz-field-grid">
-                    {filteredFnParams.length === 0 ? (
-                      <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)', padding: 12 }}>无匹配参数</div>
-                    ) : (
-                      filteredFnParams.map((p) => (
-                        <button
-                          key={`${p.paramType}:${p.name}`}
-                          type="button"
-                          className="abap-biz-field-item"
-                          onClick={() => {
-                            if (p.paramType === 'T') {
-                              setBatchTableParam(p.name);
-                              setFnPickerOpen(false);
-                            } else if (p.paramType === 'I' || p.paramType === 'C') {
-                              insertParamToJson(p.name, p.structure);
-                            }
-                          }}
-                          title={p.structure ? `${p.paramType} ${p.name} (${p.structure})` : `${p.paramType} ${p.name}`}
-                        >
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                              <span
-                                className={`abap-tr-pill ${p.paramType === 'T' ? 'ok' : p.paramType === 'I' ? 'warn' : 'muted'}`}
-                              >
-                                {p.paramType}
-                              </span>
-                              <span style={{ fontFamily: 'var(--abap-mono)', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {p.name}
-                              </span>
-                              {!p.optional && (
-                                <span style={{ color: 'var(--abap-err)', fontWeight: 700 }}>*</span>
-                              )}
-                            </div>
-                            {p.structure && (
-                              <div style={{ color: 'var(--abap-text-3)', fontFamily: 'var(--abap-mono)', fontSize: 10, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: 2 }}>
-                                {p.structure}
-                              </div>
-                            )}
-                          </div>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Params & Batch Excel Paste Grid */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--abap-text-2)' }}>
-                主入参 JSON
-              </div>
-              <textarea
-                rows={7}
-                style={{
-                  width: '100%',
-                  fontFamily: 'var(--abap-mono)',
-                  fontSize: 11.5,
-                  padding: 8,
-                  borderRadius: 6,
-                  border: '1px solid var(--abap-border)',
-                  background: 'var(--abap-surface)',
-                  color: 'var(--abap-text)',
-                }}
-                value={fnParamsJson}
-                onChange={(e) => setFnParamsJson(e.target.value)}
-              />
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--abap-text-2)' }}>
-                  批导数据（表参:
-                </span>
-                <input
-                  type="text"
-                  className="abap-diff-search"
-                  style={{ maxWidth: 120, paddingLeft: 7, fontFamily: 'var(--abap-mono)' }}
-                  value={batchTableParam}
-                  onChange={(e) => setBatchTableParam(e.target.value.toUpperCase())}
-                />
-                <span style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>
-                  已解析 {parsedBatchRows.length} 行）
-                </span>
-              </div>
-              <textarea
-                rows={7}
-                style={{
-                  width: '100%',
-                  fontFamily: 'var(--abap-mono)',
-                  fontSize: 11.5,
-                  padding: 8,
-                  borderRadius: 6,
-                  border: '1px solid var(--abap-border)',
-                  background: 'var(--abap-surface)',
-                  color: 'var(--abap-text)',
-                }}
-                placeholder="首行为字段名，支持从 Excel 直接粘贴"
-                value={batchPasteText}
-                onChange={(e) => setBatchPasteText(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Sandbox Execution Ledger */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
-            <strong style={{ fontSize: 12 }}>本次造数试跑台账 ({sandboxLedger.length})</strong>
-            {sandboxLedger.length > 0 && (
-              <button
-                type="button"
-                className="abap-diff-btn sm"
-                onClick={() =>
-                  downloadCsv(
-                    `sap_sandbox_ledger_${selectedServer}.csv`,
-                    rowsToCsvWithBom(
-                      [
-                        { name: 'executedAt', label: '执行时间' },
-                        { name: 'serverName', label: '系统' },
-                        { name: 'functionName', label: '函数' },
-                        { name: 'testRun', label: '是否试跑' },
-                        { name: 'success', label: '状态' },
-                        { name: 'durationMs', label: '耗时(ms)' },
-                        { name: 'summary', label: '返回消息' },
-                      ],
-                      sandboxLedger.map((r) => ({ ...r, success: r.success ? '成功' : '异常' })),
-                    ),
-                  )
-                }
-              >
-                导出造数台账 CSV
-              </button>
-            )}
-          </div>
-
-          {sandboxLedger.length === 0 ? (
-            <div className="abap-diff-empty">暂无执行记录</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {sandboxLedger.map((rec) => (
-                <div key={rec.id} className="abap-explorer-card" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                    <span className={`abap-tr-pill ${rec.success ? 'ok' : 'fail'}`}>
-                      {rec.success ? '成功' : '报错'}
-                    </span>
-                    <span className="abap-diff-type-chip">{rec.testRun ? 'TESTRUN' : '正式'}</span>
-                    <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 12 }}>{rec.functionName}</strong>
-                    <span style={{ fontSize: 11, color: 'var(--abap-text-3)' }}>
-                      {rec.serverName} · {rec.mode} · {rec.durationMs}ms
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{rec.summary}</div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <BizSandboxPanel
+          serverName={selectedServer}
+          writeGuard={writeGuard}
+          savedPanoramas={visiblePanoFavorites}
+          onOpenPanorama={(docType, docNum, bukrs) =>
+            openDocumentPanorama(docType, docNum, { companyCode: bukrs })
+          }
+          onCopyPrompt={onCopyPrompt}
+        />
       )}
 
       {reverseSearchOpen && (

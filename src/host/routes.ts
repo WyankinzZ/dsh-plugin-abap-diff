@@ -8,10 +8,12 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapDiagContextOptions,
   SapDocPanoramaResult,
   SapDocPanoramaType,
   SapDumpDetail,
   SapDumpSummary,
+  SapErrorDetectiveResult,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
@@ -19,8 +21,11 @@ import type {
   SapJobItem,
   SapJoinClauseInput,
   SapPackageInventory,
+  SapProgramTextPool,
   SapRelatedTablesResult,
   SapReverseTableSearchResult,
+  SapSandboxCloneResult,
+  SapSandboxMasterOptions,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
@@ -87,6 +92,26 @@ export interface AbapDiffHttpHandlerOptions {
     value: string;
     tables?: string[];
   }) => Promise<SapValueProbeResult>;
+  investigateSapError?: (query: {
+    serverName: string;
+    messageInput: string;
+    docNumber?: string;
+    companyCode?: string;
+    plant?: string;
+  }) => Promise<SapErrorDetectiveResult>;
+  getSapDiagContextOptions?: (query: { serverName: string }) => Promise<SapDiagContextOptions>;
+  getSapProgramTexts?: (query: {
+    serverName: string;
+    programName: string;
+    masterProgram?: string;
+    fieldRefs?: string[];
+  }) => Promise<SapProgramTextPool>;
+  getSapSandboxOptions?: (query: { serverName: string }) => Promise<SapSandboxMasterOptions>;
+  cloneSapDocForSandbox?: (query: {
+    serverName: string;
+    kind: 'PO' | 'MAT' | 'PR';
+    docNumber: string;
+  }) => Promise<SapSandboxCloneResult>;
   getSapDocumentPanorama?: (query: {
     serverName: string;
     docType: SapDocPanoramaType;
@@ -892,6 +917,131 @@ export function createAbapDiffHttpHandler(
           serverName,
           value,
           ...(tables && tables.length > 0 ? { tables } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/error-detective') {
+        if (typeof options.investigateSapError !== 'function') {
+          sendJson(res, 501, { error: 'SAP error detective is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const messageInput = typeof body.messageInput === 'string' ? body.messageInput.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!messageInput) {
+          sendJson(res, 400, { error: 'Missing required field: messageInput' });
+          return;
+        }
+        const result = await options.investigateSapError({
+          serverName,
+          messageInput,
+          ...(typeof body.docNumber === 'string' && body.docNumber.trim() ? { docNumber: body.docNumber.trim() } : {}),
+          ...(typeof body.companyCode === 'string' && body.companyCode.trim() ? { companyCode: body.companyCode.trim() } : {}),
+          ...(typeof body.plant === 'string' && body.plant.trim() ? { plant: body.plant.trim() } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/diag-context') {
+        if (typeof options.getSapDiagContextOptions !== 'function') {
+          sendJson(res, 501, { error: 'SAP diagnostic context is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        const result = await options.getSapDiagContextOptions({ serverName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/program-texts') {
+        if (typeof options.getSapProgramTexts !== 'function') {
+          sendJson(res, 501, { error: 'SAP program texts endpoint is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const programName = (url.searchParams.get('program') ?? '').trim();
+        const masterProgram = (url.searchParams.get('master') ?? '').trim() || undefined;
+        const rawRefs = (url.searchParams.get('refs') ?? '').trim();
+        const fieldRefs = rawRefs
+          ? rawRefs
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        if (!programName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: program' });
+          return;
+        }
+        const result = await options.getSapProgramTexts({
+          serverName,
+          programName,
+          ...(masterProgram ? { masterProgram } : {}),
+          ...(fieldRefs && fieldRefs.length > 0 ? { fieldRefs } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/sandbox-options') {
+        if (typeof options.getSapSandboxOptions !== 'function') {
+          sendJson(res, 501, { error: 'SAP sandbox master options endpoint is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        const result = await options.getSapSandboxOptions({ serverName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/sandbox-clone') {
+        if (typeof options.cloneSapDocForSandbox !== 'function') {
+          sendJson(res, 501, { error: 'SAP sandbox clone endpoint is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const kindRaw = (url.searchParams.get('kind') ?? 'PO').trim().toUpperCase();
+        const docNumber = (url.searchParams.get('doc') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        if (kindRaw !== 'PO' && kindRaw !== 'MAT' && kindRaw !== 'PR') {
+          sendJson(res, 400, { error: 'Invalid clone kind (expected PO, MAT, or PR)' });
+          return;
+        }
+        if (!docNumber) {
+          sendJson(res, 400, { error: 'Missing required query parameter: doc' });
+          return;
+        }
+        const result = await options.cloneSapDocForSandbox({
+          serverName,
+          kind: kindRaw,
+          docNumber,
         });
         sendJson(res, 200, result);
         return;

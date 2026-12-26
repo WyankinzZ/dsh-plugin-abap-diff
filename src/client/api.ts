@@ -10,10 +10,12 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapDiagContextOptions,
   SapDocPanoramaResult,
   SapDocPanoramaType,
   SapDumpDetail,
   SapDumpSummary,
+  SapErrorDetectiveResult,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
@@ -22,8 +24,11 @@ import type {
   SapJoinClauseInput,
   SapObjectRef,
   SapPackageInventory,
+  SapProgramTextPool,
   SapRelatedTablesResult,
   SapReverseTableSearchResult,
+  SapSandboxCloneResult,
+  SapSandboxMasterOptions,
   SapSearchHit,
   SapSourceResponse,
   SapSystemInfoSnapshot,
@@ -208,6 +213,38 @@ export const abapDiffApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  investigateSapError: (payload: {
+    serverName: string;
+    messageInput: string;
+    docNumber?: string;
+    companyCode?: string;
+    plant?: string;
+  }) =>
+    fetchJson<SapErrorDetectiveResult>(`${API_BASE}/sap/biz/error-detective`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getSapDiagContext: (serverName: string) =>
+    fetchJson<SapDiagContextOptions>(
+      `${API_BASE}/sap/biz/diag-context?server=${encodeURIComponent(serverName)}`,
+    ),
+  getSapProgramTexts: (
+    serverName: string,
+    opts: { programName: string; masterProgram?: string; fieldRefs?: string[] },
+  ) => {
+    const p = new URLSearchParams({ server: serverName, program: opts.programName });
+    if (opts.masterProgram) p.set('master', opts.masterProgram);
+    if (opts.fieldRefs && opts.fieldRefs.length > 0) p.set('refs', opts.fieldRefs.join(','));
+    return fetchJson<SapProgramTextPool>(`${API_BASE}/sap/biz/program-texts?${p.toString()}`);
+  },
+  getSapSandboxOptions: (serverName: string) =>
+    fetchJson<SapSandboxMasterOptions>(
+      `${API_BASE}/sap/biz/sandbox-options?server=${encodeURIComponent(serverName)}`,
+    ),
+  cloneSapDocForSandbox: (serverName: string, kind: 'PO' | 'MAT' | 'PR', docNumber: string) =>
+    fetchJson<SapSandboxCloneResult>(
+      `${API_BASE}/sap/biz/sandbox-clone?server=${encodeURIComponent(serverName)}&kind=${encodeURIComponent(kind)}&doc=${encodeURIComponent(docNumber)}`,
+    ),
   getSapDocumentPanorama: (
     serverName: string,
     opts: { docType: SapDocPanoramaType; docNumber: string; companyCode?: string; fiscalYear?: string },

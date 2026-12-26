@@ -5,25 +5,39 @@ import {
   SAFE_TABLE_NAME_RE,
   validateReadOnlySelectSql,
 } from '../shared/sap-business-guards.ts';
+import {
+  extractThrowContextFromAbapSource,
+  parseSapErrorInput,
+} from '../shared/sap-error-detective-helpers.ts';
 import { buildJoinSelectSql, type BuiltJoinSqlFieldMeta } from '../shared/sap-table-relations.ts';
 import type {
   SapAppLogEntry,
   SapAppLogMessage,
+  SapDiagContextOptions,
   SapDocPanoramaBlocker,
   SapDocPanoramaMetric,
   SapDocPanoramaResult,
   SapDocPanoramaStage,
   SapDocPanoramaType,
+  SapErrorCodeHit,
+  SapErrorDetectiveResult,
+  SapErrorDetectiveStep,
+  SapErrorDetectiveVerdict,
+  SapErrorEvidenceItem,
+  SapErrorMessageMatch,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionParamMeta,
   SapJobItem,
   SapJobStep,
   SapJoinClauseInput,
+  SapProgramTextPool,
   SapRelatedTableItem,
   SapRelatedTablesResult,
   SapReverseTableHit,
   SapReverseTableSearchResult,
+  SapSandboxCloneResult,
+  SapSandboxMasterOptions,
   SapTableColumnMeta,
   SapTableCompareDiffField,
   SapTableCompareResult,
@@ -35,7 +49,12 @@ import type {
   SapValueProbeResult,
 } from '../shared/types.ts';
 import { hasMcpTool, invokeReadToolResult } from './mcp-reader.ts';
-import { parseJsonFlexible } from './sap-explorer.ts';
+import {
+  getObjectImpact,
+  listSapDumps,
+  parseJsonFlexible,
+  readSapObjectSource,
+} from './sap-explorer.ts';
 import type { SessionStore } from './session-store.ts';
 import { detectToolOutputError } from './tool-registry.ts';
 
@@ -2159,6 +2178,1011 @@ export async function probeSapValueAcrossTables(
     value: rawValue,
     scannedCount: targetTables.length,
     hits,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 4-track read-only root-cause investigation for any SAP error message / code:
+ * Track 1: T100 message class & text lookup
+ * Track 2: ADT Where-Used + ABAP source throw-line & referenced-table extraction
+ * Track 3: Live database verification (posting periods MARV/T001B, referenced Z* config tables, doc/master flags)
+ * Track 4: ST22 Dump & SM37 failed job correlation
+ */
+export async function investigateSapError(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: {
+    serverName: string;
+    messageInput: string;
+    docNumber?: string;
+    companyCode?: string;
+    plant?: string;
+  },
+): Promise<SapErrorDetectiveResult> {
+  const serverName = query.serverName.trim();
+  const messageInput = String(query.messageInput ?? '').trim();
+  if (!messageInput) {
+    throw new Error('请输入报错消息号或报错原文');
+  }
+
+  const parsed = parseSapErrorInput(messageInput);
+  const docNumber = (query.docNumber?.trim() || parsed.inferredDoc || '').toUpperCase();
+  const companyCode = (query.companyCode?.trim() || parsed.inferredCompany || '').toUpperCase();
+  const plant = (query.plant?.trim() || '').toUpperCase();
+
+  const stepsLog: SapErrorDetectiveStep[] = [];
+  const t100Matches: SapErrorMessageMatch[] = [];
+  const codeHits: SapErrorCodeHit[] = [];
+  const evidences: SapErrorEvidenceItem[] = [];
+
+  // ── Track 1: T100 Message Lookup ─────────────────────────────────────────
+  const t1Start = Date.now();
+  let resolvedArbgb = parsed.arbgb;
+  let resolvedMsgnr = parsed.msgnr;
+  try {
+    if (parsed.arbgb && parsed.msgnr) {
+      const escCls = parsed.arbgb.replace(/'/g, "''");
+      const escNum = parsed.msgnr.replace(/'/g, "''");
+      const res = await runSqlRows(
+        ctx,
+        serverName,
+        `SELECT sprsl, arbgb, msgnr, text FROM t100 WHERE arbgb = '${escCls}' AND msgnr = '${escNum}'`,
+        10,
+      );
+      const sorted = [...res.rows].sort((a, b) => {
+        const la = String(a.SPRSL ?? '').trim().toUpperCase();
+        const lb = String(b.SPRSL ?? '').trim().toUpperCase();
+        const rank = (l: string) => (l === '1' || l === 'ZH' ? 0 : l === 'E' || l === 'EN' ? 1 : 2);
+        return rank(la) - rank(lb);
+      });
+      for (const r of sorted.slice(0, 4)) {
+        t100Matches.push({
+          arbgb: String(r.ARBGB ?? parsed.arbgb).trim(),
+          msgnr: String(r.MSGNR ?? parsed.msgnr).trim(),
+          text: String(r.TEXT ?? '').trim(),
+          language: String(r.SPRSL ?? '').trim(),
+        });
+      }
+    } else if (parsed.keyword) {
+      const escKw = parsed.keyword.slice(0, 40).replace(/'/g, "''").replace(/[%_]/g, '');
+      if (escKw) {
+        const res = await runSqlRows(
+          ctx,
+          serverName,
+          `SELECT sprsl, arbgb, msgnr, text FROM t100 WHERE text LIKE '%${escKw}%'`,
+          15,
+        );
+        const sorted = [...res.rows].sort((a, b) => {
+          const za = /^(Z|Y)/i.test(String(a.ARBGB ?? '')) ? 0 : 1;
+          const zb = /^(Z|Y)/i.test(String(b.ARBGB ?? '')) ? 0 : 1;
+          return za - zb;
+        });
+        for (const r of sorted.slice(0, 6)) {
+          t100Matches.push({
+            arbgb: String(r.ARBGB ?? '').trim(),
+            msgnr: String(r.MSGNR ?? '').trim(),
+            text: String(r.TEXT ?? '').trim(),
+            language: String(r.SPRSL ?? '').trim(),
+          });
+        }
+        if (t100Matches.length > 0 && !resolvedArbgb) {
+          resolvedArbgb = t100Matches[0].arbgb;
+          resolvedMsgnr = t100Matches[0].msgnr;
+        }
+      }
+    }
+    stepsLog.push({
+      step: 'T100 消息库',
+      status: t100Matches.length > 0 ? 'ok' : 'empty',
+      summary: t100Matches.length > 0 ? `命中 ${t100Matches.length} 条消息定义` : '未在 T100 命中',
+      durationMs: Date.now() - t1Start,
+    });
+  } catch {
+    stepsLog.push({
+      step: 'T100 消息库',
+      status: 'warn',
+      summary: 'T100 查询跳过',
+      durationMs: Date.now() - t1Start,
+    });
+  }
+
+  if (t100Matches.length > 0) {
+    evidences.push({
+      id: 'ev-t100',
+      kind: 't100',
+      status: 'info',
+      title: `T100 消息定义 (${t100Matches[0].arbgb} ${t100Matches[0].msgnr})`,
+      detail: t100Matches[0].text,
+      tableName: 'T100',
+      whereHint: `arbgb = '${t100Matches[0].arbgb}' AND msgnr = '${t100Matches[0].msgnr}'`,
+      columns: [
+        { name: 'ARBGB', label: '消息类', isKey: true },
+        { name: 'MSGNR', label: '消息号', isKey: true },
+        { name: 'SPRSL', label: '语言' },
+        { name: 'TEXT', label: '消息文本' },
+      ],
+      rows: t100Matches.map((m) => ({ ARBGB: m.arbgb, MSGNR: m.msgnr, SPRSL: m.language ?? '', TEXT: m.text })),
+    });
+  }
+
+  // ── Track 2: ADT Where-Used + Source Throw-Line Extraction ───────────────
+  const t2Start = Date.now();
+  const referencedTables = new Set<string>();
+  if (resolvedArbgb) {
+    try {
+      const impact = await getObjectImpact(ctx, {
+        serverName,
+        objectType: 'MSAG',
+        objectName: resolvedArbgb,
+      });
+      // Prioritize Z*/Y* custom objects first
+      const refs = [...(impact.references ?? [])].sort((a, b) => {
+        const za = /^(Z|Y)/i.test(a.objectName) ? 0 : 1;
+        const zb = /^(Z|Y)/i.test(b.objectName) ? 0 : 1;
+        return za - zb;
+      });
+
+      for (const ref of refs.slice(0, 3)) {
+        try {
+          const srcRes = await readSapObjectSource(ctx, {
+            serverName,
+            objectType: ref.objectType || 'PROG',
+            objectName: ref.objectName,
+            ...(ref.objectUrl ? { objectUrl: ref.objectUrl } : {}),
+          });
+          const throwCtx = extractThrowContextFromAbapSource(
+            srcRes.sourceText,
+            resolvedArbgb,
+            resolvedMsgnr,
+          );
+          if (throwCtx) {
+            for (const t of throwCtx.referencedTables) referencedTables.add(t);
+            codeHits.push({
+              objectName: ref.objectName,
+              objectType: ref.objectType || 'PROG',
+              ...(ref.objectUrl ? { uri: ref.objectUrl } : {}),
+              highlightLine: throwCtx.highlightLine,
+              startLine: throwCtx.startLine,
+              snippet: throwCtx.snippet,
+              ...(throwCtx.conditionSummary ? { conditionSummary: throwCtx.conditionSummary } : {}),
+              referencedTables: throwCtx.referencedTables,
+            });
+          }
+        } catch {
+          // Ignore single source read failures
+        }
+      }
+      stepsLog.push({
+        step: 'ABAP 源码定位',
+        status: codeHits.length > 0 ? 'ok' : refs.length > 0 ? 'warn' : 'empty',
+        summary:
+          codeHits.length > 0
+            ? `精准定位 ${codeHits.length} 处抛错源码`
+            : refs.length > 0
+              ? `找到 ${refs.length} 个引用对象`
+              : '未命中自定义抛错源码',
+        durationMs: Date.now() - t2Start,
+      });
+    } catch {
+      stepsLog.push({
+        step: 'ABAP 源码定位',
+        status: 'empty',
+        summary: '消息类引用查询未返回对象',
+        durationMs: Date.now() - t2Start,
+      });
+    }
+  } else {
+    stepsLog.push({
+      step: 'ABAP 源码定位',
+      status: 'empty',
+      summary: '缺少消息类，跳过代码引用定位',
+      durationMs: Date.now() - t2Start,
+    });
+  }
+
+  // ── Track 3: Live Database Verification (Periods + Referenced Tables + Doc) ──
+  const t3Start = Date.now();
+  const fullContextText = `${messageInput} ${t100Matches.map((m) => m.text).join(' ')}`;
+  const isPeriodError =
+    (resolvedArbgb === 'M7' && (resolvedMsgnr === '053' || resolvedMsgnr === '021')) ||
+    (resolvedArbgb === 'F5' && (resolvedMsgnr === '201' || resolvedMsgnr === '286')) ||
+    /期间|账期|period|记账期间|过账期间/i.test(fullContextText);
+
+  let periodFinding: string | null = null;
+  if (isPeriodError) {
+    try {
+      const bukrsFilter = companyCode ? ` WHERE bukrs = '${companyCode.replace(/'/g, "''")}'` : '';
+      const [marvRes, t001bRes] = await Promise.all([
+        runSqlRows(ctx, serverName, `SELECT bukrs, lfgja, lfmon, vmgja, vmmon FROM marv${bukrsFilter}`, 10).catch(() => ({ columns: [], rows: [] })),
+        runSqlRows(ctx, serverName, `SELECT bukrs, mkoar, frpe1, frye1, tope1, toye1 FROM t001b${bukrsFilter}`, 15).catch(() => ({ columns: [], rows: [] })),
+      ]);
+      if (marvRes.rows.length > 0) {
+        const m0 = marvRes.rows[0];
+        const mmPeriod = `${m0.LFGJA}/${String(m0.LFMON ?? '').padStart(2, '0')}`;
+        periodFinding = `公司 ${m0.BUKRS} 当前 MM 物料账期为 ${mmPeriod}（上一期 ${m0.VMGJA}/${String(m0.VMMON ?? '').padStart(2, '0')}）`;
+        evidences.push({
+          id: 'ev-marv',
+          kind: 'period',
+          status: 'err',
+          title: `MM 物料账期 (MARV) · 当前 ${mmPeriod}`,
+          detail: periodFinding,
+          tableName: 'MARV',
+          whereHint: companyCode ? `bukrs = '${companyCode}'` : undefined,
+          columns: [
+            { name: 'BUKRS', label: '公司代码', isKey: true },
+            { name: 'LFGJA', label: '当前年度' },
+            { name: 'LFMON', label: '当前期间' },
+            { name: 'VMGJA', label: '上期年度' },
+            { name: 'VMMON', label: '上期期间' },
+          ],
+          rows: marvRes.rows,
+        });
+      }
+      if (t001bRes.rows.length > 0) {
+        evidences.push({
+          id: 'ev-t001b',
+          kind: 'period',
+          status: 'info',
+          title: `FI 财务账期 (T001B) · ${t001bRes.rows.length} 条科目组配置`,
+          detail: '核对 FI 过账期间范围（+ 表示全部科目类型）',
+          tableName: 'T001B',
+          whereHint: companyCode ? `bukrs = '${companyCode}'` : undefined,
+          columns: [
+            { name: 'BUKRS', label: '公司代码', isKey: true },
+            { name: 'MKOAR', label: '科目类型', isKey: true },
+            { name: 'FRYE1', label: '起始年' },
+            { name: 'FRPE1', label: '起始期' },
+            { name: 'TOYE1', label: '截止年' },
+            { name: 'TOPE1', label: '截止期' },
+          ],
+          rows: t001bRes.rows.slice(0, 8),
+        });
+      }
+    } catch {
+      // Ignore period lookup failure
+    }
+  }
+
+  // Inspect tables referenced right before the MESSAGE throw (up to 2 tables)
+  const refTableList = Array.from(referencedTables)
+    .filter((t) => SAFE_TABLE_NAME_RE.test(t) && t !== 'T100')
+    .slice(0, 2);
+  let missingConfigTable: string | undefined;
+
+  for (const tbl of refTableList) {
+    try {
+      const schema = await getSapTableSchema(ctx, { serverName, tableName: tbl }).catch(() => null);
+      const fieldSet = new Set((schema?.fields ?? []).map((f) => f.fieldName.toUpperCase()));
+      const conds: string[] = [];
+      if (plant && fieldSet.has('WERKS')) conds.push(`werks = '${plant.replace(/'/g, "''")}'`);
+      if (companyCode && fieldSet.has('BUKRS')) conds.push(`bukrs = '${companyCode.replace(/'/g, "''")}'`);
+      if (docNumber) {
+        if (fieldSet.has('EBELN')) conds.push(`ebeln = '${padSapAlphaValue(docNumber, { fieldName: 'EBELN' })}'`);
+        else if (fieldSet.has('MATNR')) conds.push(`matnr = '${padSapAlphaValue(docNumber, { fieldName: 'MATNR' })}'`);
+        else if (fieldSet.has('LIFNR')) conds.push(`lifnr = '${padSapAlphaValue(docNumber, { fieldName: 'LIFNR' })}'`);
+      }
+      const wherePart = conds.length > 0 ? conds.join(' AND ') : '';
+      const sql = `SELECT * FROM ${tbl}${wherePart ? ` WHERE ${wherePart}` : ''}`;
+      const res = await runSqlRows(ctx, serverName, sql, 8);
+      if (res.rows.length === 0 && !missingConfigTable) missingConfigTable = tbl;
+      evidences.push({
+        id: `ev-tab-${tbl}`,
+        kind: 'table',
+        status: res.rows.length === 0 ? 'err' : 'info',
+        title: `关联表 ${tbl}${schema?.description ? ` (${schema.description})` : ''} · ${res.rows.length} 条`,
+        detail:
+          res.rows.length === 0
+            ? `按条件 ${wherePart || '(全表)'} 未查到匹配记录，疑似缺失配置或主数据`
+            : `源码抛错前读取了该表，已列出前 ${res.rows.length} 条实库记录`,
+        tableName: tbl,
+        whereHint: wherePart || undefined,
+        columns: res.columns.slice(0, 8),
+        rows: res.rows.slice(0, 8),
+      });
+    } catch {
+      // Ignore unauthorized or view tables
+    }
+  }
+
+  stepsLog.push({
+    step: '实库核查',
+    status: evidences.some((e) => e.kind === 'table' || e.kind === 'period') ? 'ok' : 'empty',
+    summary: `已核验 ${evidences.filter((e) => e.kind === 'table' || e.kind === 'period').length} 项数据证据`,
+    durationMs: Date.now() - t3Start,
+  });
+
+  // ── Track 4: ST22 Dump & SM37 Failed Job Correlation ─────────────────────
+  const t4Start = Date.now();
+  try {
+    const [dumpsRes, jobsRes] = await Promise.all([
+      listSapDumps(ctx, { serverName, limit: 8 }).catch(() => []),
+      listSapJobs(ctx, { serverName, status: 'A', maxResults: 6 }).catch(() => []),
+    ]);
+    const hitPrograms = new Set(codeHits.map((c) => c.objectName.toUpperCase()));
+    const relatedDumps = dumpsRes.filter((d) => {
+      const prog = String(d.program ?? '').toUpperCase();
+      return (prog && hitPrograms.has(prog)) || (resolvedArbgb && prog.includes(resolvedArbgb));
+    });
+    if (relatedDumps.length > 0) {
+      evidences.push({
+        id: 'ev-st22',
+        kind: 'dump',
+        status: 'err',
+        title: `关联 ST22 Dump (${relatedDumps.length} 条)`,
+        detail: `${relatedDumps[0].exceptionType || 'Runtime Error'} · 程序 ${relatedDumps[0].program || '-'}`,
+        columns: [
+          { name: 'DATE', label: '日期' },
+          { name: 'TIME', label: '时间' },
+          { name: 'ERROR', label: '运行时错误' },
+          { name: 'PROGRAM', label: '程序' },
+          { name: 'USER', label: '用户' },
+        ],
+        rows: relatedDumps.slice(0, 5).map((d) => ({
+          DATE: d.date ?? '',
+          TIME: d.time ?? '',
+          ERROR: d.exceptionType ?? '',
+          PROGRAM: d.program ?? '',
+          USER: d.user ?? '',
+        })),
+      });
+    }
+    if (jobsRes.length > 0) {
+      const relatedJobs = jobsRes.filter((j) => {
+        const hay = `${j.name} ${j.steps.map((s) => s.program ?? '').join(' ')}`.toUpperCase();
+        return (
+          (resolvedArbgb && hay.includes(resolvedArbgb)) ||
+          (isPeriodError && /MMPV|PERIOD|CLOSE|FI|MM/i.test(hay))
+        );
+      });
+      if (relatedJobs.length > 0) {
+        evidences.push({
+          id: 'ev-sm37',
+          kind: 'job',
+          status: 'warn',
+          title: `异常取消的后台作业 SM37 (${relatedJobs.length} 条)`,
+          detail: `作业 ${relatedJobs[0].name} 状态为已取消 (A)`,
+          columns: [
+            { name: 'JOBNAME', label: '作业名' },
+            { name: 'STATUS', label: '状态' },
+            { name: 'USER', label: '执行用户' },
+            { name: 'START', label: '开始时间' },
+          ],
+          rows: relatedJobs.slice(0, 5).map((j) => ({
+            JOBNAME: j.name,
+            STATUS: j.statusText || j.status,
+            USER: j.user ?? '',
+            START: j.started ?? '',
+          })),
+        });
+      }
+    }
+    stepsLog.push({
+      step: 'Dump / 作业',
+      status: evidences.some((e) => e.kind === 'dump' || e.kind === 'job') ? 'warn' : 'ok',
+      summary: evidences.some((e) => e.kind === 'dump' || e.kind === 'job')
+        ? '发现关联异常作业或 Dump'
+        : '无关联 ST22 崩溃',
+      durationMs: Date.now() - t4Start,
+    });
+  } catch {
+    stepsLog.push({
+      step: 'Dump / 作业',
+      status: 'empty',
+      summary: '运行日志检查跳过',
+      durationMs: Date.now() - t4Start,
+    });
+  }
+
+  // ── Synthesize Final Verdict ─────────────────────────────────────────────
+  const primaryCode = codeHits[0];
+  const primaryT100 = t100Matches[0];
+  let verdict: SapErrorDetectiveVerdict;
+
+  if (periodFinding) {
+    verdict = {
+      severity: 'err',
+      confidence: 'high',
+      headline: `过账期间拦截：${periodFinding}`,
+      rootCause: primaryT100
+        ? `命中消息 ${primaryT100.arbgb} ${primaryT100.msgnr}（${primaryT100.text}）。经核查 MARV/T001B，当前过账日期落在已关闭或未推进的期间内。`
+        : `经实库核查 MARV/T001B，当前公司代码账期未覆盖过账日期。`,
+      suggestedFix: '请在 MM 端执行 MMPV 推进物料账期，或在 FI 端执行 OB52 确认对应科目类型期间范围。',
+      actionTable: 'MARV',
+      actionWhere: companyCode ? `bukrs = '${companyCode}'` : undefined,
+    };
+  } else if (primaryCode && missingConfigTable) {
+    verdict = {
+      severity: 'err',
+      confidence: 'high',
+      headline: `代码校验拦截：${primaryCode.objectName} 第 ${primaryCode.highlightLine} 行读取 ${missingConfigTable} 未命中`,
+      rootCause: `抛错位于 ${primaryCode.objectName}（第 ${primaryCode.highlightLine} 行，条件 ${primaryCode.conditionSummary || '校验失败'}）。实库核查表 ${missingConfigTable} 无匹配记录。`,
+      suggestedFix: `检查并在 SM30 / 主数据视图补录 ${missingConfigTable} 对应记录，然后重新提交单据。`,
+      actionTable: missingConfigTable,
+      ...(docNumber ? { actionDocType: 'PO' as SapDocPanoramaType, actionDocNumber: docNumber } : {}),
+    };
+  } else if (primaryCode) {
+    verdict = {
+      severity: 'warn',
+      confidence: 'high',
+      headline: `已定位抛错源码：${primaryCode.objectName} 第 ${primaryCode.highlightLine} 行`,
+      rootCause: `消息 ${resolvedArbgb ?? ''} ${resolvedMsgnr ?? ''} 由 ${primaryCode.objectName} 触发${primaryCode.conditionSummary ? `（前置判断：${primaryCode.conditionSummary}）` : ''}。`,
+      suggestedFix:
+        primaryCode.referencedTables && primaryCode.referencedTables.length > 0
+          ? `核对前置查询表 ${primaryCode.referencedTables.join(' / ')} 的条件值，或点击下方复制 AI 深度分析指令进一步排查。`
+          : '查看左侧高亮源码上下文核对业务校验条件，或复制 AI 深度分析指令定位根因。',
+      ...(primaryCode.referencedTables?.[0] ? { actionTable: primaryCode.referencedTables[0] } : {}),
+      ...(docNumber ? { actionDocType: 'PO' as SapDocPanoramaType, actionDocNumber: docNumber } : {}),
+    };
+  } else if (primaryT100) {
+    verdict = {
+      severity: 'warn',
+      confidence: 'medium',
+      headline: `命中消息 ${primaryT100.arbgb} ${primaryT100.msgnr}：${primaryT100.text}`,
+      rootCause: `已在 T100 查到完整消息文本，未命中 Z*/Y* 自定义抛错程序（可能为 SAP 标准校验触发）。`,
+      suggestedFix: '结合单号进入「单据全景」核对状态冻结/主数据缺口，或复制 AI 深度排查指令分析标准报错原因。',
+      actionTable: 'T100',
+      actionWhere: `arbgb = '${primaryT100.arbgb}' AND msgnr = '${primaryT100.msgnr}'`,
+      ...(docNumber ? { actionDocType: 'PO' as SapDocPanoramaType, actionDocNumber: docNumber } : {}),
+    };
+  } else {
+    verdict = {
+      severity: 'warn',
+      confidence: 'low',
+      headline: `暂未自动定位「${messageInput}」的直接抛错点`,
+      rootCause: '未在 T100 匹配到精确消息定义，建议补充完整消息类+消息号（如 ZMM 012 或 M7 053）以及单号/公司代码重试。',
+      suggestedFix: '可尝试在「数据查询 -> 反向搜表」探测单号落表，或复制 AI 深度分析指令结合完整报错排查。',
+    };
+  }
+
+  return {
+    serverName,
+    input: {
+      messageInput,
+      ...(docNumber ? { docNumber } : {}),
+      ...(companyCode ? { companyCode } : {}),
+      ...(plant ? { plant } : {}),
+    },
+    parsedMessage: {
+      ...(resolvedArbgb ? { arbgb: resolvedArbgb } : {}),
+      ...(resolvedMsgnr ? { msgnr: resolvedMsgnr } : {}),
+      ...(parsed.keyword ? { keyword: parsed.keyword } : {}),
+    },
+    verdict,
+    t100Matches,
+    codeHits,
+    evidences,
+    stepsLog,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Fetches live SAP picklist metadata for the 异常诊断 workbench in parallel:
+ * T001 company codes, T001W plants, recent ST22 dumps, recent cancelled SM37 jobs,
+ * and custom Z* T100 messages so users can select rather than type.
+ */
+export async function getSapDiagContextOptions(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string },
+): Promise<SapDiagContextOptions> {
+  const serverName = query.serverName.trim();
+  const [t001Res, t001wRes, dumpsRes, jobsRes, zMsgZhRes] = await Promise.all([
+    runSqlRows(ctx, serverName, 'SELECT bukrs, butxt FROM t001', 80).catch(() => ({ columns: [], rows: [] })),
+    runSqlRows(ctx, serverName, 'SELECT werks, name1 FROM t001w', 120).catch(() => ({ columns: [], rows: [] })),
+    listSapDumps(ctx, { serverName, limit: 8 }).catch(() => []),
+    listSapJobs(ctx, { serverName, status: 'A', maxResults: 8 }).catch(() => []),
+    runSqlRows(
+      ctx,
+      serverName,
+      "SELECT arbgb, msgnr, text FROM t100 WHERE sprsl = '1' AND arbgb LIKE 'Z%'",
+      40,
+    ).catch(() => ({ columns: [], rows: [] })),
+  ]);
+
+  let zMsgRows = zMsgZhRes.rows;
+  if (zMsgRows.length === 0) {
+    const zMsgEn = await runSqlRows(
+      ctx,
+      serverName,
+      "SELECT arbgb, msgnr, text FROM t100 WHERE sprsl = 'E' AND arbgb LIKE 'Z%'",
+      40,
+    ).catch(() => ({ columns: [], rows: [] }));
+    zMsgRows = zMsgEn.rows;
+  }
+
+  const companies = t001Res.rows
+    .map((r) => ({
+      code: String(r.BUKRS ?? '').trim(),
+      name: String(r.BUTXT ?? '').trim(),
+    }))
+    .filter((c) => c.code);
+
+  const plants = t001wRes.rows
+    .map((r) => ({
+      code: String(r.WERKS ?? '').trim(),
+      name: String(r.NAME1 ?? '').trim(),
+    }))
+    .filter((p) => p.code);
+
+  const recentDumps = dumpsRes.slice(0, 8).map((d) => ({
+    id: d.dumpId,
+    error: d.exceptionType || d.summary || 'Runtime Error',
+    ...(d.program ? { program: d.program } : {}),
+    ...(d.user ? { user: d.user } : {}),
+    ...(d.date ? { date: d.date } : {}),
+    ...(d.time ? { time: d.time } : {}),
+  }));
+
+  const recentFailedJobs = jobsRes.slice(0, 8).map((j) => ({
+    name: j.name,
+    count: j.count,
+    ...(j.steps?.[0]?.program ? { program: j.steps[0].program } : {}),
+    ...(j.user ? { user: j.user } : {}),
+    ...(j.started ? { started: j.started } : {}),
+  }));
+
+  const seenMsg = new Set<string>();
+  const customMessages: Array<{ arbgb: string; msgnr: string; text: string }> = [];
+  for (const r of zMsgRows) {
+    const arbgb = String(r.ARBGB ?? '').trim().toUpperCase();
+    const msgnr = String(r.MSGNR ?? '').trim();
+    const text = String(r.TEXT ?? '').trim();
+    if (!arbgb || !msgnr) continue;
+    const key = `${arbgb}:${msgnr}`;
+    if (seenMsg.has(key)) continue;
+    seenMsg.add(key);
+    customMessages.push({ arbgb, msgnr, text });
+  }
+
+  return {
+    serverName,
+    companies,
+    plants,
+    recentDumps,
+    recentFailedJobs,
+    customMessages,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+function cleanSapTextValue(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/^[\s\u3000]+|[\s\u3000]+$/g, '')
+    .trim();
+}
+
+function isSapDictionaryRefMarker(raw: string): boolean {
+  const trimmed = raw.trim();
+  return /^D\s*\.?$/.test(trimmed) || /^D\s{4,}/.test(raw);
+}
+
+function parseProgramTextPoolPayload(rawText: string): {
+  language?: string;
+  selections: Record<string, string>;
+  symbols: Record<string, string>;
+  headings: Record<string, string>;
+  dictRefKeys: string[];
+} {
+  const selections: Record<string, string> = {};
+  const symbols: Record<string, string> = {};
+  const headings: Record<string, string> = {};
+  const dictRefKeys: string[] = [];
+  let language: string | undefined;
+
+  const parsed = parseJsonFlexible(rawText);
+  if (!parsed || typeof parsed !== 'object') {
+    return { selections, symbols, headings, dictRefKeys };
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (typeof rec.language === 'string' && rec.language.trim()) {
+    language = rec.language.trim();
+  }
+
+  // Format A (vsp hyperfocused i18n texts_get): { count, language, entries: [{ id: 'I'|'S'|'H'|'R', key, text }] }
+  if (Array.isArray(rec.entries)) {
+    for (const item of rec.entries) {
+      if (!item || typeof item !== 'object') continue;
+      const e = item as Record<string, unknown>;
+      const id = String(e.id ?? '').trim().toUpperCase();
+      const key = String(e.key ?? '').trim().toUpperCase();
+      const rawVal = String(e.text ?? '');
+      const val = cleanSapTextValue(rawVal);
+      if (!key) continue;
+      if (id === 'S') {
+        if (!val || isSapDictionaryRefMarker(rawVal)) {
+          dictRefKeys.push(key);
+        } else {
+          selections[key] = val;
+        }
+      } else if (id === 'I') {
+        if (val) symbols[key] = val;
+      } else if (id === 'H' || id === 'R' || id === 'T') {
+        if (val) headings[key] = val;
+      }
+    }
+  }
+
+  // Format B (structured map): { selections: {}, symbols: {}, headings: {} }
+  const mergeMap = (src: unknown, dest: Record<string, string>, checkDictRef = false) => {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) return;
+    for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+      const up = k.trim().toUpperCase();
+      const rawVal = String(v ?? '');
+      const val = cleanSapTextValue(rawVal);
+      if (!up) continue;
+      if (checkDictRef && (!val || isSapDictionaryRefMarker(rawVal))) {
+        dictRefKeys.push(up);
+      } else if (val && !dest[up]) {
+        dest[up] = val;
+      }
+    }
+  };
+  mergeMap(rec.selections, selections, true);
+  mergeMap(rec.symbols, symbols, false);
+  mergeMap(rec.headings, headings, false);
+
+  return { language, selections, symbols, headings, dictRefKeys };
+}
+
+/**
+ * Reads an ABAP program's real SAP Text Pool (SE38 Selection Texts + Text Symbols) via MCP `i18n/texts_get`
+ * (with automatic master-program resolution via D010INC / include suffix stripping for *_SEL includes),
+ * plus optional DDIC field label lookup (DD03L + DD04T) for dictionary-referenced parameters.
+ */
+export async function getSapProgramTexts(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: {
+    serverName: string;
+    programName: string;
+    masterProgram?: string;
+    fieldRefs?: string[];
+  },
+): Promise<SapProgramTextPool> {
+  const serverName = query.serverName.trim();
+  const reqProg = query.programName.trim().toUpperCase();
+  const explicitMaster = query.masterProgram?.trim().toUpperCase();
+
+  const tryFetchTextPool = async (prog: string) => {
+    const clean = prog.trim().toUpperCase();
+    if (!clean) return null;
+    if (hasMcpTool(ctx, `mcp__${serverName}__SAP`)) {
+      const r = await invokeReadToolResult(ctx, serverName, 'SAP', {
+        action: 'i18n',
+        params: { op: 'texts_get', program_name: clean },
+      }).catch(() => null);
+      if (r?.output && !detectToolOutputError(undefined, r.output)) {
+        const parsed = parseProgramTextPoolPayload(r.output);
+        if (
+          Object.keys(parsed.selections).length > 0 ||
+          Object.keys(parsed.symbols).length > 0 ||
+          Object.keys(parsed.headings).length > 0
+        ) {
+          return { prog: clean, ...parsed };
+        }
+      }
+    }
+    if (hasMcpTool(ctx, `mcp__${serverName}__GetTextElements`)) {
+      const r = await invokeReadToolResult(ctx, serverName, 'GetTextElements', {
+        program_name: clean,
+      }).catch(() => null);
+      if (r?.output && !detectToolOutputError(undefined, r.output)) {
+        const parsed = parseProgramTextPoolPayload(r.output);
+        if (
+          Object.keys(parsed.selections).length > 0 ||
+          Object.keys(parsed.symbols).length > 0 ||
+          Object.keys(parsed.headings).length > 0
+        ) {
+          return { prog: clean, ...parsed };
+        }
+      }
+    }
+    return null;
+  };
+
+  // Build ordered candidate programs (master program first when viewing *_SEL include!)
+  const candidates: string[] = [];
+  const pushCand = (name?: string) => {
+    const c = name?.trim().toUpperCase();
+    if (c && !candidates.includes(c)) candidates.push(c);
+  };
+  pushCand(explicitMaster);
+  pushCand(reqProg);
+
+  const stripped = reqProg.replace(/(?:_SEL|_S0\d|_SCR|_TOP|_F0\d|_FRM|_O0\d|_I0\d)$/i, '');
+  if (stripped && stripped !== reqProg) pushCand(stripped);
+
+  let hit = null;
+  for (const cand of candidates) {
+    hit = await tryFetchTextPool(cand);
+    if (hit) break;
+  }
+
+  // If still empty and looks like an include, query SAP D010INC include -> master program index
+  if (!hit && reqProg) {
+    try {
+      const safeInc = reqProg.replace(/'/g, "''");
+      const incRows = await runSqlRows(
+        ctx,
+        serverName,
+        `SELECT master FROM d010inc WHERE include = '${safeInc}'`,
+        5,
+      );
+      for (const r of incRows.rows) {
+        const master = String(r.MASTER ?? '').trim().toUpperCase();
+        if (master && !candidates.includes(master)) {
+          hit = await tryFetchTextPool(master);
+          if (hit) break;
+        }
+      }
+    } catch {
+      // ignore D010INC authorization errors
+    }
+  }
+
+  // Optional DDIC fallback labels for referenced TABLE-FIELD pairs (e.g. MARA-MATNR, MARC-WERKS)
+  const ddicLabels: Record<string, string> = {};
+  const rawRefs = (query.fieldRefs ?? [])
+    .map((r) => r.trim().toUpperCase())
+    .filter((r) => /^[A-Z0-9_\/]+-[A-Z0-9_\/]+$/.test(r))
+    .slice(0, 30);
+
+  if (rawRefs.length > 0) {
+    const byTable = new Map<string, Set<string>>();
+    for (const ref of rawRefs) {
+      const [tbl, fld] = ref.split('-');
+      if (!SAFE_TABLE_NAME_RE.test(tbl) || !SAFE_TABLE_NAME_RE.test(fld)) continue;
+      if (!byTable.has(tbl)) byTable.set(tbl, new Set());
+      byTable.get(tbl)!.add(fld);
+    }
+    const tableQueries = [...byTable.entries()].slice(0, 8);
+    await Promise.all(
+      tableQueries.map(async ([tbl, fldSet]) => {
+        const fldIn = [...fldSet].map((f) => `'${f.replace(/'/g, "''")}'`).join(', ');
+        const sql = `SELECT a~fieldname, b~scrtext_m, b~scrtext_l, b~ddtext FROM dd03l AS a INNER JOIN dd04t AS b ON a~rollname = b~rollname WHERE a~tabname = '${tbl}' AND a~as4local = 'A' AND a~fieldname IN (${fldIn}) AND b~ddlanguage IN ('1', 'E') AND b~as4local = 'A'`;
+        const res = await runSqlRows(ctx, serverName, sql, 40).catch(() => ({ columns: [], rows: [] }));
+        for (const r of res.rows) {
+          const fn = String(r.FIELDNAME ?? '').trim().toUpperCase();
+          const txt = cleanSapTextValue(r.SCRTEXT_M || r.SCRTEXT_L || r.DDTEXT || '');
+          const key = `${tbl}-${fn}`;
+          if (fn && txt && (!ddicLabels[key] || /[\u4e00-\u9fff]/.test(txt))) {
+            ddicLabels[key] = txt;
+          }
+        }
+      }),
+    );
+  }
+
+  return {
+    serverName,
+    programName: reqProg,
+    ...(hit && hit.prog !== reqProg ? { resolvedFrom: hit.prog } : {}),
+    ...(hit?.language ? { language: hit.language } : {}),
+    selections: hit?.selections ?? {},
+    symbols: hit?.symbols ?? {},
+    headings: hit?.headings ?? {},
+    ...(Object.keys(ddicLabels).length > 0 ? { ddicLabels } : {}),
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Loads live SAP master-data picklists for the business-friendly 造数沙盒 form:
+ * T001 companies, T001W plants, T024E purch orgs, T024 purch groups, T001L storage locs,
+ * LFA1 sample vendors, MARA+MAKT sample materials, and recent EKKO POs for 1-click cloning.
+ */
+export async function getSapSandboxOptions(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string },
+): Promise<SapSandboxMasterOptions> {
+  const serverName = query.serverName.trim();
+  const empty = { columns: [], rows: [] as Array<Record<string, unknown>> };
+
+  const [t001, t001w, t024e, t024, t001l, lfa1, mara, ekko] = await Promise.all([
+    runSqlRows(ctx, serverName, 'SELECT bukrs, butxt FROM t001', 60).catch(() => empty),
+    runSqlRows(ctx, serverName, 'SELECT werks, name1 FROM t001w', 80).catch(() => empty),
+    runSqlRows(ctx, serverName, 'SELECT ekorg, ekotx FROM t024e', 60).catch(() => empty),
+    runSqlRows(ctx, serverName, 'SELECT ekgrp, eknam FROM t024', 80).catch(() => empty),
+    runSqlRows(ctx, serverName, 'SELECT werks, lgort, lgobe FROM t001l', 120).catch(() => empty),
+    runSqlRows(ctx, serverName, "SELECT lifnr, name1 FROM lfa1 WHERE loevm = ''", 40).catch(() => empty),
+    runSqlRows(
+      ctx,
+      serverName,
+      "SELECT a~matnr, a~meins, a~matkl, a~mtart, b~maktx FROM mara AS a LEFT OUTER JOIN makt AS b ON a~matnr = b~matnr AND b~spras = '1' WHERE a~lvorm = ''",
+      40,
+    ).catch(() => empty),
+    runSqlRows(
+      ctx,
+      serverName,
+      "SELECT ebeln, bukrs, lifnr, bsart FROM ekko WHERE loekz = '' ORDER BY aedat DESCENDING",
+      15,
+    ).catch(() => empty),
+  ]);
+
+  const stripLeadingZeros = (v: unknown) => {
+    const s = String(v ?? '').trim();
+    return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s;
+  };
+
+  return {
+    serverName,
+    companies: t001.rows
+      .map((r) => ({ code: String(r.BUKRS ?? '').trim(), name: String(r.BUTXT ?? '').trim() }))
+      .filter((x) => x.code),
+    plants: t001w.rows
+      .map((r) => ({ code: String(r.WERKS ?? '').trim(), name: String(r.NAME1 ?? '').trim() }))
+      .filter((x) => x.code),
+    purchOrgs: t024e.rows
+      .map((r) => ({ code: String(r.EKORG ?? '').trim(), name: String(r.EKOTX ?? '').trim() }))
+      .filter((x) => x.code),
+    purchGroups: t024.rows
+      .map((r) => ({ code: String(r.EKGRP ?? '').trim(), name: String(r.EKNAM ?? '').trim() }))
+      .filter((x) => x.code),
+    storageLocs: t001l.rows
+      .map((r) => ({
+        plant: String(r.WERKS ?? '').trim(),
+        code: String(r.LGORT ?? '').trim(),
+        name: String(r.LGOBE ?? '').trim(),
+      }))
+      .filter((x) => x.plant && x.code),
+    vendors: lfa1.rows
+      .map((r) => ({ code: stripLeadingZeros(r.LIFNR), name: String(r.NAME1 ?? '').trim() }))
+      .filter((x) => x.code),
+    materials: mara.rows
+      .map((r) => ({
+        code: stripLeadingZeros(r.MATNR),
+        name: String(r.MAKTX ?? '').trim(),
+        unit: String(r.MEINS ?? '').trim(),
+        matGroup: String(r.MATKL ?? '').trim(),
+        matType: String(r.MTART ?? '').trim(),
+      }))
+      .filter((x) => x.code),
+    recentPos: ekko.rows
+      .map((r) => ({
+        docNumber: String(r.EBELN ?? '').trim(),
+        compCode: String(r.BUKRS ?? '').trim(),
+        vendor: stripLeadingZeros(r.LIFNR),
+        docType: String(r.BSART ?? '').trim(),
+      }))
+      .filter((x) => x.docNumber),
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Clones an existing valid SAP PO / Material / PR directly into clean form header + items
+ * so business users can create test data by tweaking 1~2 fields instead of filling 15 codes from scratch.
+ */
+export async function cloneSapDocForSandbox(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string; kind: 'PO' | 'MAT' | 'PR'; docNumber: string },
+): Promise<SapSandboxCloneResult> {
+  const serverName = query.serverName.trim();
+  const kind = query.kind;
+  const rawDoc = query.docNumber.trim().toUpperCase();
+  if (!rawDoc) throw new Error('请输入要参照的源单号或物料号');
+
+  const stripZeros = (v: unknown) => {
+    const s = String(v ?? '').trim();
+    return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s;
+  };
+
+  if (kind === 'PO') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'EBELN' }).replace(/'/g, "''");
+    const [headRes, itemRes] = await Promise.all([
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT ebeln, bukrs, bsart, lifnr, ekorg, ekgrp, waers FROM ekko WHERE ebeln = '${padded}'`,
+        1,
+      ),
+      runSqlRows(
+        ctx,
+        serverName,
+        `SELECT ebelp, matnr, werks, lgort, menge, meins, netpr FROM ekpo WHERE ebeln = '${padded}' AND loekz = ''`,
+        20,
+      ),
+    ]);
+    const h = headRes.rows[0];
+    if (!h) throw new Error(`未在系统 ${serverName} 找到采购订单 ${rawDoc}`);
+    return {
+      serverName,
+      kind,
+      docNumber: rawDoc,
+      header: {
+        compCode: String(h.BUKRS ?? '').trim(),
+        docType: String(h.BSART ?? '').trim() || 'NB',
+        vendor: stripZeros(h.LIFNR),
+        purchOrg: String(h.EKORG ?? '').trim(),
+        purGroup: String(h.EKGRP ?? '').trim(),
+        currency: String(h.WAERS ?? '').trim() || 'CNY',
+        refPo: String(h.EBELN ?? rawDoc).trim(),
+      },
+      items: itemRes.rows.map((r) => ({
+        itemNo: String(r.EBELP ?? '').trim(),
+        material: stripZeros(r.MATNR),
+        plant: String(r.WERKS ?? '').trim(),
+        stgeLoc: String(r.LGORT ?? '').trim(),
+        quantity: String(r.MENGE ?? '1').trim(),
+        unit: String(r.MEINS ?? '').trim(),
+        netPrice: String(r.NETPR ?? '').trim(),
+      })),
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  if (kind === 'PR') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'BANFN' }).replace(/'/g, "''");
+    const res = await runSqlRows(
+      ctx,
+      serverName,
+      `SELECT banfn, bnfpo, bsart, matnr, werks, ekgrp, menge, meins, lfdat, preis FROM eban WHERE banfn = '${padded}' AND loekz = ''`,
+      20,
+    );
+    if (res.rows.length === 0) throw new Error(`未在系统 ${serverName} 找到采购申请 ${rawDoc}`);
+    const first = res.rows[0];
+    return {
+      serverName,
+      kind,
+      docNumber: rawDoc,
+      header: {
+        docType: String(first.BSART ?? '').trim() || 'NB',
+      },
+      items: res.rows.map((r) => ({
+        itemNo: String(r.BNFPO ?? '').trim(),
+        material: stripZeros(r.MATNR),
+        plant: String(r.WERKS ?? '').trim(),
+        purGroup: String(r.EKGRP ?? '').trim(),
+        quantity: String(r.MENGE ?? '1').trim(),
+        unit: String(r.MEINS ?? '').trim(),
+        delivDate: String(r.LFDAT ?? '').trim(),
+        price: String(r.PREIS ?? '').trim(),
+      })),
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+
+  // kind === 'MAT'
+  const paddedMat = padSapAlphaValue(rawDoc, { fieldName: 'MATNR' }).replace(/'/g, "''");
+  const [maraRes, maktRes, marcRes, mardRes] = await Promise.all([
+    runSqlRows(ctx, serverName, `SELECT matnr, mbrsh, mtart, meins, matkl FROM mara WHERE matnr = '${paddedMat}'`, 1),
+    runSqlRows(ctx, serverName, `SELECT maktx FROM makt WHERE matnr = '${paddedMat}' AND spras IN ('1', 'E')`, 2).catch(
+      () => ({ columns: [], rows: [] }),
+    ),
+    runSqlRows(ctx, serverName, `SELECT werks, dismm, ekgrp FROM marc WHERE matnr = '${paddedMat}'`, 1).catch(() => ({
+      columns: [],
+      rows: [],
+    })),
+    runSqlRows(ctx, serverName, `SELECT werks, lgort FROM mard WHERE matnr = '${paddedMat}'`, 1).catch(() => ({
+      columns: [],
+      rows: [],
+    })),
+  ]);
+  const m = maraRes.rows[0];
+  if (!m) throw new Error(`未在系统 ${serverName} 找到物料 ${rawDoc}`);
+  const mc = marcRes.rows[0];
+  const md = mardRes.rows[0];
+  return {
+    serverName,
+    kind,
+    docNumber: rawDoc,
+    header: {
+      material: stripZeros(m.MATNR),
+      indSector: String(m.MBRSH ?? 'M').trim(),
+      matlType: String(m.MTART ?? 'ROH').trim(),
+      baseUom: String(m.MEINS ?? 'EA').trim(),
+      matlGroup: String(m.MATKL ?? '').trim(),
+      description: String(maktRes.rows[0]?.MAKTX ?? '').trim(),
+      plant: String(mc?.WERKS ?? md?.WERKS ?? '').trim(),
+      stgeLoc: String(md?.LGORT ?? '').trim(),
+      mrpType: String(mc?.DISMM ?? 'PD').trim(),
+      purGroup: String(mc?.EKGRP ?? '').trim(),
+    },
+    items: [],
     fetchedAt: new Date().toISOString(),
   };
 }

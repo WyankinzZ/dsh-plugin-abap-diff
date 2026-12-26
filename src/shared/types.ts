@@ -783,3 +783,131 @@ export interface SavedPanoramaFavorite {
   pinned?: boolean;
   updatedAt?: string;
 }
+
+export interface SapErrorMessageMatch {
+  arbgb: string;
+  msgnr: string;
+  text: string;
+  language?: string;
+}
+
+export interface SapErrorCodeHit {
+  objectName: string;
+  objectType: string;
+  uri?: string;
+  highlightLine?: number;
+  startLine?: number;
+  snippet?: string;
+  conditionSummary?: string;
+  referencedTables?: string[];
+}
+
+export interface SapErrorEvidenceItem {
+  id: string;
+  kind: 't100' | 'code' | 'table' | 'period' | 'dump' | 'job' | 'master';
+  status: 'err' | 'warn' | 'ok' | 'info';
+  title: string;
+  detail: string;
+  tableName?: string;
+  whereHint?: string;
+  columns?: SapTableColumnMeta[];
+  rows?: Array<Record<string, unknown>>;
+}
+
+export interface SapErrorDetectiveStep {
+  step: string;
+  status: 'ok' | 'warn' | 'empty';
+  summary: string;
+  durationMs: number;
+}
+
+export interface SapErrorDetectiveVerdict {
+  severity: 'err' | 'warn' | 'ok';
+  confidence: 'high' | 'medium' | 'low';
+  headline: string;
+  rootCause: string;
+  suggestedFix: string;
+  actionTable?: string;
+  actionWhere?: string;
+  actionDocType?: SapDocPanoramaType;
+  actionDocNumber?: string;
+}
+
+export interface SapErrorDetectiveResult {
+  serverName: string;
+  input: {
+    messageInput: string;
+    docNumber?: string;
+    companyCode?: string;
+    plant?: string;
+  };
+  parsedMessage?: {
+    arbgb?: string;
+    msgnr?: string;
+    keyword?: string;
+  };
+  verdict: SapErrorDetectiveVerdict;
+  t100Matches: SapErrorMessageMatch[];
+  codeHits: SapErrorCodeHit[];
+  evidences: SapErrorEvidenceItem[];
+  stepsLog: SapErrorDetectiveStep[];
+  fetchedAt: string;
+  isDemo?: boolean;
+}
+
+export interface SapDiagContextOptions {
+  serverName: string;
+  companies: Array<{ code: string; name: string }>;
+  plants: Array<{ code: string; name: string }>;
+  recentDumps: Array<{
+    id: string;
+    error: string;
+    program?: string;
+    user?: string;
+    date?: string;
+    time?: string;
+  }>;
+  recentFailedJobs: Array<{
+    name: string;
+    count: string;
+    program?: string;
+    user?: string;
+    started?: string;
+  }>;
+  customMessages: Array<{ arbgb: string; msgnr: string; text: string }>;
+  fetchedAt: string;
+}
+
+export interface SapProgramTextPool {
+  serverName: string;
+  programName: string;
+  resolvedFrom?: string;
+  language?: string;
+  selections: Record<string, string>;
+  symbols: Record<string, string>;
+  headings: Record<string, string>;
+  ddicLabels?: Record<string, string>;
+  fetchedAt: string;
+}
+
+export interface SapSandboxMasterOptions {
+  serverName: string;
+  companies: Array<{ code: string; name: string }>;
+  plants: Array<{ code: string; name: string }>;
+  purchOrgs: Array<{ code: string; name: string }>;
+  purchGroups: Array<{ code: string; name: string }>;
+  storageLocs: Array<{ plant: string; code: string; name: string }>;
+  vendors: Array<{ code: string; name: string }>;
+  materials: Array<{ code: string; name: string; unit?: string; matGroup?: string; matType?: string }>;
+  recentPos: Array<{ docNumber: string; compCode?: string; vendor?: string; docType?: string }>;
+  fetchedAt: string;
+}
+
+export interface SapSandboxCloneResult {
+  serverName: string;
+  kind: 'PO' | 'MAT' | 'PR';
+  docNumber: string;
+  header: Record<string, string>;
+  items: Array<Record<string, string>>;
+  fetchedAt: string;
+}

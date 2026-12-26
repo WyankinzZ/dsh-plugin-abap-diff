@@ -52,12 +52,52 @@ import {
   groupQueryColumnsByAlias,
 } from '../client/biz-er-layout.ts';
 import {
+  analyzeAbapDataModel,
+  analyzeAbapSelectionScreen,
+  applyProgramTextPoolToSelectionScreen,
+  generateDataModelMarkdown,
+  generateSelectionScreenMarkdown,
+} from '../shared/abap-declarative-analyzer.ts';
+import {
+  analyzeAbapLogicFlow,
+  buildAbapFlowAiSpecPrompt,
+  computeAbapFlowLayout,
+  computeAbapMacroLayout,
+  generateAbapFlowMermaid,
+  generateAbapFlowSvg,
+} from '../shared/abap-flow-analyzer.ts';
+import {
+  classifyIncludeRole,
+  deleteFlowFavorite,
+  isLogicInclude,
+  mergeAbapProgramBundle,
+  normalizeFlowSearchQuery,
+  rankFlowSearchHits,
+  upsertFlowFavorite,
+} from '../client/abap-flow-favorites.ts';
+import { ABAP_FLOW_DEMO_SAMPLES } from '../client/abap-flow-samples.ts';
+import {
+  compileGoodsMvtBapi,
+  compileMaterialSaveBapi,
+  compilePoCreateBapi,
+  extractCreatedDocFromResult,
+} from '../shared/sap-sandbox-compiler.ts';
+import {
+  extractThrowContextFromAbapSource,
+  parseSapErrorInput,
+} from '../shared/sap-error-detective-helpers.ts';
+import {
+  cloneSapDocForSandbox,
   compareSapTableData,
   describeSapFunction,
   executeSapFunction,
+  getSapDiagContextOptions,
   getSapDocumentPanorama,
+  getSapProgramTexts,
   getSapRelatedTables,
+  getSapSandboxOptions,
   getSapTableSchema,
+  investigateSapError,
   listSapAppLogs,
   listSapJobs,
   probeSapValueAcrossTables,
@@ -1174,5 +1214,552 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
     assert.equal(groups[1].colSpan, 1);
     assert.equal(groups[2].tableName, 'MARC');
     assert.equal(groups[2].colSpan, 1);
+  });
+
+  it('B14: parses SAP error messages, extracts ABAP throw context, and runs /sap/biz/error-detective', async () => {
+    const p1 = parseSapErrorInput('ZMM 012 采购订单核销规则未维护 4500155753 公司代码 CN01');
+    assert.equal(p1.arbgb, 'ZMM');
+    assert.equal(p1.msgnr, '012');
+    assert.equal(p1.inferredDoc, '4500155753');
+    assert.equal(p1.inferredCompany, 'CN01');
+
+    const p2 = parseSapErrorInput('ME(083) 数量超出容差');
+    assert.equal(p2.arbgb, 'ME');
+    assert.equal(p2.msgnr, '083');
+
+    const p3 = parseSapErrorInput('ZMM012 核销规则缺失');
+    assert.equal(p3.arbgb, 'ZMM');
+    assert.equal(p3.msgnr, '012');
+
+    const p4 = parseSapErrorInput('核销规则未维护');
+    assert.equal(p4.arbgb, undefined);
+    assert.equal(p4.keyword, '核销规则未维护');
+
+    const abapSrc = [
+      'METHOD check_po.',
+      '  SELECT SINGLE * FROM zmm_verify_rule INTO @DATA(ls_rule)',
+      '    WHERE werks = @iv_werks AND matkl = @iv_matkl.',
+      '  IF sy-subrc <> 0.',
+      '    MESSAGE e012(zmm) WITH iv_werks iv_matkl.',
+      '  ENDIF.',
+      'ENDMETHOD.',
+    ].join('\n');
+    const ctxHit = extractThrowContextFromAbapSource(abapSrc, 'ZMM', '012');
+    assert.ok(ctxHit);
+    assert.equal(ctxHit!.highlightLine, 5);
+    assert.ok(ctxHit!.conditionSummary?.includes('IF sy-subrc <> 0'));
+    assert.deepEqual(ctxHit!.referencedTables, ['ZMM_VERIFY_RULE']);
+
+    // End-to-end HTTP route test for POST /dsh-abap-diff/sap/biz/error-detective
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc-100__SAP', {
+      async execute(args: any) {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        const action = String(args?.action ?? '');
+        const target = String(args?.target ?? '');
+        const params = args?.params ?? {};
+        if (action === 'query') {
+          const sql = String(params.sql_query ?? '').toUpperCase();
+          if (sql.includes('FROM T001W')) {
+            return wrap({
+              Columns: [{ Name: 'WERKS' }, { Name: 'NAME1' }],
+              Rows: [{ WERKS: 'A050', NAME1: '惠州工厂' }],
+            });
+          }
+          if (sql.includes('FROM T001')) {
+            return wrap({
+              Columns: [{ Name: 'BUKRS' }, { Name: 'BUTXT' }],
+              Rows: [{ BUKRS: 'CN01', BUTXT: '中海壳牌' }],
+            });
+          }
+          if (sql.includes('FROM T100')) {
+            return wrap({
+              Columns: [{ Name: 'ARBGB' }, { Name: 'MSGNR' }, { Name: 'SPRSL' }, { Name: 'TEXT' }],
+              Rows: [{ ARBGB: 'ZMM', MSGNR: '012', SPRSL: '1', TEXT: '核销规则未维护(&1/&2)' }],
+            });
+          }
+          if (sql.includes('FROM ZMM_VERIFY_RULE')) {
+            return wrap({
+              Columns: [{ Name: 'WERKS' }, { Name: 'MATKL' }],
+              Rows: [],
+            });
+          }
+          return wrap({ Columns: [], Rows: [] });
+        }
+        if (action === 'analyze' && (target === 'callers' || target === 'usage' || target.includes('ref'))) {
+          return wrap([
+            {
+              name: 'ZCL_MM_PO_BADI_CHECK',
+              type: 'CLAS/OC',
+              uri: '/sap/bc/adt/oo/classes/zcl_mm_po_badi_check/source/main',
+            },
+          ]);
+        }
+        if (action === 'read') {
+          return { content: [{ type: 'text', text: abapSrc }] };
+        }
+        return wrap([]);
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-detective-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        investigateSapError: (q) => investigateSapError(ctx as any, q),
+        getSapDiagContextOptions: (q) => getSapDiagContextOptions(ctx as any, q),
+      });
+      const req = makeReq('POST', '/dsh-abap-diff/sap/biz/error-detective', {
+        serverName: 'abap-adt-cspc-100',
+        messageInput: 'ZMM 012 核销规则未维护',
+        docNumber: '4500155753',
+        companyCode: 'CN01',
+        plant: 'A050',
+      });
+      const rr = makeRes();
+      await handler(req, rr.res);
+      const out = rr.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.parsedMessage?.arbgb, 'ZMM');
+      assert.equal(out.json.parsedMessage?.msgnr, '012');
+      assert.ok(Array.isArray(out.json.t100Matches) && out.json.t100Matches.length >= 1);
+      assert.ok(out.json.verdict?.headline);
+      assert.ok(Array.isArray(out.json.stepsLog) && out.json.stepsLog.length >= 3);
+
+      const ctxRes = makeRes();
+      await handler(makeReq('GET', '/dsh-abap-diff/sap/biz/diag-context?server=abap-adt-cspc-100'), ctxRes.res);
+      const ctxOut = ctxRes.read();
+      assert.equal(ctxOut.status, 200);
+      assert.equal(ctxOut.json.companies?.[0]?.code, 'CN01');
+      assert.equal(ctxOut.json.plants?.[0]?.code, 'A050');
+      assert.equal(ctxOut.json.customMessages?.[0]?.arbgb, 'ZMM');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B15: analyzes ABAP control/data flow into 3-lane layout, risk flags, Mermaid, and SVG', () => {
+    const sample0 = ABAP_FLOW_DEMO_SAMPLES[0];
+    const sample0Merged = mergeAbapProgramBundle(
+      sample0.objectName,
+      sample0.sourceText,
+      sample0.includes ?? [],
+    );
+    const g = analyzeAbapLogicFlow(sample0Merged.mergedSource, {
+      objectName: sample0.objectName,
+      objectType: sample0.objectType,
+      isDemo: true,
+    });
+    assert.equal(g.objectName, 'ZMMC0019');
+    assert.ok(g.units.length >= 4, 'should parse START-OF-SELECTION and FORM units across merged bundle');
+    assert.ok(g.stats.readTables >= 4, 'should detect EKKO, EKPO, ZMM_VERIFY_RULE, LFA1, LFB1');
+    assert.ok(g.stats.writeTables >= 1, 'should detect MODIFY ZMM_RELEASE_LOG');
+    assert.ok(g.stats.throws >= 3, 'should detect ZMM 001, ZMM 012, ZFI 088');
+    assert.ok(
+      g.risks.some((r) => r.title.includes('循环内查库')),
+      'should flag SELECT inside LOOP risk automatically',
+    );
+    assert.ok(
+      g.nodes.some((n) => n.kind === 'call' && n.targetUnitId),
+      'PERFORM calls should link to their target FORM unit',
+    );
+
+    const layout = computeAbapFlowLayout(g, 'ALL');
+    assert.equal(layout.lanes.length, 3);
+    assert.ok(layout.nodes.length >= 10);
+    assert.ok(layout.edges.length >= 8);
+    assert.ok(layout.width > 900 && layout.height > 400);
+
+    const mermaid = generateAbapFlowMermaid(g);
+    assert.ok(mermaid.startsWith('flowchart LR'));
+    assert.ok(mermaid.includes('ZMM_VERIFY_RULE'));
+    assert.ok(mermaid.includes('BAPI_PO_RELEASE'));
+
+    const svg = generateAbapFlowSvg(g);
+    assert.ok(svg.startsWith('<svg '));
+    assert.ok(svg.includes('ZMM_VERIFY_RULE'));
+
+    const prompt = buildAbapFlowAiSpecPrompt(g, sample0Merged.mergedSource);
+    assert.ok(prompt.includes('程序业务说明书'));
+    assert.ok(prompt.includes('ZMMC0019'));
+
+    // Verify FUGR demo functions + CLAS demo cleanly
+    const fugrSample = ABAP_FLOW_DEMO_SAMPLES[1];
+    assert.ok((fugrSample.fugrMembers?.functions.length ?? 0) >= 2);
+    const fmMerged = mergeAbapProgramBundle(
+      fugrSample.fugrMembers!.functions[0].name,
+      fugrSample.fugrMembers!.functions[0].source,
+      fugrSample.fugrMembers!.includes,
+    );
+    const fg = analyzeAbapLogicFlow(fmMerged.mergedSource, {
+      objectName: fugrSample.fugrMembers!.functions[0].name,
+      objectType: 'FUNC',
+      isDemo: true,
+    });
+    assert.ok(fg.nodes.length >= 6 && fg.edges.length >= 4);
+
+    const clasSample = ABAP_FLOW_DEMO_SAMPLES[2];
+    const cg = analyzeAbapLogicFlow(clasSample.sourceText, {
+      objectName: clasSample.objectName,
+      objectType: clasSample.objectType,
+      isDemo: true,
+    });
+    assert.ok(cg.nodes.length >= 6 && cg.edges.length >= 4);
+
+    // Regression checks from real-world complex program (ZMMC0019_F01):
+    // 1. No decoration comments like "&-----*" as titles/subtitles
+    // 2. MESSAGE S001(00) is NOT treated as an error throw
+    // 3. Plain EXIT. inside LOOP does NOT trigger false BAdI COMMIT WORK risk
+    // 4. UI helper FORMs (FRM_SET_SCREEN / LOOP AT SCREEN) filtered out in coreOnly macro mode
+    const noisyProg = [
+      '*&---------------------------------------------------------------------*',
+      '*& Form FRM_SET_SCREEN',
+      '*&---------------------------------------------------------------------*',
+      'FORM frm_set_screen.',
+      '  LOOP AT SCREEN.',
+      "    IF p_r1 = abap_true AND screen-group1 = 'MD2'.",
+      "      screen-active = '0'.",
+      '      MODIFY SCREEN.',
+      '    ENDIF.',
+      '  ENDLOOP.',
+      "  MESSAGE s001(00) WITH 'OK'.",
+      'ENDFORM.',
+      '*&---------------------------------------------------------------------*',
+      '*& 核心业务：拉取物料并调用标准 BAPI 保存',
+      '*&---------------------------------------------------------------------*',
+      'FORM frm_import_data.',
+      '  SELECT matnr FROM mara INTO TABLE @DATA(lt_mara).',
+      '  LOOP AT lt_mara INTO DATA(ls_m).',
+      '    IF ls_m-matnr IS INITIAL.',
+      '      EXIT.',
+      '    ENDIF.',
+      "    CALL FUNCTION 'BAPI_MATERIAL_SAVEDATA'.",
+      '    COMMIT WORK.',
+      '  ENDLOOP.',
+      'ENDFORM.',
+    ].join('\n');
+    const ng = analyzeAbapLogicFlow(noisyProg, { objectName: 'ZMMC0019_F01', objectType: 'INCL' });
+    assert.equal(ng.stats.throws, 0, 'MESSAGE S001 must not count as error throw');
+    assert.equal(ng.stats.writeTables, 0, 'MODIFY SCREEN must not count as DB write');
+    assert.ok(
+      !ng.risks.some((r) => r.title.includes('COMMIT WORK')),
+      'plain report EXIT. must not trigger BAdI COMMIT WORK false positive',
+    );
+    const setScrUnit = ng.units.find((u) => u.name === 'FRM_SET_SCREEN')!;
+    const impUnit = ng.units.find((u) => u.name === 'FRM_IMPORT_DATA')!;
+    assert.equal(setScrUnit.category, 'utility');
+    assert.equal(impUnit.category, 'business');
+    assert.equal(impUnit.comment, '核心业务：拉取物料并调用标准 BAPI 保存');
+    assert.ok(!setScrUnit.comment || !setScrUnit.comment.includes('---'));
+
+    const macroCore = computeAbapMacroLayout(ng, { coreOnly: true });
+    assert.equal(macroCore.mode, 'macro');
+    const centerMacro = macroCore.nodes.filter((n) => n.lane === 'center');
+    assert.equal(centerMacro.length, 1, 'macro coreOnly should show only core business FORM');
+    assert.equal(centerMacro[0].title, 'FRM_IMPORT_DATA');
+  });
+
+  it('B16: supports flow favorites, smart prefix search ranking, and multi-file program bundle merging', () => {
+    // 1. Smart search prefix normalization & ranking (ZMMC0019 -> ZMMC0019*, PROG first before INCL)
+    assert.equal(normalizeFlowSearchQuery('zmmc0019'), 'ZMMC0019*');
+    assert.equal(normalizeFlowSearchQuery('ZFG_MES*'), 'ZFG_MES*');
+
+    const ranked = rankFlowSearchHits(
+      [
+        { serverName: 's', objectType: 'INCL', objectName: 'ZMMC0019_TOP' },
+        { serverName: 's', objectType: 'INCL', objectName: 'ZMMC0019_F01' },
+        { serverName: 's', objectType: 'PROG', objectName: 'ZMMC0019' },
+        { serverName: 's', objectType: 'INCL', objectName: 'ZMMC0019_SEL' },
+      ],
+      'ZMMC0019',
+    );
+    assert.equal(ranked[0].objectName, 'ZMMC0019');
+    assert.equal(ranked[0].objectType, 'PROG');
+    assert.equal(ranked[1].objectName, 'ZMMC0019_F01');
+    assert.equal(classifyIncludeRole('ZMMC0019_F01').kind, 'logic');
+    assert.equal(classifyIncludeRole('ZMMC0019_TOP').kind, 'top');
+    assert.equal(classifyIncludeRole('ZMMC0019_SEL').kind, 'sel');
+    assert.equal(isLogicInclude('ZMMC0019_F01'), true);
+    assert.equal(isLogicInclude('ZMMC0019_TOP'), false);
+
+    // 2. Multi-file program bundle merging links START-OF-SELECTION in ZMMC0019 -> FORM in ZMMC0019_F01
+    const sampleBundle = ABAP_FLOW_DEMO_SAMPLES[0];
+    const logicIncs = (sampleBundle.includes ?? []).filter((i) => isLogicInclude(i.name));
+    const merged = mergeAbapProgramBundle(sampleBundle.objectName, sampleBundle.sourceText, logicIncs);
+    assert.ok(merged.includedFiles.includes('ZMMC0019'));
+    assert.ok(merged.includedFiles.includes('ZMMC0019_F01'));
+    assert.equal(merged.mergedSource.split('\n').length, merged.lineOrigins.length);
+    const bg = analyzeAbapLogicFlow(merged.mergedSource, {
+      objectName: sampleBundle.objectName,
+      objectType: 'PROG',
+    });
+    const startUnit = bg.units.find((u) => u.name === 'START-OF-SELECTION');
+    const releaseUnit = bg.units.find((u) => u.name === 'FRM_CHECK_AND_RELEASE');
+    assert.ok(startUnit && releaseUnit);
+    assert.ok(
+      startUnit!.callsUnits.includes(releaseUnit!.id),
+      'merged bundle should link START-OF-SELECTION PERFORM directly to FORM inside F01 include',
+    );
+
+    // 3. Favorites CRUD + pinning
+    let favs = upsertFlowFavorite([], {
+      id: 'f1',
+      label: '物料批量扩充',
+      objectType: 'prog',
+      objectName: 'zmmc0019',
+      serverName: 'abap-adt-cspc',
+    });
+    favs = upsertFlowFavorite(favs, {
+      id: 'f2',
+      label: 'MES财务接口组',
+      objectType: 'FUGR',
+      objectName: 'ZFG_FI_MES',
+      pinned: true,
+      serverName: 'abap-adt-cspc',
+    });
+    assert.equal(favs.length, 2);
+    assert.equal(favs[0].objectName, 'ZFG_FI_MES');
+    assert.equal(favs[1].objectName, 'ZMMC0019');
+    favs = deleteFlowFavorite(favs, 'f2');
+    assert.equal(favs.length, 1);
+  });
+
+  it('B17: parses *_SEL into interactive selection-screen blocks and *_TOP into 3-column data lineage model', () => {
+    const sample0 = ABAP_FLOW_DEMO_SAMPLES[0];
+    const selInc = sample0.includes!.find((i) => i.name === 'ZMMC0019_SEL')!;
+    const topInc = sample0.includes!.find((i) => i.name === 'ZMMC0019_TOP')!;
+
+    const sel = analyzeAbapSelectionScreen(selInc.source);
+    assert.equal(sel.blocks.length, 3, 'should parse 3 SELECTION-SCREEN frames');
+    assert.ok(sel.totalControls >= 8, 'should parse radio buttons, select-options, checkbox, and file param');
+    assert.ok(sel.radioGroups.includes('GRP1'));
+    assert.ok(sel.modifIds.includes('MD1') && sel.modifIds.includes('MD2'));
+    const bukrsItem = sel.blocks.flatMap((b) => b.items).find((it) => it.name === 'P_BUKRS');
+    assert.equal(bukrsItem?.obligatory, true);
+    assert.equal(bukrsItem?.defaultVal, 'CN01');
+    const selMd = generateSelectionScreenMarkdown(sel, 'ZMMC0019_SEL');
+    assert.ok(selMd.includes('| 区块 | 参数名 |'));
+    assert.ok(selMd.includes('`P_BUKRS`'));
+
+    const dm = analyzeAbapDataModel(topInc.source);
+    assert.ok(dm.tables.some((t) => t.name === 'EKKO') && dm.tables.some((t) => t.name === 'MARA'));
+    assert.equal(dm.types.length, 2, 'should parse TY_PO_ALV and TY_RULE_CACHE');
+    const poAlv = dm.types.find((t) => t.name === 'TY_PO_ALV')!;
+    assert.ok(poAlv.fields.length >= 10);
+    assert.ok(poAlv.referencedTables.includes('EKKO') && poAlv.referencedTables.includes('MARA'));
+    const gtPo = dm.globals.find((g) => g.name === 'GT_PO')!;
+    assert.equal(gtPo.kind, 'itab');
+    assert.equal(gtPo.linkedTypeName, 'TY_PO_ALV');
+    assert.ok(dm.classes.some((c) => c.name === 'CL_SALV_TABLE'));
+    assert.ok(dm.constants.length >= 3);
+    const dmMd = generateDataModelMarkdown(dm, 'ZMMC0019_TOP');
+    assert.ok(dmMd.includes('TY_PO_ALV') && dmMd.includes('GT_PO'));
+  });
+
+  it('B18: loads live SAP program text pool (i18n/texts_get + DDIC) and overlays real labels onto *_SEL', async () => {
+    const selSrc = [
+      'SELECTION-SCREEN BEGIN OF BLOCK b1 WITH FRAME TITLE text-s01.',
+      "  PARAMETERS: p_r1 RADIOBUTTON GROUP g1 USER-COMMAND u1 DEFAULT 'X',",
+      '              p_r2 RADIOBUTTON GROUP g1.',
+      'SELECTION-SCREEN END OF BLOCK b1.',
+      'SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE text-s02.',
+      '  PARAMETERS: p_file TYPE rlgrap-filename MODIF ID md1.',
+      'SELECTION-SCREEN END OF BLOCK b2.',
+      'SELECTION-SCREEN BEGIN OF BLOCK b3 WITH FRAME TITLE text-s03.',
+      '  SELECT-OPTIONS: s_matnr FOR mara-matnr MODIF ID md2,',
+      '                  s_werks FOR marc-werks MODIF ID md2.',
+      'SELECTION-SCREEN END OF BLOCK b3.',
+    ].join('\n');
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        if (args?.action === 'i18n' && args?.params?.op === 'texts_get' && args?.params?.program_name === 'ZMMC0019') {
+          return wrap({
+            language: 'ZH',
+            entries: [
+              { id: 'I', key: 'S01', text: '处理模式' },
+              { id: 'I', key: 'S02', text: '上载参数' },
+              { id: 'I', key: 'S03', text: '下载参数' },
+              { id: 'S', key: 'P_R1', text: '物料主数据批导' },
+              { id: 'S', key: 'P_R2', text: '物料主数据下载' },
+              { id: 'S', key: 'P_FILE', text: '文件名　' },
+              { id: 'S', key: 'S_MATNR', text: 'D       .' },
+              { id: 'S', key: 'S_WERKS', text: '工厂' },
+            ],
+          });
+        }
+        if (args?.action === 'query' && String(args?.params?.sql_query ?? '').toUpperCase().includes('FROM DD03L')) {
+          return wrap({
+            Columns: [{ Name: 'FIELDNAME' }, { Name: 'SCRTEXT_M' }],
+            Rows: [{ FIELDNAME: 'MATNR', SCRTEXT_M: '物料' }],
+          });
+        }
+        return wrap({ Columns: [], Rows: [] });
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-prog-texts-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        getSapProgramTexts: (q) => getSapProgramTexts(ctx as any, q),
+      });
+      const rr = makeRes();
+      await handler(
+        makeReq(
+          'GET',
+          '/dsh-abap-diff/sap/biz/program-texts?server=abap-adt-cspc&program=ZMMC0019_SEL&refs=MARA-MATNR,MARC-WERKS',
+        ),
+        rr.res,
+      );
+      const out = rr.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.resolvedFrom, 'ZMMC0019');
+      assert.equal(out.json.symbols.S01, '处理模式');
+      assert.equal(out.json.selections.P_FILE, '文件名');
+      assert.equal(out.json.ddicLabels?.['MARA-MATNR'], '物料');
+
+      const rawSel = analyzeAbapSelectionScreen(selSrc);
+      const hydrated = applyProgramTextPoolToSelectionScreen(rawSel, out.json);
+      assert.equal(hydrated.blocks[0].title, '处理模式');
+      assert.equal(hydrated.blocks[1].title, '上载参数');
+      assert.equal(hydrated.blocks[2].title, '下载参数');
+      const allItems = hydrated.blocks.flatMap((b) => b.items);
+      assert.equal(allItems.find((i) => i.name === 'P_R1')?.label, '物料主数据批导');
+      assert.equal(allItems.find((i) => i.name === 'P_FILE')?.label, '文件名');
+      assert.equal(allItems.find((i) => i.name === 'S_MATNR')?.label, '物料');
+      assert.equal(allItems.find((i) => i.name === 'S_WERKS')?.label, '工厂');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B19: compiles business sandbox forms into SAP BAPI payloads with *X flags and supports live clone/options routes', async () => {
+    const poCall = compilePoCreateBapi(
+      {
+        compCode: 'cn01',
+        docType: 'nb',
+        vendor: '810082',
+        purchOrg: 'p001',
+        purGroup: '001',
+        currency: 'cny',
+        docDate: '2026-12-26',
+      },
+      [
+        {
+          id: '1',
+          itemNo: '10',
+          material: '47010903',
+          plant: 'a050',
+          stgeLoc: '0001',
+          quantity: '15',
+          unit: 'ea',
+          netPrice: '250',
+        },
+      ],
+    );
+    assert.equal(poCall.functionName, 'BAPI_PO_CREATE1');
+    assert.equal((poCall.params.POHEADER as any).VENDOR, '0000810082');
+    assert.equal((poCall.params.POHEADERX as any).COMP_CODE, 'X');
+    assert.equal((poCall.params.POHEADERX as any).VENDOR, 'X');
+    assert.equal(poCall.tables.POITEM[0].PO_ITEM, '00010');
+    assert.equal(poCall.tables.POITEM[0].MATERIAL, '000000000047010903');
+    assert.equal(poCall.tables.POITEMX[0].PO_ITEMX, 'X');
+    assert.equal(poCall.tables.POITEMX[0].QUANTITY, 'X');
+
+    const migoCall = compileGoodsMvtBapi(
+      { moveType: '101', pstngDate: '2026-12-26', docDate: '2026-12-26', headerTxt: 'GR', refPo: '4500155753', costCenter: '' },
+      [{ id: '1', material: '47010903', plant: 'A050', stgeLoc: '0001', quantity: '5', unit: 'EA', poItem: '10', moveStloc: '' }],
+    );
+    assert.equal((migoCall.params.GOODSMVT_CODE as any).GM_CODE, '01');
+    assert.equal(migoCall.tables.GOODSMVT_ITEM[0].MVT_IND, 'B');
+    assert.equal(migoCall.tables.GOODSMVT_ITEM[0].PO_NUMBER, '4500155753');
+
+    const matCall = compileMaterialSaveBapi({
+      material: '47010903',
+      indSector: 'M',
+      matlType: 'ROH',
+      description: '测试阀门',
+      baseUom: 'EA',
+      matlGroup: 'CH01',
+      plant: 'A050',
+      stgeLoc: '0001',
+      mrpType: 'PD',
+      purGroup: '001',
+    });
+    assert.equal((matCall.params.HEADDATA as any).STORAGE_VIEW, 'X');
+    assert.equal(matCall.tables.MATERIALDESCRIPTION[0].MATL_DESC, '测试阀门');
+
+    const created = extractCreatedDocFromResult(
+      {
+        serverName: 'abap-adt-cspc',
+        functionName: 'BAPI_PO_CREATE1',
+        mode: 'rfc',
+        testRun: false,
+        committed: true,
+        success: true,
+        durationMs: 120,
+        returnMessages: [{ type: 'S', message: '标准采购订单创建成功 4500155901' }],
+        rawText: '{"EXPPURCHASEORDER":"4500155901"}',
+        executedAt: new Date().toISOString(),
+      },
+      'po_create',
+    );
+    assert.deepEqual(created, { docType: 'PO', docNumber: '4500155901' });
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        const sql = String(args?.params?.sql_query ?? '').toUpperCase();
+        if (sql.includes('FROM T001W')) return wrap({ Rows: [{ WERKS: 'A050', NAME1: '惠州工厂' }] });
+        if (sql.includes('FROM T001L')) return wrap({ Rows: [{ WERKS: 'A050', LGORT: '0001', LGOBE: '主库' }] });
+        if (sql.includes('FROM T001')) return wrap({ Rows: [{ BUKRS: 'CN01', BUTXT: '中海壳牌' }] });
+        if (sql.includes('FROM T024E')) return wrap({ Rows: [{ EKORG: 'P001', EKOTX: '主采购组织' }] });
+        if (sql.includes('FROM T024')) return wrap({ Rows: [{ EKGRP: '001', EKNAM: '化工采购组' }] });
+        if (sql.includes('FROM LFA1')) return wrap({ Rows: [{ LIFNR: '0000810082', NAME1: 'CSPC SUPPLIER' }] });
+        if (sql.includes('FROM MARA')) return wrap({ Rows: [{ MATNR: '000000000047010903', MEINS: 'EA', MATKL: 'CH01', MTART: 'ROH', MAKTX: '测试阀门' }] });
+        if (sql.includes('FROM EKKO')) return wrap({ Rows: [{ EBELN: '4500155753', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', WAERS: 'CNY' }] });
+        if (sql.includes('FROM EKPO')) return wrap({ Rows: [{ EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', LGORT: '0001', MENGE: '10', MEINS: 'EA', NETPR: '200' }] });
+        return wrap({ Rows: [] });
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-sb-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        getSapSandboxOptions: (q) => getSapSandboxOptions(ctx as any, q),
+        cloneSapDocForSandbox: (q) => cloneSapDocForSandbox(ctx as any, q),
+      });
+
+      const optR = makeRes();
+      await handler(makeReq('GET', '/dsh-abap-diff/sap/biz/sandbox-options?server=abap-adt-cspc'), optR.res);
+      const optOut = optR.read();
+      assert.equal(optOut.status, 200);
+      assert.equal(optOut.json.companies?.[0]?.code, 'CN01');
+      assert.equal(optOut.json.recentPos?.[0]?.docNumber, '4500155753');
+
+      const cloneR = makeRes();
+      await handler(makeReq('GET', '/dsh-abap-diff/sap/biz/sandbox-clone?server=abap-adt-cspc&kind=PO&doc=4500155753'), cloneR.res);
+      const cloneOut = cloneR.read();
+      assert.equal(cloneOut.status, 200);
+      assert.equal(cloneOut.json.header?.compCode, 'CN01');
+      assert.equal(cloneOut.json.header?.vendor, '810082');
+      assert.equal(cloneOut.json.items?.[0]?.material, '47010903');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
