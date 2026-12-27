@@ -911,3 +911,325 @@ export interface SapSandboxCloneResult {
   items: Array<Record<string, string>>;
   fetchedAt: string;
 }
+
+export interface SapBapiStructField {
+  fieldName: string;
+  dataType?: string;
+  length?: number;
+  description?: string;
+  convExit?: string;
+  isKey?: boolean;
+}
+
+export interface SapBapiXPair {
+  dataParam: string;
+  xParam: string;
+  paramType: 'I' | 'T';
+}
+
+export interface SapBapiTeStructCandidate {
+  structure: string;
+  xStructure?: string;
+  label: string;
+  keyFields: string[];
+}
+
+export interface SapBapiHydrateSpec {
+  kind: 'PO' | 'MATDOC' | 'PR' | 'MAT' | 'SO' | 'FI' | 'IV' | 'GENERIC';
+  label: string;
+  placeholder: string;
+  tableName: string;
+  keyField: string;
+}
+
+export interface SapBapiRecentDocItem {
+  docNumber: string;
+  subtitle?: string;
+}
+
+export interface SapBapiExtensionEntry {
+  id: string;
+  structure: string;
+  xStructure?: string;
+  autoX: boolean;
+  values: Record<string, string>;
+}
+
+export interface SapBapiExtensionSegment {
+  fieldName: string;
+  description?: string;
+  dataType?: string;
+  offset: number;
+  length: number;
+  rawValue: string;
+  paddedValue: string;
+  truncated?: boolean;
+  isKey?: boolean;
+  isCustom?: boolean;
+}
+
+export interface SapBapiTeStructResult {
+  serverName: string;
+  structure: string;
+  xStructure?: string;
+  fields: SapBapiStructField[];
+  xFields: SapBapiStructField[];
+  fetchedAt: string;
+}
+
+export interface SapBapiHydrateResult {
+  serverName: string;
+  functionName: string;
+  sourceKind: SapBapiHydrateSpec['kind'];
+  docNumber: string;
+  summary: string;
+  params: Record<string, unknown>;
+  tables: Record<string, Array<Record<string, unknown>>>;
+  extensionEntries: SapBapiExtensionEntry[];
+  verifyTable?: string;
+  verifyWhere?: string;
+  fetchedAt: string;
+}
+
+export interface SapBapiInspectResult {
+  serverName: string;
+  functionName: string;
+  description?: string;
+  isBapi: boolean;
+  supportsTestRun: boolean;
+  requiresCommit: boolean;
+  supportsExtensionIn?: boolean;
+  returnParam?: string;
+  returnParamType?: 'E' | 'T';
+  exportDocParams: string[];
+  xPairs: SapBapiXPair[];
+  teStructCandidates?: SapBapiTeStructCandidate[];
+  hydrateSupported?: SapBapiHydrateSpec;
+  recentDocs?: SapBapiRecentDocItem[];
+  params: SapFunctionParamMeta[];
+  structFields: Record<string, SapBapiStructField[]>;
+  suggestedVerify?: {
+    tableName: string;
+    keyField: string;
+    docType?: SapDocPanoramaType;
+    hint?: string;
+  };
+  fetchedAt: string;
+  isDemo?: boolean;
+}
+
+export interface SapBapiPreflightIssue {
+  id: string;
+  severity: 'err' | 'warn';
+  code:
+    | 'MISSING_X_FLAG'
+    | 'MISSING_ROW_KEY_X'
+    | 'MISSING_COMMIT'
+    | 'STATELESS_RFC_NO_COMMIT'
+    | 'TESTRUN_ACTIVE'
+    | 'UNPADDED_ALPHA'
+    | 'MISSING_REQUIRED'
+    | 'EXTENSIONIN_MISSING_X'
+    | 'EXTENSIONIN_OVERFLOW';
+  title: string;
+  detail: string;
+  paramName?: string;
+  fieldName?: string;
+  autoFixable?: boolean;
+}
+
+export interface SapBapiFieldDiff {
+  field: string;
+  label?: string;
+  before: string;
+  after: string;
+}
+
+export interface SapBapiDbProof {
+  tableName: string;
+  whereClause: string;
+  beforeCount: number;
+  afterCount: number;
+  rowDelta: number;
+  fieldDiffs: SapBapiFieldDiff[];
+  beforeSample?: Record<string, unknown>;
+  afterSample?: Record<string, unknown>;
+  changed: boolean;
+  error?: string;
+}
+
+export interface SapBapiSm13Item {
+  vbkey: string;
+  program?: string;
+  tcode?: string;
+  user?: string;
+  date?: string;
+  time?: string;
+  errText?: string;
+}
+
+export interface SapBapiVerifyStep {
+  step: string;
+  status: 'ok' | 'warn' | 'err' | 'skip';
+  summary: string;
+  durationMs: number;
+}
+
+export interface SapBapiVerifyVerdict {
+  status: 'verified_write' | 'silent_failure' | 'testrun_ok' | 'bapi_error' | 'executed_unverified';
+  headline: string;
+  explanation: string;
+  suspectedReasons: string[];
+  suggestedFix: string;
+  createdDoc?: { docType: SapDocPanoramaType; docNumber: string };
+}
+
+export interface SapBapiVerifyResult {
+  serverName: string;
+  functionName: string;
+  mode: 'abap' | 'rfc' | 'debug_rfc';
+  testRun: boolean;
+  commit: boolean;
+  verdict: SapBapiVerifyVerdict;
+  preflightIssues: SapBapiPreflightIssue[];
+  returnMessages: Array<{ type: string; id?: string; number?: string; message: string }>;
+  dbProof?: SapBapiDbProof;
+  sm13Failures: SapBapiSm13Item[];
+  stepsLog: SapBapiVerifyStep[];
+  abapSnippet: string;
+  durationMs: number;
+  rawText?: string;
+  executedAt: string;
+  isDemo?: boolean;
+}
+
+export interface AbapFlowTraceParamSpec {
+  name: string;
+  kind: 'PARAM' | 'SELOPT' | 'CHECKBOX' | 'IMPORT';
+  label?: string;
+  fieldRef?: string;
+  defaultValue?: string;
+}
+
+export type AbapFlowTraceNodeStatus = 'hit' | 'skipped' | 'blocked' | 'simulated';
+
+export interface AbapFlowTraceNodeResult {
+  nodeId: string;
+  status: AbapFlowTraceNodeStatus;
+  badgeText: string;
+  detail?: string;
+  sql?: string;
+  rowCount?: number;
+  sampleRows?: Array<Record<string, unknown>>;
+  conditionResult?: boolean;
+  resolvedMessage?: string;
+  variablesSnapshot?: Record<string, string>;
+}
+
+export interface AbapFlowTraceStep {
+  seq: number;
+  nodeId?: string;
+  unitId?: string;
+  unitName?: string;
+  line: number;
+  kind: 'query' | 'branch' | 'loop' | 'call' | 'throw' | 'write' | 'info';
+  status: AbapFlowTraceNodeStatus;
+  title: string;
+  detail: string;
+}
+
+export interface AbapFlowLoopIterationSnapshot {
+  rowIndex: number;
+  tableName: string;
+  label: string;
+  outcome: 'completed' | 'blocked';
+  headline: string;
+  rowData: Record<string, unknown>;
+  blockedLine?: number;
+  blockedMessage?: string;
+  blockedNodeId?: string;
+  blockedUnitId?: string;
+  nodeResults: Record<string, AbapFlowTraceNodeResult>;
+  unitStatuses: Record<string, AbapFlowTraceNodeStatus>;
+  hitTableNames: string[];
+  hitOutputNames: string[];
+  steps: AbapFlowTraceStep[];
+}
+
+export interface AbapFlowTraceResult {
+  objectName: string;
+  serverName?: string;
+  isDemo?: boolean;
+  outcome: 'completed' | 'blocked' | 'partial';
+  headline: string;
+  inputsUsed: Record<string, string>;
+  queriesExecuted: number;
+  blockedLine?: number;
+  blockedMessage?: string;
+  blockedNodeId?: string;
+  blockedUnitId?: string;
+  nodeResults: Record<string, AbapFlowTraceNodeResult>;
+  unitStatuses: Record<string, AbapFlowTraceNodeStatus>;
+  hitTableNames: string[];
+  hitOutputNames: string[];
+  steps: AbapFlowTraceStep[];
+  loopTotalRows?: number;
+  activeIterationIndex?: number;
+  loopIterations?: AbapFlowLoopIterationSnapshot[];
+  durationMs: number;
+  tracedAt: string;
+}
+
+export interface AbapMissingDocTargetCandidate {
+  baseTable: string;
+  keyField: string;
+  label: string;
+  selectLine: number;
+  suggestedFields?: string[];
+}
+
+export interface AbapMissingDocPredicateAudit {
+  rawClause: string;
+  columnExpr: string;
+  operator: string;
+  expectedDisplay: string;
+  actualDisplay: string;
+  matched: boolean;
+  note?: string;
+}
+
+export interface AbapMissingDocStage {
+  id: string;
+  seq: number;
+  kind: 'base_table' | 'join_table' | 'where_audit' | 'post_filter' | 'auth_hint';
+  title: string;
+  tableName?: string;
+  whereHint?: string;
+  startLine: number;
+  endLine: number;
+  status: 'pass' | 'eliminated' | 'post_warning' | 'hint' | 'skipped';
+  survivingCount?: number;
+  summary: string;
+  predicates?: AbapMissingDocPredicateAudit[];
+  sampleRow?: Record<string, unknown>;
+}
+
+export interface AbapMissingDocDiagnosisResult {
+  objectName: string;
+  serverName?: string;
+  isDemo?: boolean;
+  docValue: string;
+  paddedDocValue: string;
+  baseTable: string;
+  keyField: string;
+  verdict: 'eliminated' | 'passed_all' | 'no_select_found';
+  headline: string;
+  explanation: string;
+  eliminatedStageId?: string;
+  eliminatedLine?: number;
+  candidates: AbapMissingDocTargetCandidate[];
+  stages: AbapMissingDocStage[];
+  queriesExecuted: number;
+  durationMs: number;
+  diagnosedAt: string;
+}

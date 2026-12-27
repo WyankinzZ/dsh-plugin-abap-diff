@@ -42,6 +42,7 @@ import type {
   TouchedObjectRecord,
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
+import { BizBapiVerifierPanel } from './BizBapiVerifierPanel.tsx';
 import { BizCustomDictModal } from './BizCustomDictModal.tsx';
 import { BizErrorDetectivePanel } from './BizErrorDetectivePanel.tsx';
 import { BizErCanvas } from './BizErCanvas.tsx';
@@ -79,7 +80,7 @@ import {
   buildBusinessUatChecklistPrompt,
 } from './prompt-templates.ts';
 
-type BizSubView = 'data' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox';
+type BizSubView = 'data' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox' | 'bapi';
 type BizJoinViewMode = 'header' | 'pipeline' | 'canvas';
 const JOIN_VIEW_MODE_KEY = 'abap-diff:biz-join-view-mode';
 
@@ -267,6 +268,7 @@ export function BusinessWorkbenchPanel({
   onCopyPrompt,
 }: BusinessWorkbenchPanelProps) {
   const [subView, setSubView] = useState<BizSubView>('data');
+  const [detectiveInitialMsg, setDetectiveInitialMsg] = useState<string | null>(null);
   const [selectedServer, setSelectedServer] = useState<string>(servers[0] ?? 'abap-adt');
 
   // 1. Data Query (SE16N) state
@@ -1969,6 +1971,13 @@ export function BusinessWorkbenchPanel({
               onClick={() => setSubView('sandbox')}
             >
               造数沙盒
+            </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${subView === 'bapi' ? 'active' : ''}`}
+              onClick={() => setSubView('bapi')}
+            >
+              BAPI验证
             </button>
           </div>
         </div>
@@ -4909,6 +4918,8 @@ export function BusinessWorkbenchPanel({
         <BizErrorDetectivePanel
           serverName={selectedServer}
           savedPanoramas={visiblePanoFavorites}
+          initialMessage={detectiveInitialMsg}
+          onConsumeInitialMessage={() => setDetectiveInitialMsg(null)}
           onOpenTable={(tbl, where) => {
             const cleanTbl = tbl.trim().toUpperCase();
             setSubView('data');
@@ -5253,6 +5264,37 @@ export function BusinessWorkbenchPanel({
           onOpenPanorama={(docType, docNum, bukrs) =>
             openDocumentPanorama(docType, docNum, { companyCode: bukrs })
           }
+          onCopyPrompt={onCopyPrompt}
+        />
+      )}
+
+      {/* ── 5. BAPI 验证实验室（体检 + 防假成功落库验真 + 生成 ABAP 代码） ───────── */}
+      {subView === 'bapi' && (
+        <BizBapiVerifierPanel
+          serverName={selectedServer}
+          writeGuard={writeGuard}
+          onOpenTable={(tbl, where) => {
+            const cleanTbl = tbl.trim().toUpperCase();
+            setSubView('data');
+            setTableName(cleanTbl);
+            setJoins([]);
+            setVisualFilters([]);
+            setWhereClause(where ?? '');
+            setShowAdvancedSql(false);
+            void runDataQuery(undefined, {
+              tableName: cleanTbl,
+              joins: [],
+              whereClause: where ?? '',
+              filters: [],
+            });
+          }}
+          onOpenPanorama={(docType, docNum, bukrs) =>
+            openDocumentPanorama(docType, docNum, { companyCode: bukrs })
+          }
+          onDiagnoseError={(msg) => {
+            setDetectiveInitialMsg(msg);
+            setSubView('detective');
+          }}
           onCopyPrompt={onCopyPrompt}
         />
       )}

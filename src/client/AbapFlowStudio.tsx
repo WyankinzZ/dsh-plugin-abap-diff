@@ -14,7 +14,14 @@ import {
   type AbapFlowEdge,
   type AbapFlowLayoutNode,
 } from '../shared/abap-flow-analyzer.ts';
+import {
+  extractFlowTraceParams,
+  traceAbapLogicFlow,
+} from '../shared/abap-flow-tracer.ts';
 import type {
+  AbapFlowTraceNodeResult,
+  AbapFlowTraceNodeStatus,
+  AbapFlowTraceResult,
   SapProgramTextPool,
   SapSearchHit,
   SapSystemInfoSnapshot,
@@ -37,7 +44,13 @@ import {
   AbapDataModelCanvas,
   AbapSelectionScreenPreview,
 } from './AbapDeclarativeViews.tsx';
-import { ABAP_FLOW_DEMO_SAMPLES, type AbapFlowDemoSample } from './abap-flow-samples.ts';
+import { AbapMissingDocFunnelView } from './AbapMissingDocFunnelView.tsx';
+import {
+  ABAP_FLOW_DEMO_SAMPLES,
+  ABAP_FLOW_TRACE_DEMO_SCENARIOS,
+  createDemoFlowSqlExecutor,
+  type AbapFlowDemoSample,
+} from './abap-flow-samples.ts';
 import { abapDiffApi } from './api.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { tokenizeCodeLine } from './diff-engine.ts';
@@ -98,6 +111,21 @@ const EDGE_COLORS: Record<AbapFlowEdge['kind'], string> = {
 };
 
 const SOURCE_WINDOW_HALF = 140;
+const FLOW_DRAWER_WIDTH_KEY = 'abap-diff:flow-drawer-width';
+const DEFAULT_DRAWER_WIDTH = 420;
+const MIN_DRAWER_WIDTH = 220;
+
+function readSavedDrawerWidth(): number {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const n = Number(window.localStorage.getItem(FLOW_DRAWER_WIDTH_KEY));
+      if (Number.isFinite(n) && n >= MIN_DRAWER_WIDTH && n <= 1400) return Math.round(n);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_DRAWER_WIDTH;
+}
 
 function downloadTextFile(filename: string, content: string, mime: string) {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return;
@@ -315,8 +343,8 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   const [pasteName, setPasteName] = useState('ZCUSTOM_PROGRAM');
   const [pasteCode, setPasteCode] = useState('');
 
-  // Multi-view navigation: macro (module map) | detail (micro flow) | screen (*_SEL simulator) | datamodel (*_TOP lineage)
-  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'screen' | 'datamodel'>('macro');
+  // Multi-view navigation: macro (module map) | detail (micro flow) | funnel (missing-doc diagnostics) | screen (*_SEL) | datamodel (*_TOP)
+  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'funnel' | 'screen' | 'datamodel'>('macro');
   const [coreOnly, setCoreOnly] = useState(true);
   const [activeUnitId, setActiveUnitId] = useState<string>('ALL');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -327,12 +355,27 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     detail?: string;
   } | null>(null);
   const [showSourceDrawer, setShowSourceDrawer] = useState(true);
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => readSavedDrawerWidth());
+  const [resizingDrawer, setResizingDrawer] = useState(false);
+  const mainSplitRef = useRef<HTMLDivElement>(null);
+  const drawerWidthRef = useRef<number>(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
   const [showFullSource, setShowFullSource] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef<{ mx: number; my: number; px: number; py: number } | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  // Data-driven path tracer state
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [traceInputs, setTraceInputs] = useState<Record<string, string>>({});
+  const [traceRunning, setTraceRunning] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
+  const [traceResult, setTraceResult] = useState<AbapFlowTraceResult | null>(null);
+  const [traceIterIdx, setTraceIterIdx] = useState<number>(0);
+  const [traceScenarioId, setTraceScenarioId] = useState<string>('');
+  const [traceStepsExpanded, setTraceStepsExpanded] = useState(true);
 
   useEffect(() => {
     if (servers.length > 0 && !servers.includes(selectedServer)) {
@@ -365,6 +408,170 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   const hasFlowLogic = useMemo(
     () => graph.nodes.some((n) => n.lane === 'center'),
     [graph.nodes],
+  );
+
+  // Extract runnable trace parameters from main source + any *_SEL include in the active program bundle
+  const traceParamSpecs = useMemo(() => {
+    const extraSelSources: string[] = [];
+    if (bundle?.kind === 'PROG') {
+      for (const [incName, incSrc] of Object.entries(bundle.includeSources)) {
+        if (classifyIncludeRole(incName).kind === 'sel' && incSrc) {
+          extraSelSources.push(incSrc);
+        }
+      }
+    }
+    return extractFlowTraceParams(sourceText, extraSelSources);
+  }, [bundle, sourceText]);
+
+  const demoTraceScenarios = useMemo(
+    () => (sourceMeta.isDemo ? ABAP_FLOW_TRACE_DEMO_SCENARIOS.filter((s) => s.sampleId === activeSampleId) : []),
+    [activeSampleId, sourceMeta.isDemo],
+  );
+
+  // Keep trace inputs cleanly initialized when switching program / sample
+  useEffect(() => {
+    setTraceResult(null);
+    setTraceError(null);
+    setTraceScenarioId('');
+    const defaults: Record<string, string> = {};
+    for (const p of traceParamSpecs) {
+      if (p.defaultValue !== undefined) defaults[p.name] = p.defaultValue;
+    }
+    if (sourceMeta.isDemo) {
+      const firstScen = ABAP_FLOW_TRACE_DEMO_SCENARIOS.find((s) => s.sampleId === activeSampleId);
+      if (firstScen) {
+        Object.assign(defaults, firstScen.inputs);
+        setTraceScenarioId(firstScen.id);
+      }
+    }
+    setTraceInputs(defaults);
+  }, [activeSampleId, sourceMeta.isDemo, sourceMeta.objectName, traceParamSpecs]);
+
+  const handleRunTrace = useCallback(
+    async (inputsOverride?: Record<string, string>, scenarioIdOverride?: string) => {
+      const effectiveInputs = inputsOverride ?? traceInputs;
+      if (inputsOverride) setTraceInputs(inputsOverride);
+      if (scenarioIdOverride !== undefined) setTraceScenarioId(scenarioIdOverride);
+      setTraceRunning(true);
+      setTraceError(null);
+      try {
+        let res: AbapFlowTraceResult;
+        if (sourceMeta.isDemo) {
+          res = await traceAbapLogicFlow(sourceText, graph, {
+            inputs: effectiveInputs,
+            querySql: createDemoFlowSqlExecutor(),
+            entryUnitId: viewMode === 'detail' && activeUnitId !== 'ALL' ? activeUnitId : undefined,
+            isDemo: true,
+          });
+        } else {
+          res = await abapDiffApi.traceSapAbapFlow({
+            serverName: sourceMeta.serverName || selectedServer,
+            objectName: sourceMeta.objectName,
+            objectType: sourceMeta.objectType,
+            sourceText,
+            inputs: effectiveInputs,
+            entryUnitId: viewMode === 'detail' && activeUnitId !== 'ALL' ? activeUnitId : undefined,
+          });
+        }
+        setTraceResult(res);
+        setTraceIterIdx(res.activeIterationIndex ?? 0);
+        setTraceStepsExpanded(true);
+        if (res.blockedNodeId && viewMode === 'detail' && res.blockedUnitId === activeUnitId) {
+          setSelectedNodeId(res.blockedNodeId);
+          setShowSourceDrawer(true);
+        }
+      } catch (err) {
+        setTraceError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setTraceRunning(false);
+      }
+    },
+    [activeUnitId, graph, selectedServer, sourceMeta, sourceText, traceInputs, viewMode],
+  );
+
+  const handleJumpToTraceTarget = useCallback(
+    (unitId?: string, nodeId?: string) => {
+      if (unitId) {
+        setViewMode('detail');
+        setActiveUnitId(unitId);
+        setPan({ x: 0, y: 0 });
+      }
+      if (nodeId) {
+        setSelectedNodeId(nodeId);
+        setShowSourceDrawer(true);
+      }
+    },
+    [],
+  );
+
+  // Active view projection: switches instantaneously across scanned loop rows with zero re-querying!
+  const activeTraceView = useMemo(() => {
+    if (!traceResult) return null;
+    const iters = traceResult.loopIterations;
+    if (iters && iters.length > 0) {
+      const picked = iters[traceIterIdx] ?? iters[0];
+      return {
+        outcome: picked.outcome,
+        headline: picked.headline,
+        blockedLine: picked.blockedLine,
+        blockedMessage: picked.blockedMessage,
+        blockedNodeId: picked.blockedNodeId,
+        blockedUnitId: picked.blockedUnitId,
+        nodeResults: picked.nodeResults,
+        unitStatuses: picked.unitStatuses,
+        hitTableNames: picked.hitTableNames,
+        hitOutputNames: picked.hitOutputNames,
+        steps: picked.steps,
+      };
+    }
+    return {
+      outcome: traceResult.outcome,
+      headline: traceResult.headline,
+      blockedLine: traceResult.blockedLine,
+      blockedMessage: traceResult.blockedMessage,
+      blockedNodeId: traceResult.blockedNodeId,
+      blockedUnitId: traceResult.blockedUnitId,
+      nodeResults: traceResult.nodeResults,
+      unitStatuses: traceResult.unitStatuses,
+      hitTableNames: traceResult.hitTableNames,
+      hitOutputNames: traceResult.hitOutputNames,
+      steps: traceResult.steps,
+    };
+  }, [traceIterIdx, traceResult]);
+
+  const resolveNodeTrace = useCallback(
+    (node: AbapFlowLayoutNode): { status: AbapFlowTraceNodeStatus; badgeText?: string; detail?: AbapFlowTraceNodeResult } | null => {
+      if (!activeTraceView) return null;
+      if (node.kind === 'unit_card' && node.unitId) {
+        const st = activeTraceView.unitStatuses[node.unitId] ?? 'skipped';
+        const badgeText = st === 'blocked' ? '内部阻断' : st === 'hit' ? '已执行' : '未走到';
+        return { status: st, badgeText };
+      }
+      if (node.kind === 'input') {
+        return { status: 'hit', badgeText: '已代入' };
+      }
+      if (node.kind === 'table_read') {
+        const hit = activeTraceView.hitTableNames.includes(node.title.toUpperCase());
+        return { status: hit ? 'hit' : 'skipped', badgeText: hit ? '已查表' : undefined };
+      }
+      if (node.kind === 'table_write' || node.kind === 'bapi_out' || node.kind === 'alv_out') {
+        const hit = activeTraceView.hitOutputNames.includes(node.title.toUpperCase()) || activeTraceView.hitOutputNames.includes(node.title);
+        return {
+          status: hit ? (node.kind === 'alv_out' ? 'hit' : 'simulated') : 'skipped',
+          badgeText: hit ? (node.kind === 'alv_out' ? '已触达' : '触达(不写库)') : undefined,
+        };
+      }
+      if (node.kind === 'error_out') {
+        const hit =
+          activeTraceView.hitOutputNames.includes(node.title) ||
+          Boolean(activeTraceView.blockedMessage && activeTraceView.blockedMessage.toUpperCase().includes(node.title.toUpperCase()));
+        return { status: hit ? 'blocked' : 'skipped', badgeText: hit ? '触发阻断' : undefined };
+      }
+      const direct = activeTraceView.nodeResults[node.id];
+      if (!direct) return { status: 'skipped' };
+      return { status: direct.status, badgeText: direct.badgeText, detail: direct };
+    },
+    [activeTraceView],
   );
 
   const textPoolMasterProg = useMemo(() => {
@@ -1108,6 +1315,12 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     return computeAbapFlowLayout(graph, activeUnitId, { coreOnly });
   }, [activeUnitId, coreOnly, graph, viewMode]);
 
+  const layoutNodeMap = useMemo(() => {
+    const m = new Map<string, AbapFlowLayoutNode>();
+    for (const n of layout.nodes) m.set(n.id, n);
+    return m;
+  }, [layout.nodes]);
+
   const sourceLines = useMemo(() => (sourceText || '').split(/\r?\n/), [sourceText]);
 
   const selectedNode = useMemo(
@@ -1246,6 +1459,52 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     setZoom((z) => Math.max(0.55, Math.min(1.6, Number((z + delta).toFixed(2)))));
   };
 
+  const handleDrawerResizeStart = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = drawerWidthRef.current;
+    const containerWidth = mainSplitRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+    const maxWidth = Math.max(320, Math.min(containerWidth - 200, Math.round(containerWidth * 0.82)));
+
+    setResizingDrawer(true);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const delta = startX - ev.clientX;
+      const next = Math.max(MIN_DRAWER_WIDTH, Math.min(maxWidth, Math.round(startWidth + delta)));
+      setDrawerWidth(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      setResizingDrawer(false);
+      try {
+        window.localStorage?.setItem(FLOW_DRAWER_WIDTH_KEY, String(drawerWidthRef.current));
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, []);
+
+  const handleDrawerWidthReset = useCallback(() => {
+    setDrawerWidth(DEFAULT_DRAWER_WIDTH);
+    try {
+      window.localStorage?.setItem(FLOW_DRAWER_WIDTH_KEY, String(DEFAULT_DRAWER_WIDTH));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const handleSourceLineClick = useCallback(
     (lineNo: number) => {
       const matched = layout.nodes.find(
@@ -1260,15 +1519,19 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
 
   const renderNodeCard = (node: AbapFlowLayoutNode) => {
     const isSelected = selectedNodeId === node.id;
-    const isDimmed = Boolean(activeNodeIds && !activeNodeIds.has(node.id));
+    const traceInfo = resolveNodeTrace(node);
+    const isDimmedBySelection = Boolean(activeNodeIds && !activeNodeIds.has(node.id));
+    const isDimmedByTrace = Boolean(traceInfo && traceInfo.status === 'skipped' && !isSelected);
+    const isDimmed = isDimmedBySelection || isDimmedByTrace;
     const isHighlighted = Boolean(activeNodeIds && activeNodeIds.has(node.id) && !isSelected);
     const isMacroCard = node.kind === 'unit_card';
     const originInfo = lineOrigins?.[node.startLine - 1];
+    const traceCls = traceInfo ? `trace-${traceInfo.status}` : '';
 
     return (
       <div
         key={node.id}
-        className={`abap-flow-node kind-${node.kind} ${isSelected ? 'selected' : ''} ${isHighlighted ? 'connected' : ''} ${isDimmed ? 'dimmed' : ''}`}
+        className={`abap-flow-node kind-${node.kind} ${traceCls} ${isSelected ? 'selected' : ''} ${isHighlighted ? 'connected' : ''} ${isDimmed ? 'dimmed' : ''}`}
         style={{
           left: node.x,
           top: node.y,
@@ -1291,11 +1554,17 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           <span className="abap-flow-node-title" title={node.title}>
             {node.title}
           </span>
-          {node.badge && <span className={`abap-flow-node-badge kind-${node.kind}`}>{node.badge}</span>}
+          {traceInfo?.badgeText && traceInfo.status !== 'skipped' ? (
+            <span className={`abap-flow-trace-pill st-${traceInfo.status}`}>
+              {traceInfo.badgeText}
+            </span>
+          ) : (
+            node.badge && <span className={`abap-flow-node-badge kind-${node.kind}`}>{node.badge}</span>
+          )}
         </div>
         {node.subtitle && (
           <div className="abap-flow-node-sub" title={node.subtitle}>
-            {node.subtitle}
+            {traceInfo?.detail?.resolvedMessage || node.subtitle}
           </div>
         )}
         {node.tags && node.tags.length > 0 && (
@@ -1645,6 +1914,17 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                 >
                   模块流程
                 </button>
+                <button
+                  type="button"
+                  className={`abap-diff-seg-btn ${viewMode === 'funnel' ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewMode('funnel');
+                    setSelectedNodeId(null);
+                    setDeclSelection(null);
+                  }}
+                >
+                  漏单排查
+                </button>
               </>
             )}
             {selModel.totalControls > 0 && (
@@ -1726,6 +2006,14 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                   全量
                 </button>
               </div>
+
+              <button
+                type="button"
+                className={`abap-diff-btn sm ${traceOpen || traceResult ? 'primary' : ''}`}
+                onClick={() => setTraceOpen((v) => !v)}
+              >
+                模拟运行
+              </button>
             </>
           )}
         </div>
@@ -1809,9 +2097,198 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
         </div>
       )}
 
+      {/* Data-Driven Path Tracer Control Strip */}
+      {traceOpen && (viewMode === 'macro' || viewMode === 'detail') && hasFlowLogic && (
+        <div className="abap-flow-tracebar">
+          <div className="abap-flow-tracebar-row">
+            <div className="abap-flow-trace-inputs">
+              {traceParamSpecs.length > 0 ? (
+                traceParamSpecs.map((p) => (
+                  <label key={p.name} className="abap-flow-trace-field" title={p.label || p.fieldRef || p.name}>
+                    <span className="abap-flow-trace-fname">{p.name}</span>
+                    {p.kind === 'CHECKBOX' ? (
+                      <input
+                        type="checkbox"
+                        checked={traceInputs[p.name] === 'X'}
+                        onChange={(e) =>
+                          setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.checked ? 'X' : '' }))
+                        }
+                      />
+                    ) : (
+                      <input
+                        type="text"
+                        className="abap-diff-search"
+                        style={{ width: p.kind === 'SELOPT' ? 116 : 84, height: 24, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
+                        placeholder={p.label || p.name}
+                        value={traceInputs[p.name] ?? ''}
+                        onChange={(e) =>
+                          setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.value.toUpperCase() }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') void handleRunTrace();
+                        }}
+                      />
+                    )}
+                  </label>
+                ))
+              ) : (
+                <span style={{ fontSize: 11.5, color: 'var(--abap-text-3)' }}>
+                  无入口参数，可直接运行
+                </span>
+              )}
+            </div>
+
+            <div className="abap-flow-trace-actions">
+              {demoTraceScenarios.length > 0 && (
+                <div className="abap-flow-trace-scenarios">
+                  {demoTraceScenarios.map((sc) => (
+                    <button
+                      key={sc.id}
+                      type="button"
+                      className={`abap-biz-preset-chip ${traceScenarioId === sc.id ? 'active' : ''}`}
+                      onClick={() => void handleRunTrace(sc.inputs, sc.id)}
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="abap-diff-btn sm primary"
+                disabled={traceRunning}
+                onClick={() => void handleRunTrace()}
+              >
+                {traceRunning ? '运行中...' : '运行'}
+              </button>
+
+              {traceResult && (
+                <button
+                  type="button"
+                  className="abap-diff-btn sm ghost"
+                  onClick={() => {
+                    setTraceResult(null);
+                    setTraceError(null);
+                  }}
+                >
+                  清除
+                </button>
+              )}
+            </div>
+          </div>
+
+          {traceError && (
+            <div style={{ fontSize: 11.5, color: 'var(--abap-err, #dc2626)' }}>{traceError}</div>
+          )}
+
+          {traceResult && activeTraceView && (
+            <div className="abap-flow-trace-summary">
+              <span className={`abap-flow-trace-pill st-${activeTraceView.outcome === 'blocked' ? 'blocked' : 'hit'}`}>
+                {activeTraceView.outcome === 'blocked' ? '阻断' : '通过'}
+              </span>
+              <strong style={{ fontSize: 12 }}>
+                {traceResult.loopIterations && traceResult.loopIterations.length > 1
+                  ? activeTraceView.headline
+                  : traceResult.headline}
+              </strong>
+              <span style={{ fontSize: 11, color: 'var(--abap-text-3)', fontFamily: 'var(--abap-mono)' }}>
+                {traceResult.durationMs}ms
+              </span>
+              {activeTraceView.blockedUnitId && (
+                <button
+                  type="button"
+                  className="abap-diff-btn sm"
+                  onClick={() =>
+                    handleJumpToTraceTarget(activeTraceView.blockedUnitId, activeTraceView.blockedNodeId)
+                  }
+                >
+                  定位阻断点 →
+                </button>
+              )}
+              {activeTraceView.steps.length > 0 && (
+                <button
+                  type="button"
+                  className="abap-diff-btn sm ghost"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={() => setTraceStepsExpanded((v) => !v)}
+                >
+                  {traceStepsExpanded ? `收起轨迹 (${activeTraceView.steps.length})` : `展开轨迹 (${activeTraceView.steps.length})`}
+                </button>
+              )}
+            </div>
+          )}
+
+          {traceResult?.loopIterations && traceResult.loopIterations.length > 1 && (
+            <div className="abap-flow-trace-iters">
+              <span className="abap-flow-trace-iter-title">
+                循环行 ({traceResult.loopIterations.length}/{traceResult.loopTotalRows ?? traceResult.loopIterations.length})
+              </span>
+              {traceResult.loopIterations.map((it) => {
+                const isAct = it.rowIndex === traceIterIdx;
+                return (
+                  <button
+                    key={it.rowIndex}
+                    type="button"
+                    className={`abap-flow-trace-iter-btn st-${it.outcome === 'blocked' ? 'blocked' : 'hit'} ${isAct ? 'active' : ''}`}
+                    title={it.headline}
+                    onClick={() => {
+                      setTraceIterIdx(it.rowIndex);
+                      if (it.blockedNodeId && viewMode === 'detail' && it.blockedUnitId === activeUnitId) {
+                        setSelectedNodeId(it.blockedNodeId);
+                      }
+                    }}
+                  >
+                    <span className={`abap-biz-dot ${it.outcome === 'blocked' ? 'err' : 'ok'}`} />
+                    <span>{it.label}</span>
+                    {it.outcome === 'blocked' && it.blockedMessage && (
+                      <span className="abap-flow-trace-iter-err">{it.blockedMessage.split(' (')[0]}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {traceResult && activeTraceView && traceStepsExpanded && activeTraceView.steps.length > 0 && (
+            <div className="abap-flow-trace-steps">
+              {activeTraceView.steps.map((st) => (
+                <button
+                  key={st.seq}
+                  type="button"
+                  className={`abap-flow-trace-step st-${st.status}`}
+                  title={`${st.unitName || ''} L${st.line} · ${st.detail}`}
+                  onClick={() => handleJumpToTraceTarget(st.unitId, st.nodeId)}
+                >
+                  <span className="abap-flow-trace-seq">{st.seq}</span>
+                  <span>{st.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Split: Flow Canvas / Selection-Screen Simulator / Data Model Canvas + Synced Source Drawer */}
-      <div className="abap-flow-main">
-        {viewMode === 'screen' ? (
+      <div ref={mainSplitRef} className="abap-flow-main">
+        {viewMode === 'funnel' ? (
+          <AbapMissingDocFunnelView
+            serverName={sourceMeta.serverName || selectedServer}
+            objectName={graph.objectName}
+            sourceText={sourceText}
+            isDemo={sourceMeta.isDemo}
+            lineOrigins={lineOrigins}
+            paramSpecs={traceParamSpecs}
+            inputs={traceInputs}
+            onChangeInputs={setTraceInputs}
+            selectedLine={declSelection?.startLine ?? null}
+            onSelectRange={(startLine, endLine, title, detail) => {
+              setDeclSelection({ startLine, endLine, title, detail });
+              if (!showSourceDrawer) setShowSourceDrawer(true);
+            }}
+            onOpenTable={onOpenTableInBusiness}
+          />
+        ) : viewMode === 'screen' ? (
           <AbapSelectionScreenPreview
             objectName={graph.objectName}
             model={selModel}
@@ -1928,25 +2405,67 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     </marker>
                   ),
                 )}
+                <marker id="flow-arr-trace-hit" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#16a34a" />
+                </marker>
+                <marker id="flow-arr-trace-blocked" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#dc2626" />
+                </marker>
+                <marker id="flow-arr-trace-sim" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
+                </marker>
               </defs>
 
               {layout.edges.map((e) => {
                 const isAct = activeEdgeIds ? activeEdgeIds.has(e.id) : false;
-                const isDim = Boolean(activeEdgeIds && !isAct);
-                const color = EDGE_COLORS[e.kind] || '#64748b';
-                const dashed = e.kind === 'error' || e.kind === 'branch_false';
+                const isDimBySel = Boolean(activeEdgeIds && !isAct);
+                let strokeColor = EDGE_COLORS[e.kind] || '#64748b';
+                let markerId = `flow-arr-${e.kind}`;
+                let strokeW = isAct ? 2.4 : 1.4;
+                let opacity = isDimBySel ? 0.14 : isAct ? 1 : 0.65;
+                let dashed = e.kind === 'error' || e.kind === 'branch_false';
+
+                if (traceResult) {
+                  const fromNode = layoutNodeMap.get(e.from);
+                  const toNode = layoutNodeMap.get(e.to);
+                  const ft = fromNode ? resolveNodeTrace(fromNode) : null;
+                  const tt = toNode ? resolveNodeTrace(toNode) : null;
+                  const bothLive = Boolean(ft && tt && ft.status !== 'skipped' && tt.status !== 'skipped');
+                  if (bothLive && !isDimBySel) {
+                    if (tt!.status === 'blocked' || e.kind === 'error') {
+                      strokeColor = '#dc2626';
+                      markerId = 'flow-arr-trace-blocked';
+                      strokeW = 2.6;
+                      dashed = false;
+                    } else if (tt!.status === 'simulated' || ft!.status === 'simulated') {
+                      strokeColor = '#7c3aed';
+                      markerId = 'flow-arr-trace-sim';
+                      strokeW = 2.2;
+                      dashed = false;
+                    } else {
+                      strokeColor = '#16a34a';
+                      markerId = 'flow-arr-trace-hit';
+                      strokeW = 2.4;
+                      dashed = false;
+                    }
+                    opacity = 1;
+                  } else {
+                    opacity = 0.12;
+                  }
+                }
+
                 return (
-                  <g key={e.id} style={{ opacity: isDim ? 0.14 : isAct ? 1 : 0.65 }}>
+                  <g key={e.id} style={{ opacity }}>
                     <path
                       d={e.path}
                       fill="none"
-                      stroke={color}
-                      strokeWidth={isAct ? 2.4 : 1.4}
+                      stroke={strokeColor}
+                      strokeWidth={strokeW}
                       strokeDasharray={dashed ? '5 3' : undefined}
-                      markerEnd={`url(#flow-arr-${e.kind})`}
+                      markerEnd={`url(#${markerId})`}
                     />
                     {e.label && (
-                      <text x={e.labelX} y={e.labelY} fontSize="10" fontWeight="600" fill={color}>
+                      <text x={e.labelX} y={e.labelY} fontSize="10" fontWeight="600" fill={strokeColor}>
                         {e.label}
                       </text>
                     )}
@@ -1962,7 +2481,16 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
 
         {/* Right Synced Windowed ABAP Source Drawer */}
         {showSourceDrawer && (
-          <div className="abap-flow-drawer">
+          <>
+            <div
+              className={`abap-flow-resizer ${resizingDrawer ? 'active' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              title="左右拖动调整源码宽度，双击恢复默认"
+              onMouseDown={handleDrawerResizeStart}
+              onDoubleClick={handleDrawerWidthReset}
+            />
+            <div className="abap-flow-drawer" style={{ width: drawerWidth }}>
             <div className="abap-flow-drawer-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                 <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 12 }}>
@@ -2007,6 +2535,60 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     {selectedNode.riskHint}
                   </div>
                 )}
+                {(() => {
+                  const selTrace = resolveNodeTrace(selectedNode);
+                  const d = selTrace?.detail;
+                  if (!selTrace) return null;
+                  const sampleCols = d?.sampleRows?.[0] ? Object.keys(d.sampleRows[0]).slice(0, 6) : [];
+                  return (
+                    <div className="abap-flow-trace-inspect">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span className={`abap-flow-trace-pill st-${selTrace.status}`}>
+                          {selTrace.badgeText || selTrace.status}
+                        </span>
+                        {d?.detail && (
+                          <span style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{d.detail}</span>
+                        )}
+                      </div>
+                      {d?.sql && (
+                        <code className="abap-flow-trace-sql">{d.sql}</code>
+                      )}
+                      {d?.sampleRows && d.sampleRows.length > 0 && sampleCols.length > 0 && (
+                        <div className="abap-flow-trace-tbl-wrap">
+                          <table className="abap-flow-trace-tbl">
+                            <thead>
+                              <tr>
+                                {sampleCols.map((col) => (
+                                  <th key={col}>{col}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {d.sampleRows.map((row, rIdx) => (
+                                <tr key={rIdx}>
+                                  {sampleCols.map((col) => (
+                                    <td key={col}>{String(row[col] ?? '')}</td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      {d?.variablesSnapshot && Object.keys(d.variablesSnapshot).length > 0 && (
+                        <div className="abap-flow-trace-vars">
+                          {Object.entries(d.variablesSnapshot)
+                            .slice(0, 8)
+                            .map(([k, v]) => (
+                              <span key={k} className="abap-detective-chip-mono">
+                                {k}={v}
+                              </span>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ) : declSelection ? (
               <div className="abap-flow-inspector">
@@ -2027,7 +2609,8 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               onExpandFull={() => setShowFullSource(true)}
               onLineClick={handleSourceLineClick}
             />
-          </div>
+            </div>
+          </>
         )}
       </div>
 

@@ -75,7 +75,21 @@ import {
   rankFlowSearchHits,
   upsertFlowFavorite,
 } from '../client/abap-flow-favorites.ts';
-import { ABAP_FLOW_DEMO_SAMPLES } from '../client/abap-flow-samples.ts';
+import {
+  compileAbapSelectToOpenSql,
+  evaluateAbapCondition,
+  executeAbapReadTable,
+  extractFlowTraceParams,
+  traceAbapLogicFlow,
+} from '../shared/abap-flow-tracer.ts';
+import {
+  detectMissingDocTargets,
+  diagnoseAbapMissingDoc,
+} from '../shared/abap-missing-doc-analyzer.ts';
+import {
+  ABAP_FLOW_DEMO_SAMPLES,
+  createDemoFlowSqlExecutor,
+} from '../client/abap-flow-samples.ts';
 import {
   compileGoodsMvtBapi,
   compileMaterialSaveBapi,
@@ -87,16 +101,32 @@ import {
   parseSapErrorInput,
 } from '../shared/sap-error-detective-helpers.ts';
 import {
+  analyzeBapiSignatureMeta,
+  autoPadBapiAlphaValues,
+  autoSyncXFlags,
+  compileBapiExtensionInTable,
+  diffDbSnapshots,
+  generateProductionAbapBapiCode,
+  mapHydratedDocToBapiPayload,
+  packBapiExtensionEntry,
+  runBapiPreflightCheck,
+  synthesizeBapiVerdict,
+} from '../shared/sap-bapi-verifier.ts';
+import {
   cloneSapDocForSandbox,
   compareSapTableData,
   describeSapFunction,
+  diagnoseSapMissingDoc,
   executeSapFunction,
+  getSapBapiTeStructure,
   getSapDiagContextOptions,
   getSapDocumentPanorama,
   getSapProgramTexts,
   getSapRelatedTables,
   getSapSandboxOptions,
   getSapTableSchema,
+  hydrateSapBapiFromDoc,
+  inspectSapBapi,
   investigateSapError,
   listSapAppLogs,
   listSapJobs,
@@ -104,6 +134,8 @@ import {
   querySapTableData,
   readSapSpool,
   searchSapTablesByFieldText,
+  traceSapAbapFlow,
+  verifySapBapi,
 } from './sap-business.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
@@ -1758,6 +1790,800 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
       assert.equal(cloneOut.json.header?.compCode, 'CN01');
       assert.equal(cloneOut.json.header?.vendor, '810082');
       assert.equal(cloneOut.json.items?.[0]?.material, '47010903');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B20: inspects BAPI DNA/DDIC structs, catches silent failures (*X / COMMIT), verifies DB diff & generates ABAP snippet', async () => {
+    const sampleParams = [
+      { name: 'PURCHASEORDER', paramType: 'I' as const, structure: 'BAPIMEPOHEADER-PO_NUMBER', optional: false },
+      { name: 'POHEADER', paramType: 'I' as const, structure: 'BAPIMEPOHEADER', optional: true },
+      { name: 'POHEADERX', paramType: 'I' as const, structure: 'BAPIMEPOHEADERX', optional: true },
+      { name: 'TESTRUN', paramType: 'I' as const, structure: 'BAPIFLAG-BAPIFLAG', optional: true },
+      { name: 'POITEM', paramType: 'T' as const, structure: 'BAPIMEPOITEM', optional: true },
+      { name: 'POITEMX', paramType: 'T' as const, structure: 'BAPIMEPOITEMX', optional: true },
+      { name: 'RETURN', paramType: 'T' as const, structure: 'BAPIRET2', optional: true },
+    ];
+
+    const dna = analyzeBapiSignatureMeta('BAPI_PO_CHANGE', sampleParams);
+    assert.equal(dna.isBapi, true);
+    assert.equal(dna.supportsTestRun, true);
+    assert.equal(dna.requiresCommit, true);
+    assert.equal(dna.returnParam, 'RETURN');
+    assert.equal(dna.returnParamType, 'T');
+    assert.equal(dna.xPairs.length, 2);
+    assert.equal(dna.suggestedVerify?.tableName, 'EKKO');
+
+    // Preflight catches missing *X flag & unpadded ALPHA vendor
+    const rawParams = {
+      PURCHASEORDER: '4500155753',
+      POHEADER: { PUR_GROUP: '002', VENDOR: '810082' },
+    };
+    const rawTables = {
+      POITEM: [{ PO_ITEM: '00010', QUANTITY: '20' }],
+    };
+    const issuesBefore = runBapiPreflightCheck({
+      functionName: 'BAPI_PO_CHANGE',
+      inspect: { ...dna, params: sampleParams },
+      params: rawParams,
+      tables: rawTables,
+      mode: 'abap',
+      testRun: false,
+      commit: true,
+    });
+    assert.ok(issuesBefore.some((i) => i.code === 'MISSING_X_FLAG' && i.paramName === 'POHEADERX'));
+    assert.ok(issuesBefore.some((i) => i.code === 'MISSING_X_FLAG' && i.paramName === 'POITEMX'));
+    assert.ok(issuesBefore.some((i) => i.code === 'UNPADDED_ALPHA' && i.fieldName === 'VENDOR'));
+
+    // Auto-fix *X flags + ALPHA padding clears preflight cleanly
+    const xSynced = autoSyncXFlags(rawParams, rawTables, dna.xPairs);
+    assert.ok(xSynced.fixedCount >= 3);
+    assert.equal((xSynced.params.POHEADERX as any).PUR_GROUP, 'X');
+    assert.equal((xSynced.tables.POITEMX as any)[0].PO_ITEMX, 'X');
+    assert.equal((xSynced.tables.POITEMX as any)[0].QUANTITY, 'X');
+
+    const padded = autoPadBapiAlphaValues(xSynced.params, xSynced.tables);
+    assert.equal((padded.params.POHEADER as any).VENDOR, '0000810082');
+
+    const issuesAfter = runBapiPreflightCheck({
+      functionName: 'BAPI_PO_CHANGE',
+      inspect: { ...dna, params: sampleParams },
+      params: padded.params,
+      tables: padded.tables,
+      mode: 'abap',
+      testRun: false,
+      commit: true,
+    });
+    assert.equal(issuesAfter.length, 0);
+
+    // Silent failure verdict when BAPI returns S but DB snapshot did not change
+    const unchangedProof = diffDbSnapshots(
+      'EKKO',
+      "EBELN = '4500155753'",
+      [{ EBELN: '4500155753', EKGRP: '001' }],
+      [{ EBELN: '4500155753', EKGRP: '001' }],
+    );
+    assert.equal(unchangedProof.changed, false);
+    const silentVerdict = synthesizeBapiVerdict({
+      functionName: 'BAPI_PO_CHANGE',
+      testRun: false,
+      commit: true,
+      mode: 'abap',
+      returnMessages: [{ type: 'S', id: '06', number: '022', message: '未做任何更改' }],
+      preflightIssues: issuesBefore,
+      dbProof: unchangedProof,
+      sm13Failures: [],
+    });
+    assert.equal(silentVerdict.status, 'silent_failure');
+
+    // Verified write verdict when DB diff detects field change
+    const changedProof = diffDbSnapshots(
+      'EKKO',
+      "EBELN = '4500155753'",
+      [{ EBELN: '4500155753', EKGRP: '001' }],
+      [{ EBELN: '4500155753', EKGRP: '002' }],
+      { EKGRP: '采购组' },
+    );
+    assert.equal(changedProof.changed, true);
+    assert.equal(changedProof.fieldDiffs.length, 1);
+    assert.equal(changedProof.fieldDiffs[0].field, 'EKGRP');
+    const verifiedVerdict = synthesizeBapiVerdict({
+      functionName: 'BAPI_PO_CHANGE',
+      testRun: false,
+      commit: true,
+      mode: 'abap',
+      returnMessages: [{ type: 'S', id: '06', number: '023', message: 'PO 4500155753 changed' }],
+      preflightIssues: [],
+      dbProof: changedProof,
+      sm13Failures: [],
+    });
+    assert.equal(verifiedVerdict.status, 'verified_write');
+
+    // Production ABAP snippet contains CALL FUNCTION + COMMIT + ROLLBACK
+    const abapCode = generateProductionAbapBapiCode({
+      functionName: 'BAPI_PO_CHANGE',
+      params: padded.params,
+      tables: padded.tables,
+      inspect: { ...dna, params: sampleParams },
+      testRun: false,
+      commit: true,
+    });
+    assert.match(abapCode, /CALL FUNCTION 'BAPI_PO_CHANGE'/);
+    assert.match(abapCode, /BAPI_TRANSACTION_COMMIT/);
+    assert.match(abapCode, /BAPI_TRANSACTION_ROLLBACK/);
+
+    // End-to-end HTTP routes: GET /sap/biz/bapi-inspect & POST /sap/biz/bapi-verify
+    const { ctx, registeredTools } = createBizHarness();
+    let ekkoQueryCount = 0;
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        if (args?.action === 'analyze' && args?.params?.type === 'execute_abap') {
+          assert.match(String(args.params.code), /CALL FUNCTION 'BAPI_PO_CHANGE'/);
+          assert.match(String(args.params.code), /BAPI_TRANSACTION_COMMIT/);
+          return wrap([{ TYPE: 'S', ID: '06', NUMBER: '023', MESSAGE: '标准采购订单 4500155753 已更改' }]);
+        }
+        const sql = String(args?.params?.sql_query ?? '').toUpperCase();
+        if (sql.includes('FROM FUPARAREF')) {
+          return wrap({
+            Rows: [
+              { PARAMETER: 'PURCHASEORDER', PARAMTYPE: 'I', STRUCTURE: 'BAPIMEPOHEADER-PO_NUMBER', OPTIONAL: '' },
+              { PARAMETER: 'POHEADER', PARAMTYPE: 'I', STRUCTURE: 'BAPIMEPOHEADER', OPTIONAL: 'X' },
+              { PARAMETER: 'POHEADERX', PARAMTYPE: 'I', STRUCTURE: 'BAPIMEPOHEADERX', OPTIONAL: 'X' },
+              { PARAMETER: 'TESTRUN', PARAMTYPE: 'I', STRUCTURE: 'BAPIFLAG-BAPIFLAG', OPTIONAL: 'X' },
+              { PARAMETER: 'RETURN', PARAMTYPE: 'T', STRUCTURE: 'BAPIRET2', OPTIONAL: 'X' },
+            ],
+          });
+        }
+        if (sql.includes('FROM TFTIT')) {
+          return wrap({ Rows: [{ STEXT: '修改采购订单' }] });
+        }
+        if (sql.includes('FROM DD03L') && sql.includes("TABNAME = 'BAPIMEPOHEADER'")) {
+          return wrap({
+            Rows: [
+              { FIELDNAME: 'PUR_GROUP', DATATYPE: 'CHAR', LENG: 3, DDTEXT: '采购组', KEYFLAG: '' },
+              { FIELDNAME: 'VENDOR', DATATYPE: 'CHAR', LENG: 10, DDTEXT: '供应商', KEYFLAG: '' },
+            ],
+          });
+        }
+        if (sql.includes('FROM DD03L') && sql.includes("TABNAME = 'EKKO'")) {
+          return wrap({
+            Rows: [
+              { FIELDNAME: 'EBELN', DATATYPE: 'CHAR', LENG: 10, DDTEXT: '采购凭证号', KEYFLAG: 'X' },
+              { FIELDNAME: 'EKGRP', DATATYPE: 'CHAR', LENG: 3, DDTEXT: '采购组', KEYFLAG: '' },
+            ],
+          });
+        }
+        if (sql.includes('FROM EKKO') && sql.includes('WHERE')) {
+          ekkoQueryCount += 1;
+          return wrap({
+            Rows: [{ EBELN: '4500155753', EKGRP: ekkoQueryCount === 1 ? '001' : '002' }],
+          });
+        }
+        if (sql.includes('FROM EKKO')) {
+          return wrap({
+            Rows: [{ EBELN: '4500155753', BSART: 'NB', BUKRS: 'CN01', LIFNR: '0000810082' }],
+          });
+        }
+        if (sql.includes('FROM VBHDR')) {
+          return wrap({ Rows: [] });
+        }
+        return wrap({ Rows: [] });
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-bv-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        inspectSapBapi: (q) => inspectSapBapi(ctx as any, q),
+        verifySapBapi: (q) => verifySapBapi(ctx as any, store, q),
+      });
+
+      const inspectR = makeRes();
+      await handler(
+        makeReq('GET', '/dsh-abap-diff/sap/biz/bapi-inspect?server=abap-adt-cspc&name=BAPI_PO_CHANGE'),
+        inspectR.res,
+      );
+      const inspectOut = inspectR.read();
+      assert.equal(inspectOut.status, 200);
+      assert.equal(inspectOut.json.functionName, 'BAPI_PO_CHANGE');
+      assert.equal(inspectOut.json.supportsTestRun, true);
+      assert.equal(inspectOut.json.xPairs?.[0]?.xParam, 'POHEADERX');
+      assert.equal(inspectOut.json.structFields?.BAPIMEPOHEADER?.[0]?.fieldName, 'PUR_GROUP');
+      assert.equal(inspectOut.json.recentDocs?.[0]?.docNumber, '4500155753');
+
+      const verifyR = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/bapi-verify', {
+          serverName: 'abap-adt-cspc',
+          functionName: 'BAPI_PO_CHANGE',
+          params: padded.params,
+          tables: {},
+          mode: 'abap',
+          testRun: false,
+          commit: true,
+          verifyTable: 'EKKO',
+          verifyWhere: "EBELN = '4500155753'",
+        }),
+        verifyR.res,
+      );
+      const verifyOut = verifyR.read();
+      assert.equal(verifyOut.status, 200);
+      assert.equal(verifyOut.json.verdict?.status, 'verified_write');
+      assert.equal(verifyOut.json.dbProof?.changed, true);
+      assert.equal(verifyOut.json.dbProof?.fieldDiffs?.[0]?.field, 'EKGRP');
+      assert.equal(verifyOut.json.dbProof?.fieldDiffs?.[0]?.before, '001');
+      assert.equal(verifyOut.json.dbProof?.fieldDiffs?.[0]?.after, '002');
+      assert.match(String(verifyOut.json.abapSnippet), /BAPI_TRANSACTION_COMMIT/);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B21: byte-aligns EXTENSIONIN (VALUEPART1..4 + *X), catches missing TE *X, reverse-hydrates live docs & serves HTTP routes', async () => {
+    const teHeaderFields = [
+      { fieldName: 'PO_NUMBER', dataType: 'CHAR', length: 10, isKey: true },
+      { fieldName: 'ZZ_CONTRACT', dataType: 'CHAR', length: 20 },
+      { fieldName: 'ZZ_PROJ_CODE', dataType: 'CHAR', length: 12 },
+      { fieldName: 'ZZ_URGENT', dataType: 'CHAR', length: 1 },
+    ];
+    const teHeaderXFields = [
+      { fieldName: 'PO_NUMBER', dataType: 'CHAR', length: 10, isKey: true },
+      { fieldName: 'ZZ_CONTRACT', dataType: 'CHAR', length: 1 },
+      { fieldName: 'ZZ_PROJ_CODE', dataType: 'CHAR', length: 1 },
+      { fieldName: 'ZZ_URGENT', dataType: 'CHAR', length: 1 },
+    ];
+
+    // 1. Byte-aligned packing + paired BAPI_TE_MEPOHEADERX generation
+    const packed = packBapiExtensionEntry(
+      {
+        id: 'e1',
+        structure: 'BAPI_TE_MEPOHEADER',
+        xStructure: 'BAPI_TE_MEPOHEADERX',
+        autoX: true,
+        values: {
+          PO_NUMBER: '4500155753',
+          ZZ_CONTRACT: 'CT-2026-889',
+          ZZ_PROJ_CODE: 'PJ-C3PC',
+          ZZ_URGENT: 'X',
+        },
+      },
+      teHeaderFields,
+      teHeaderXFields,
+      ['PO_NUMBER'],
+    );
+    assert.equal(packed.totalLength, 43);
+    assert.equal(packed.overflowFields.length, 0);
+    assert.equal(packed.dataRow.STRUCTURE, 'BAPI_TE_MEPOHEADER');
+    assert.equal(packed.dataRow.VALUEPART1, '4500155753CT-2026-889         PJ-C3PC     X');
+    assert.equal(packed.xRow?.STRUCTURE, 'BAPI_TE_MEPOHEADERX');
+    assert.equal(packed.xRow?.VALUEPART1, '4500155753XXX');
+
+    // 2. Overflow detection + 240-char split into VALUEPART2
+    const longPacked = packBapiExtensionEntry(
+      {
+        id: 'e2',
+        structure: 'ZLONG_TE',
+        autoX: false,
+        values: { KEY1: '12', TEXT1: 'A'.repeat(235), TEXT2: 'HELLO' },
+      },
+      [
+        { fieldName: 'KEY1', dataType: 'NUMC', length: 5, isKey: true },
+        { fieldName: 'TEXT1', dataType: 'CHAR', length: 238 },
+        { fieldName: 'TEXT2', dataType: 'CHAR', length: 10 },
+      ],
+    );
+    assert.equal(longPacked.dataRow.VALUEPART1.slice(0, 5), '00012');
+    assert.equal(longPacked.dataRow.VALUEPART1.length, 240);
+    assert.equal(longPacked.dataRow.VALUEPART2, '   HELLO');
+
+    // 3. Preflight catches missing paired BAPI_TE_MEPOHEADERX row
+    const extIssues = runBapiPreflightCheck({
+      functionName: 'BAPI_PO_CHANGE',
+      params: { PURCHASEORDER: '4500155753' },
+      tables: {
+        EXTENSIONIN: [packed.dataRow],
+      },
+      mode: 'abap',
+      testRun: false,
+      commit: true,
+    });
+    assert.ok(extIssues.some((i) => i.code === 'EXTENSIONIN_MISSING_X' && i.fieldName === 'BAPI_TE_MEPOHEADERX'));
+
+    // 4. Production ABAP code uses cl_abap_container_utilities=>fill_container_c for structured EXTENSIONIN
+    const extEntry = {
+      id: 'e1',
+      structure: 'BAPI_TE_MEPOHEADER',
+      xStructure: 'BAPI_TE_MEPOHEADERX',
+      autoX: true,
+      values: { PO_NUMBER: '4500155753', ZZ_CONTRACT: 'CT-2026-889' },
+    };
+    const abapExt = generateProductionAbapBapiCode({
+      functionName: 'BAPI_PO_CHANGE',
+      params: { PURCHASEORDER: '4500155753' },
+      tables: { EXTENSIONIN: compileBapiExtensionInTable([extEntry], { BAPI_TE_MEPOHEADER: teHeaderFields, BAPI_TE_MEPOHEADERX: teHeaderXFields }).rows },
+      extensionEntries: [extEntry],
+      testRun: false,
+      commit: true,
+    });
+    assert.match(abapExt, /cl_abap_container_utilities=>fill_container_c/);
+    assert.match(abapExt, /BAPI_TE_MEPOHEADERX/);
+
+    // 5. Pure hydration mapping for PO (with custom ZZ field auto-extraction) & FI (credit negative sign)
+    const poHyd = mapHydratedDocToBapiPayload({
+      functionName: 'BAPI_PO_CHANGE',
+      sourceKind: 'PO',
+      docNumber: '4500155753',
+      headerRow: { EBELN: '4500155753', BUKRS: 'CN01', BSART: 'NB', LIFNR: '810082', EKORG: 'P001', EKGRP: '001', WAERS: 'CNY', ZZ_CONTRACT: 'CT-2026-889' },
+      itemRows: [{ EBELP: '10', MATNR: '47010903', WERKS: 'A050', LGORT: '0001', MENGE: '10', MEINS: 'EA', NETPR: '200' }],
+      teStructFields: { BAPI_TE_MEPOHEADER: teHeaderFields },
+    });
+    assert.equal((poHyd.params.POHEADER as any).VENDOR, '0000810082');
+    assert.equal((poHyd.params.POHEADERX as any).COMP_CODE, 'X');
+    assert.equal(poHyd.extensionEntries.length, 1);
+    assert.equal(poHyd.extensionEntries[0].values.ZZ_CONTRACT, 'CT-2026-889');
+    assert.equal(poHyd.verifyTable, 'EKKO');
+
+    const fiHyd = mapHydratedDocToBapiPayload({
+      functionName: 'BAPI_ACC_DOCUMENT_POST',
+      sourceKind: 'FI',
+      docNumber: '5100000123',
+      headerRow: { BELNR: '5100000123', BUKRS: 'CN01', BLART: 'SA', WAERS: 'CNY' },
+      itemRows: [
+        { HKONT: '66020100', WRBTR: '500', SHKZG: 'S', KOSTL: '1001' },
+        { HKONT: '10020100', WRBTR: '500', SHKZG: 'H' },
+      ],
+    });
+    assert.equal((fiHyd.tables.CURRENCYAMOUNT as any)[0].AMT_DOCCUR, '500.00');
+    assert.equal((fiHyd.tables.CURRENCYAMOUNT as any)[1].AMT_DOCCUR, '-500.00');
+
+    // 6. End-to-end HTTP routes: GET /sap/biz/bapi-te-struct & POST /sap/biz/bapi-hydrate
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const wrap = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        const sql = String(args?.params?.sql_query ?? '').toUpperCase();
+        if (sql.includes("TABNAME = 'BAPI_TE_MEPOHEADER'")) {
+          return wrap({
+            Rows: [
+              { FIELDNAME: 'PO_NUMBER', DATATYPE: 'CHAR', LENG: 10, KEYFLAG: 'X', DDTEXT: '采购凭证号' },
+              { FIELDNAME: 'ZZ_CONTRACT', DATATYPE: 'CHAR', LENG: 20, KEYFLAG: '', DDTEXT: '框架合同号' },
+            ],
+          });
+        }
+        if (sql.includes("TABNAME = 'BAPI_TE_MEPOHEADERX'")) {
+          return wrap({
+            Rows: [
+              { FIELDNAME: 'PO_NUMBER', DATATYPE: 'CHAR', LENG: 10, KEYFLAG: 'X', DDTEXT: '采购凭证号' },
+              { FIELDNAME: 'ZZ_CONTRACT', DATATYPE: 'CHAR', LENG: 1, KEYFLAG: '', DDTEXT: '更新标记' },
+            ],
+          });
+        }
+        if (sql.includes('FROM EKKO')) {
+          return wrap({
+            Rows: [{ EBELN: '4500155753', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', WAERS: 'CNY', ZZ_CONTRACT: 'CT-2026-889' }],
+          });
+        }
+        if (sql.includes('FROM EKPO')) {
+          return wrap({
+            Rows: [{ EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', LGORT: '0001', MENGE: '10', MEINS: 'EA', NETPR: '200' }],
+          });
+        }
+        return wrap({ Rows: [] });
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-bv2-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        getSapBapiTeStructure: (q) => getSapBapiTeStructure(ctx as any, q),
+        hydrateSapBapiFromDoc: (q) => hydrateSapBapiFromDoc(ctx as any, q),
+      });
+
+      const teR = makeRes();
+      await handler(
+        makeReq('GET', '/dsh-abap-diff/sap/biz/bapi-te-struct?server=abap-adt-cspc&structure=BAPI_TE_MEPOHEADER'),
+        teR.res,
+      );
+      const teOut = teR.read();
+      assert.equal(teOut.status, 200);
+      assert.equal(teOut.json.structure, 'BAPI_TE_MEPOHEADER');
+      assert.equal(teOut.json.xStructure, 'BAPI_TE_MEPOHEADERX');
+      assert.equal(teOut.json.fields?.length, 2);
+
+      const hydR = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/bapi-hydrate', {
+          serverName: 'abap-adt-cspc',
+          functionName: 'BAPI_PO_CHANGE',
+          docNumber: '4500155753',
+        }),
+        hydR.res,
+      );
+      const hydOut = hydR.read();
+      assert.equal(hydOut.status, 200);
+      assert.equal(hydOut.json.params?.PURCHASEORDER, '4500155753');
+      assert.equal(hydOut.json.params?.POHEADERX?.COMP_CODE, 'X');
+      assert.equal(hydOut.json.extensionEntries?.[0]?.structure, 'BAPI_TE_MEPOHEADER');
+      assert.equal(hydOut.json.extensionEntries?.[0]?.values?.ZZ_CONTRACT, 'CT-2026-889');
+      assert.equal(hydOut.json.verifyTable, 'EKKO');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B22: traces ABAP logic flow paths with live/demo read-only SQL, lights up hit/blocked branches & serves /sap/biz/flow-trace', async () => {
+    const zmmSample = ABAP_FLOW_DEMO_SAMPLES.find((s) => s.id === 'zmmc0019-bundle')!;
+    const selSrc = zmmSample.includes!.find((i) => i.name === 'ZMMC0019_SEL')!.source;
+    const f01Src = zmmSample.includes!.find((i) => i.name === 'ZMMC0019_F01')!.source;
+    const merged = mergeAbapProgramBundle('ZMMC0019', zmmSample.sourceText, [{ name: 'ZMMC0019_F01', source: f01Src }]);
+    const graph = analyzeAbapLogicFlow(merged.mergedSource, { objectName: 'ZMMC0019', objectType: 'PROG' });
+
+    // 1. Auto-extracts selection-screen parameters from *_SEL + main source (excluding FORM-local IV_* params)
+    const specs = extractFlowTraceParams(merged.mergedSource, [selSrc]);
+    assert.ok(specs.some((p) => p.name === 'S_EBELN' && p.kind === 'SELOPT'));
+    assert.ok(specs.some((p) => p.name === 'P_BUKRS' && p.defaultValue === 'CN01'));
+    assert.ok(specs.some((p) => p.name === 'P_TEST' && p.kind === 'CHECKBOX'));
+    assert.ok(!specs.some((p) => p.name === 'IV_BUKRS' || p.name === 'IV_LIFNR'));
+
+    // 2. Compiles ABAP SELECT with @var & IN @s_ebeln into safe read-only OpenSQL
+    const compiled = compileAbapSelectToOpenSql(
+      'SELECT a~ebeln, b~werks FROM ekko AS a INNER JOIN ekpo AS b ON a~ebeln = b~ebeln INTO TABLE @DATA(lt_po) WHERE a~ebeln IN @s_ebeln AND a~bukrs = @p_bukrs',
+      {
+        scalars: { P_BUKRS: 'CN01' },
+        ranges: { S_EBELN: ['4500155753'] },
+        tables: {},
+        structs: {},
+        sySubrc: 0,
+      },
+    );
+    assert.ok(compiled);
+    assert.match(compiled!.sql, /a~ebeln = '4500155753'/);
+    assert.match(compiled!.sql, /a~bukrs = 'CN01'/);
+
+    // 3. Evaluates compound ABAP conditions cleanly
+    const condTrue = evaluateAbapCondition('sy-subrc <> 0 OR ls_vendor-akont IS INITIAL', {
+      scalars: {},
+      ranges: {},
+      tables: {},
+      structs: { LS_VENDOR: { LIFNR: '0000810099', AKONT: '' } },
+      sySubrc: 0,
+    });
+    assert.equal(condTrue.result, true);
+
+    const demoExec = createDemoFlowSqlExecutor();
+
+    // 4. Scenario A: Missing verify rule (PO 4500155754 -> MATKL=CH99) blocks on ZMM 012
+    const traceRuleErr = await traceAbapLogicFlow(merged.mergedSource, graph, {
+      inputs: { S_EBELN: '4500155754', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(traceRuleErr.outcome, 'blocked');
+    assert.match(traceRuleErr.blockedMessage || '', /ZMM 012/);
+    assert.match(traceRuleErr.blockedMessage || '', /CH99/);
+    assert.ok(traceRuleErr.hitTableNames.includes('EKKO'));
+    assert.ok(traceRuleErr.hitTableNames.includes('ZMM_VERIFY_RULE'));
+    assert.ok(!traceRuleErr.hitOutputNames.includes('BAPI_PO_RELEASE'));
+
+    // 5. Scenario B: Missing vendor FI view (PO 4500155755 -> LIFNR=0000810099) recurses into FRM_CHECK_VENDOR & blocks on ZFI 088
+    const traceFiErr = await traceAbapLogicFlow(merged.mergedSource, graph, {
+      inputs: { S_EBELN: '4500155755', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(traceFiErr.outcome, 'blocked');
+    assert.match(traceFiErr.blockedMessage || '', /ZFI 088/);
+    assert.ok(traceFiErr.hitTableNames.includes('LFA1'));
+
+    // 6. Scenario C: Valid PO 4500155753 completes & simulates reaching BAPI_PO_RELEASE without writing DB
+    const traceOk = await traceAbapLogicFlow(merged.mergedSource, graph, {
+      inputs: { S_EBELN: '4500155753', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(traceOk.outcome, 'completed');
+    assert.ok(traceOk.hitOutputNames.includes('BAPI_PO_RELEASE'));
+    assert.ok(traceOk.hitOutputNames.includes('ZMM_RELEASE_LOG'));
+
+    // 7. End-to-end HTTP route POST /dsh-abap-diff/sap/biz/flow-trace
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const sql = String(args?.params?.sql_query ?? '');
+        const qr = await demoExec(sql, 10);
+        return { content: [{ type: 'text', text: JSON.stringify({ Rows: qr.rows }) }] };
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-ft-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        traceSapAbapFlow: (q) => traceSapAbapFlow(ctx as any, q),
+      });
+
+      const r = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/flow-trace', {
+          serverName: 'abap-adt-cspc',
+          objectName: 'ZMMC0019',
+          objectType: 'PROG',
+          sourceText: merged.mergedSource,
+          inputs: { S_EBELN: '4500155754', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+        }),
+        r.res,
+      );
+      const out = r.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.outcome, 'blocked');
+      assert.match(String(out.json.blockedMessage), /ZMM 012/);
+      assert.ok(out.json.queriesExecuted >= 2);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B23: supports FOR ALL ENTRIES IN, READ TABLE WITH KEY, SQL caching & multi-row LOOP switching', async () => {
+    // 1. FOR ALL ENTRIES IN with empty driver table safely blocks full-table scan
+    const emptyFae = compileAbapSelectToOpenSql(
+      "SELECT werks, matkl, rel_code FROM zmm_verify_rule INTO TABLE @DATA(lt_rules) FOR ALL ENTRIES IN @lt_po WHERE werks = @lt_po-werks AND matkl = @lt_po-matkl AND active = 'X'",
+      { scalars: {}, ranges: {}, tables: { LT_PO: [] }, structs: {}, sySubrc: 0 },
+    );
+    assert.ok(emptyFae);
+    assert.equal(emptyFae!.emptyDriver, true);
+    assert.equal(emptyFae!.faeDriver, 'LT_PO');
+
+    // 2. FOR ALL ENTRIES IN with multi-row driver table compiles distinct IN (...) & normalizes classic space-separated SELECT
+    const liveFae = compileAbapSelectToOpenSql(
+      "SELECT werks matkl rel_code FROM zmm_verify_rule INTO TABLE lt_rules FOR ALL ENTRIES IN lt_po WHERE werks = lt_po-werks AND matkl = lt_po-matkl AND active = 'X'",
+      {
+        scalars: {},
+        ranges: {},
+        tables: {
+          LT_PO: [
+            { WERKS: 'A050', MATKL: 'CH01' },
+            { WERKS: 'A050', MATKL: 'CH99' },
+            { WERKS: 'A050', MATKL: 'CH02' },
+          ],
+        },
+        structs: {},
+        sySubrc: 0,
+      },
+    );
+    assert.ok(liveFae);
+    assert.equal(liveFae!.emptyDriver, undefined);
+    assert.match(liveFae!.sql, /^SELECT werks, matkl, rel_code FROM zmm_verify_rule WHERE /i);
+    assert.match(liveFae!.sql, /werks = 'A050'/);
+    assert.match(liveFae!.sql, /matkl IN \( 'CH01', 'CH99', 'CH02' \)/);
+
+    // 3. In-memory READ TABLE WITH KEY + modern table expression with ALPHA leading-zero tolerance
+    const memEnv = {
+      scalars: {},
+      ranges: {},
+      tables: {
+        LT_LFB1: [{ LIFNR: '0000810082', BUKRS: 'CN01', AKONT: '0022020100' }],
+      },
+      structs: {
+        LS_PO: { LIFNR: '810082', WERKS: 'A050' },
+      },
+      sySubrc: 4,
+    };
+    const rtHit = executeAbapReadTable(
+      'READ TABLE lt_lfb1 INTO DATA(ls_lfb1) WITH KEY lifnr = ls_po-lifnr BINARY SEARCH',
+      memEnv,
+    );
+    assert.ok(rtHit?.hit);
+    assert.equal(memEnv.sySubrc, 0);
+    assert.equal((memEnv.structs as any).LS_LFB1?.AKONT, '0022020100');
+
+    const rtMiss = executeAbapReadTable(
+      "READ TABLE lt_lfb1 INTO DATA(ls_none) WITH KEY lifnr = '999999'",
+      memEnv,
+    );
+    assert.equal(rtMiss?.hit, false);
+    assert.equal(memEnv.sySubrc, 4);
+
+    // 4. End-to-end FAE + READ TABLE + multi-row LOOP scan on ZMM_PO_BATCH_FAE (PO 4500155756 has 3 items)
+    const faeSample = ABAP_FLOW_DEMO_SAMPLES.find((s) => s.id === 'zmm-batch-fae')!;
+    const graph = analyzeAbapLogicFlow(faeSample.sourceText, { objectName: 'ZMM_PO_BATCH_FAE', objectType: 'PROG' });
+    const demoExec = createDemoFlowSqlExecutor();
+    let sqlCalls = 0;
+    const res = await traceAbapLogicFlow(faeSample.sourceText, graph, {
+      inputs: { S_EBELN: '4500155756', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+      querySql: async (sql, maxRows) => {
+        sqlCalls += 1;
+        return demoExec(sql, maxRows);
+      },
+      isDemo: true,
+    });
+
+    assert.equal(res.loopTotalRows, 3);
+    assert.equal(res.loopIterations?.length, 3);
+    // Row 1 (00010 CH01) passes, Row 2 (00020 CH99) blocks on ZMM 012, Row 3 (00030 CH02) passes
+    assert.equal(res.loopIterations?.[0].outcome, 'completed');
+    assert.equal(res.loopIterations?.[1].outcome, 'blocked');
+    assert.match(res.loopIterations?.[1].blockedMessage || '', /ZMM 012/);
+    assert.equal(res.loopIterations?.[2].outcome, 'completed');
+    // Automatically spotlights the first blocked row (index 1)
+    assert.equal(res.activeIterationIndex, 1);
+    assert.equal(res.outcome, 'blocked');
+    // Shared SQL cache ensures only 3 distinct queries were issued across all 3 loop iterations!
+    assert.equal(sqlCalls, 3);
+    assert.equal(res.queriesExecuted, 3);
+  });
+
+  it('B24: diagnoses missing documents stage-by-stage (base table, INNER JOIN, WHERE predicates, post-SELECT DELETE/rule checks & HTTP route)', async () => {
+    const zmmSample = ABAP_FLOW_DEMO_SAMPLES.find((s) => s.id === 'zmmc0019-bundle')!;
+    const f01Src = zmmSample.includes!.find((i) => i.name === 'ZMMC0019_F01')!.source;
+    const merged = mergeAbapProgramBundle('ZMMC0019', zmmSample.sourceText, [{ name: 'ZMMC0019_F01', source: f01Src }]);
+    const demoExec = createDemoFlowSqlExecutor();
+
+    // 1. Auto-detects primary table, key field & suggested fields (never defaults unknown Z* tables to EBELN!)
+    const targets = detectMissingDocTargets(merged.mergedSource);
+    assert.equal(targets[0]?.baseTable, 'EKKO');
+    assert.equal(targets[0]?.keyField, 'EBELN');
+    assert.ok(targets[0]?.suggestedFields?.includes('BUKRS'));
+
+    const unknownZTargets = detectMissingDocTargets('SELECT * FROM zcustom_ledger INTO TABLE @DATA(lt_z).');
+    assert.equal(unknownZTargets[0]?.baseTable, 'ZCUSTOM_LEDGER');
+    assert.equal(unknownZTargets[0]?.keyField, '');
+
+    // Also supports diagnosing by a non-primary field such as LIFNR
+    const byVendor = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '810099',
+      inputs: { P_BUKRS: 'CN01', P_WERKS: 'A050' },
+      querySql: demoExec,
+      baseTable: 'EKKO',
+      keyField: 'LIFNR',
+      isDemo: true,
+    });
+    assert.equal(byVendor.keyField, 'LIFNR');
+    assert.equal(byVendor.paddedDocValue, '0000810099');
+    assert.equal(byVendor.stages[0].status, 'pass');
+
+    const stdInputs = { P_BUKRS: 'CN01', P_WERKS: 'A050' };
+
+    // 2. Stage 1 elimination: document missing from base table EKKO
+    const dMissingBase = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '4500999999',
+      inputs: stdInputs,
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(dMissingBase.verdict, 'eliminated');
+    assert.equal(dMissingBase.stages[0].kind, 'base_table');
+    assert.equal(dMissingBase.stages[0].status, 'eliminated');
+
+    // 3. Stage 2 elimination: header exists in EKKO, but 0 rows in INNER JOIN EKPO
+    const dJoinFail = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '4500155758',
+      inputs: stdInputs,
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(dJoinFail.verdict, 'eliminated');
+    assert.equal(dJoinFail.stages[0].status, 'pass');
+    assert.equal(dJoinFail.stages[1].kind, 'join_table');
+    assert.equal(dJoinFail.stages[1].status, 'eliminated');
+
+    // 4. Stage 3 elimination: WHERE predicate mismatch (EKPO-WERKS = 'B020' vs P_WERKS = 'A050') + lookahead post_warning!
+    const dWhereFail = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '4500155757',
+      inputs: stdInputs,
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(dWhereFail.verdict, 'eliminated');
+    const whereStage = dWhereFail.stages.find((s) => s.kind === 'where_audit')!;
+    assert.equal(whereStage.status, 'eliminated');
+    const werksPred = whereStage.predicates!.find((p) => p.columnExpr.toLowerCase().includes('werks'))!;
+    assert.equal(werksPred.matched, false);
+    assert.match(werksPred.actualDisplay, /B020/);
+    // Penetrating lookahead also warns that ZMM_VERIFY_RULE (MATKL=CH99) would reject downstream
+    assert.ok(dWhereFail.stages.some((s) => s.kind === 'post_filter' && s.status === 'post_warning'));
+
+    // 5. Stage 4 elimination: passes main SELECT & WHERE, eliminated in post-SELECT ZMM_VERIFY_RULE check
+    const dPostFail = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '4500155754',
+      inputs: stdInputs,
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(dPostFail.verdict, 'eliminated');
+    assert.equal(dPostFail.stages.find((s) => s.kind === 'where_audit')?.status, 'pass');
+    assert.ok(dPostFail.stages.some((s) => s.kind === 'post_filter' && s.status === 'eliminated'));
+
+    // 6. Passes all stages cleanly + DELETE WHERE / AUTHORITY-CHECK support + HTTP route
+    const dPass = await diagnoseAbapMissingDoc(merged.mergedSource, {
+      docValue: '4500155753',
+      inputs: stdInputs,
+      querySql: demoExec,
+      isDemo: true,
+    });
+    assert.equal(dPass.verdict, 'passed_all');
+
+    const delProg = [
+      'REPORT ztest_del.',
+      'SELECT * FROM zmm_ord INTO TABLE @DATA(lt_ord) WHERE bukrs = @p_bukrs.',
+      "DELETE lt_ord WHERE del_flag = 'X'.",
+      "AUTHORITY-CHECK OBJECT 'M_BEST_WRK' ID 'WERKS' FIELD p_werks.",
+    ].join('\n');
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-cspc__SAP', {
+      async execute(args: any) {
+        const sql = String(args?.params?.sql_query ?? '').toUpperCase();
+        if (sql.includes('FROM DD03L') && sql.includes('ZMM_ORD')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { FIELDNAME: 'ORDER_NO', KEYFLAG: 'X', DATATYPE: 'CHAR', LENG: 10, POSITION: 2 },
+                    { FIELDNAME: 'BUKRS', KEYFLAG: '', DATATYPE: 'CHAR', LENG: 4, POSITION: 3 },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM ZMM_ORD')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ ORDER_NO: 'ORD001', BUKRS: 'CN01', DEL_FLAG: 'X' }],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ Rows: [] }) }] };
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-md-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        diagnoseSapMissingDoc: (q) => diagnoseSapMissingDoc(ctx as any, q),
+      });
+
+      const r = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/missing-doc', {
+          serverName: 'abap-adt-cspc',
+          objectName: 'ZTEST_DEL',
+          sourceText: delProg,
+          docValue: 'ORD001',
+          inputs: { P_BUKRS: 'CN01', P_WERKS: 'A050' },
+        }),
+        r.res,
+      );
+      const out = r.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.keyField, 'ORDER_NO'); // Auto-resolved from DD03L for custom Z* table!
+      assert.equal(out.json.verdict, 'eliminated');
+      assert.match(String(out.json.headline), /DELETE WHERE/);
+      assert.ok(out.json.stages.some((s: any) => s.kind === 'auth_hint'));
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

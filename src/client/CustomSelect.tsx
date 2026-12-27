@@ -15,6 +15,7 @@ interface CustomSelectProps {
   placeholder?: string;
   title?: string;
   align?: 'left' | 'right';
+  placement?: 'bottom' | 'top';
   fullWidth?: boolean;
   minTriggerWidth?: number;
   maxTriggerWidth?: number;
@@ -30,6 +31,7 @@ export function CustomSelect({
   placeholder = '请选择',
   title,
   align = 'left',
+  placement,
   fullWidth = false,
   minTriggerWidth,
   maxTriggerWidth,
@@ -38,6 +40,8 @@ export function CustomSelect({
   searchPlaceholder = '输入关键字搜索...',
 }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
+  const [resolvedAlign, setResolvedAlign] = useState<'left' | 'right'>(align);
+  const [resolvedPlacement, setResolvedPlacement] = useState<'bottom' | 'top'>(placement ?? 'bottom');
   const [hoverIdx, setHoverIdx] = useState(-1);
   const [searchQuery, setSearchQuery] = useState('');
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -61,7 +65,7 @@ export function CustomSelect({
   useEffect(() => {
     if (!open || !searchable) return;
     const raf = requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
+      searchInputRef.current?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(raf);
   }, [open, searchable]);
@@ -102,10 +106,62 @@ export function CustomSelect({
     };
   }, [open, filteredOptions, hoverIdx, onChange]);
 
+  const computeMenuPosition = () => {
+    let nextAlign: 'left' | 'right' = align;
+    let nextPlace: 'bottom' | 'top' = placement ?? 'bottom';
+    const el = rootRef.current;
+    if (el && typeof window !== 'undefined') {
+      const rect = el.getBoundingClientRect();
+      let clipLeft = 0;
+      let clipRight = window.innerWidth;
+      let clipTop = 0;
+      let clipBottom = window.innerHeight;
+
+      let parent = el.parentElement;
+      while (parent && parent !== document.body) {
+        const cs = window.getComputedStyle(parent);
+        if (/(hidden|auto|scroll|clip)/.test(`${cs.overflowX} ${cs.overflowY}`)) {
+          const pr = parent.getBoundingClientRect();
+          if (/(hidden|auto|scroll|clip)/.test(cs.overflowX)) {
+            clipLeft = Math.max(clipLeft, pr.left);
+            clipRight = Math.min(clipRight, pr.right);
+          }
+          if (/(hidden|auto|scroll|clip)/.test(cs.overflowY)) {
+            clipTop = Math.max(clipTop, pr.top);
+            clipBottom = Math.min(clipBottom, pr.bottom);
+          }
+        }
+        parent = parent.parentElement;
+      }
+
+      const estWidth = Math.max(fullWidth ? rect.width : menuMinWidth, rect.width);
+      if (nextAlign === 'left' && rect.left + estWidth > clipRight - 6 && rect.right - estWidth >= clipLeft - 4) {
+        nextAlign = 'right';
+      } else if (
+        nextAlign === 'right' &&
+        rect.right - estWidth < clipLeft + 6 &&
+        rect.left + estWidth <= clipRight + 4
+      ) {
+        nextAlign = 'left';
+      }
+
+      if (!placement) {
+        const spaceBelow = clipBottom - rect.bottom;
+        const spaceAbove = rect.top - clipTop;
+        if (spaceBelow < 210 && spaceAbove > spaceBelow) {
+          nextPlace = 'top';
+        }
+      }
+    }
+    setResolvedAlign(nextAlign);
+    setResolvedPlacement(nextPlace);
+  };
+
   const toggleOpen = () => {
     setOpen((prev) => {
       const next = !prev;
       if (next) {
+        computeMenuPosition();
         setSearchQuery('');
         const idx = options.findIndex((o) => o.value === value);
         setHoverIdx(idx >= 0 ? idx : 0);
@@ -155,7 +211,7 @@ export function CustomSelect({
 
       {open && (
         <div
-          className={`abap-cselect-menu align-${align}`}
+          className={`abap-cselect-menu align-${resolvedAlign} place-${resolvedPlacement}`}
           style={{ minWidth: fullWidth ? '100%' : menuMinWidth }}
           role="listbox"
         >

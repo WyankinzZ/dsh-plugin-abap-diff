@@ -1,3 +1,5 @@
+import type { TraceSqlExecutor } from '../shared/abap-flow-tracer.ts';
+
 export interface AbapFlowDemoSample {
   id: string;
   label: string;
@@ -416,4 +418,236 @@ ENDFORM.
 ENDCLASS.
 `,
   },
+  {
+    id: 'zmm-batch-fae',
+    label: 'ZMM_PO_BATCH_FAE (FAE+READ)',
+    objectType: 'PROG',
+    objectName: 'ZMM_PO_BATCH_FAE',
+    description: '典型批量预取报表：FOR ALL ENTRIES 预取规则表与供应商 + LOOP 内 READ TABLE 匹配',
+    sourceText: `*&---------------------------------------------------------------------*
+*& Report ZMM_PO_BATCH_FAE
+*& 批量采购订单合规校验（FOR ALL ENTRIES + READ TABLE 规范写法）
+*&---------------------------------------------------------------------*
+REPORT zmm_po_batch_fae.
+
+SELECT-OPTIONS: s_ebeln FOR ekko-ebeln. " 采购订单号
+PARAMETERS:     p_bukrs TYPE ekko-bukrs DEFAULT 'CN01', " 公司代码
+                p_werks TYPE ekpo-werks DEFAULT 'A050', " 工厂
+                p_test  AS CHECKBOX DEFAULT ''.         " 仅模拟校验
+
+START-OF-SELECTION.
+  " 1. 批量拉取订单行项目
+  SELECT a~ebeln, a~bukrs, a~lifnr, b~ebelp, b~matnr, b~werks, b~matkl
+    FROM ekko AS a
+    INNER JOIN ekpo AS b ON a~ebeln = b~ebeln
+    INTO TABLE @DATA(lt_po)
+    WHERE a~ebeln IN @s_ebeln
+      AND a~bukrs = @p_bukrs
+      AND b~werks = @p_werks.
+
+  IF lt_po IS INITIAL.
+    " 无符合条件的采购订单
+    MESSAGE e001(zmm) WITH p_bukrs p_werks.
+  ENDIF.
+
+  " 2. FOR ALL ENTRIES 批量预取核销规则表
+  SELECT werks, matkl, rel_code, active
+    FROM zmm_verify_rule
+    INTO TABLE @DATA(lt_rules)
+    FOR ALL ENTRIES IN @lt_po
+    WHERE werks = @lt_po-werks
+      AND matkl = @lt_po-matkl
+      AND active = 'X'.
+
+  " 3. FOR ALL ENTRIES 批量预取供应商公司代码视图
+  SELECT lifnr, bukrs, akont, loevm
+    FROM lfb1
+    INTO TABLE @DATA(lt_lfb1)
+    FOR ALL ENTRIES IN @lt_po
+    WHERE lifnr = @lt_po-lifnr
+      AND bukrs = @p_bukrs.
+
+  " 4. 遍历每行并从内存表快速匹配校验
+  LOOP AT lt_po INTO DATA(ls_po).
+    " 匹配工厂与物料组核销规则
+    READ TABLE lt_rules INTO DATA(ls_rule)
+      WITH KEY werks = ls_po-werks matkl = ls_po-matkl BINARY SEARCH.
+    IF sy-subrc <> 0.
+      " 缺失核销规则，拦截当前行
+      MESSAGE e012(zmm) WITH ls_po-werks ls_po-matkl.
+    ENDIF.
+
+    " 匹配供应商财务统驭科目
+    READ TABLE lt_lfb1 INTO DATA(ls_lfb1)
+      WITH KEY lifnr = ls_po-lifnr BINARY SEARCH.
+    IF sy-subrc <> 0 OR ls_lfb1-akont IS INITIAL.
+      " 供应商未维护公司代码财务视图
+      MESSAGE e088(zfi) WITH ls_po-lifnr p_bukrs.
+    ENDIF.
+
+    IF p_test IS INITIAL.
+      " 调用标准 BAPI 审批采购订单
+      CALL FUNCTION 'BAPI_PO_RELEASE'
+        EXPORTING
+          purchaseorder = ls_po-ebeln
+          po_rel_code   = ls_rule-rel_code
+        TABLES
+          return        = lt_return.
+      MODIFY zmm_release_log FROM gs_log.
+    ENDIF.
+  ENDLOOP.
+`,
+  },
 ];
+
+export interface AbapFlowTraceDemoScenario {
+  id: string;
+  sampleId: string;
+  label: string;
+  inputs: Record<string, string>;
+}
+
+export const ABAP_FLOW_TRACE_DEMO_SCENARIOS: AbapFlowTraceDemoScenario[] = [
+  {
+    id: 'zmm-mixed',
+    sampleId: 'zmmc0019-bundle',
+    label: '4500155756 多行(第2行阻断)',
+    inputs: { S_EBELN: '4500155756', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+  },
+  {
+    id: 'zmm-ok',
+    sampleId: 'zmmc0019-bundle',
+    label: '4500155753 正常通过',
+    inputs: { S_EBELN: '4500155753', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+  },
+  {
+    id: 'zmm-no-fi',
+    sampleId: 'zmmc0019-bundle',
+    label: '4500155755 缺财务视图',
+    inputs: { S_EBELN: '4500155755', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+  },
+  {
+    id: 'zmm-empty',
+    sampleId: 'zmmc0019-bundle',
+    label: '工厂 B999 查空',
+    inputs: { S_EBELN: '', P_BUKRS: 'CN01', P_WERKS: 'B999', P_TEST: '' },
+  },
+  {
+    id: 'fae-mixed',
+    sampleId: 'zmm-batch-fae',
+    label: '4500155756 多行(第2行阻断)',
+    inputs: { S_EBELN: '4500155756', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+  },
+  {
+    id: 'fae-all',
+    sampleId: 'zmm-batch-fae',
+    label: '全厂 A050 多单扫描',
+    inputs: { S_EBELN: '', P_BUKRS: 'CN01', P_WERKS: 'A050', P_TEST: '' },
+  },
+  {
+    id: 'zfg-ok',
+    sampleId: 'zfg-fi-mes',
+    label: 'CN01 正常过账',
+    inputs: { IV_BUKRS: 'CN01', IV_LIFNR: '0000810082', IV_BUDAT: '20261227' },
+  },
+  {
+    id: 'zfg-vendor-err',
+    sampleId: 'zfg-fi-mes',
+    label: '供应商缺财务视图',
+    inputs: { IV_BUKRS: 'CN01', IV_LIFNR: '0000810099', IV_BUDAT: '20261227' },
+  },
+];
+
+export interface AbapMissingDocDemoCase {
+  docValue: string;
+  tag: string;
+}
+
+export const ABAP_MISSING_DOC_DEMO_CASES: AbapMissingDocDemoCase[] = [
+  { docValue: '4500155757', tag: 'WHERE 过滤' },
+  { docValue: '4500155758', tag: 'JOIN 无明细' },
+  { docValue: '4500155754', tag: '后置拦截' },
+  { docValue: '4500155753', tag: '正常通过' },
+];
+
+/**
+ * In-memory SAP demo tables powering offline live path tracing & missing-doc funnel diagnostics.
+ */
+export function createDemoFlowSqlExecutor(): TraceSqlExecutor {
+  const poRows = [
+    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '2000.00' },
+    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH01', NETWR: '4800.00' },
+    { EBELN: '4500155754', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', NETWR: '1500.00' },
+    { EBELN: '4500155755', BUKRS: 'CN01', LIFNR: '0000810099', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '3200.00' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '1800.00' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', NETWR: '2400.00' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00030', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH02', NETWR: '3100.00' },
+    // 4500155757: Plant is B020 (fails WHERE b~werks = 'A050') AND MATKL is CH99 (also triggers post-filter preview!)
+    { EBELN: '4500155757', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'B020', MATKL: 'CH99', NETWR: '1950.00' },
+  ];
+
+  // Standalone EKKO headers (includes 4500155758 which has header in EKKO but 0 items in EKPO!)
+  const ekkoHeaders = [
+    { EBELN: '4500155753', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', FRGKE: 'R' },
+    { EBELN: '4500155754', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', FRGKE: 'R' },
+    { EBELN: '4500155755', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810099', EKORG: 'P001', EKGRP: '001', FRGKE: 'R' },
+    { EBELN: '4500155756', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', FRGKE: 'R' },
+    { EBELN: '4500155757', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '002', FRGKE: 'B' },
+    { EBELN: '4500155758', BUKRS: 'CN01', BSART: 'NB', LIFNR: '0000810082', EKORG: 'P001', EKGRP: '001', FRGKE: 'B' },
+  ];
+
+  const ekpoItems = poRows.map((r) => ({
+    EBELN: r.EBELN,
+    EBELP: r.EBELP,
+    MATNR: r.MATNR,
+    WERKS: r.WERKS,
+    MATKL: r.MATKL,
+    NETWR: r.NETWR,
+    LOEKZ: '',
+  }));
+  const ruleRows = [
+    { WERKS: 'A050', MATKL: 'CH01', REL_CODE: '01', ACTIVE: 'X', REMARK: '化工原料自动审批' },
+    { WERKS: 'A050', MATKL: 'CH02', REL_CODE: '02', ACTIVE: 'X', REMARK: '辅材二级审批' },
+  ];
+  const vendorRows = [
+    { LIFNR: '0000810082', BUKRS: 'CN01', SPERR: '', AKONT: '0022020100', LOEVM: '', NAME1: 'CSPC 化工材料供应商' },
+    { LIFNR: '0000810099', BUKRS: 'CN01', SPERR: '', AKONT: '', LOEVM: '', NAME1: '新准入供应商(未扩财务视图)' },
+  ];
+  const marvRows = [
+    { BUKRS: 'CN01', LFGJA: '2026', LFMON: '12', VMGJA: '2026', VMMON: '11' },
+  ];
+
+  const matchWhere = (rows: Array<Record<string, unknown>>, sql: string) => {
+    const mWhere = /\bWHERE\s+(.+)$/i.exec(sql);
+    if (!mWhere) return rows;
+    const eqMatches = [...mWhere[1].matchAll(/([A-Za-z0-9_~]+)\s*=\s*'([^']*)'/g)];
+    const inMatches = [...mWhere[1].matchAll(/([A-Za-z0-9_~]+)\s+IN\s*\(([^)]+)\)/gi)];
+    return rows.filter((r) => {
+      for (const [, rawCol, val] of eqMatches) {
+        const col = (rawCol.includes('~') ? rawCol.split('~')[1] : rawCol).toUpperCase();
+        if (!(col in r)) continue;
+        if (String(r[col] ?? '').trim().toUpperCase() !== val.trim().toUpperCase()) return false;
+      }
+      for (const [, rawCol, rawList] of inMatches) {
+        const col = (rawCol.includes('~') ? rawCol.split('~')[1] : rawCol).toUpperCase();
+        if (!(col in r)) continue;
+        const vals = [...rawList.matchAll(/'([^']*)'/g)].map((m) => m[1].trim().toUpperCase());
+        if (vals.length > 0 && !vals.includes(String(r[col] ?? '').trim().toUpperCase())) return false;
+      }
+      return true;
+    });
+  };
+
+  return async (sql, maxRows) => {
+    const up = sql.toUpperCase();
+    let src: Array<Record<string, unknown>> = [];
+    if (up.includes('FROM EKKO') && up.includes('JOIN EKPO')) src = poRows;
+    else if (up.includes('FROM EKKO')) src = ekkoHeaders;
+    else if (up.includes('FROM EKPO')) src = ekpoItems;
+    else if (up.includes('FROM ZMM_VERIFY_RULE')) src = ruleRows;
+    else if (up.includes('FROM LFA1') || up.includes('FROM LFB1')) src = vendorRows;
+    else if (up.includes('FROM MARV')) src = marvRows;
+    const filtered = matchWhere(src, sql).slice(0, maxRows);
+    return { rows: filtered };
+  };
+}

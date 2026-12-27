@@ -1,5 +1,7 @@
 import type {
   AbapDiffSettings,
+  AbapFlowTraceResult,
+  AbapMissingDocDiagnosisResult,
   DiffDetailResponse,
   FileCommitHistoryItem,
   McpBehaviorEvent,
@@ -10,6 +12,12 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapBapiExtensionEntry,
+  SapBapiHydrateResult,
+  SapBapiHydrateSpec,
+  SapBapiInspectResult,
+  SapBapiTeStructResult,
+  SapBapiVerifyResult,
   SapDiagContextOptions,
   SapDocPanoramaResult,
   SapDocPanoramaType,
@@ -245,6 +253,65 @@ export const abapDiffApi = {
     fetchJson<SapSandboxCloneResult>(
       `${API_BASE}/sap/biz/sandbox-clone?server=${encodeURIComponent(serverName)}&kind=${encodeURIComponent(kind)}&doc=${encodeURIComponent(docNumber)}`,
     ),
+  inspectSapBapi: (serverName: string, functionName: string) =>
+    fetchJson<SapBapiInspectResult>(
+      `${API_BASE}/sap/biz/bapi-inspect?server=${encodeURIComponent(serverName)}&name=${encodeURIComponent(functionName)}`,
+    ),
+  getSapBapiTeStructure: (serverName: string, structureName: string) =>
+    fetchJson<SapBapiTeStructResult>(
+      `${API_BASE}/sap/biz/bapi-te-struct?server=${encodeURIComponent(serverName)}&structure=${encodeURIComponent(structureName)}`,
+    ),
+  hydrateSapBapiFromDoc: (payload: {
+    serverName: string;
+    functionName: string;
+    docNumber: string;
+    sourceKind?: SapBapiHydrateSpec['kind'];
+  }) =>
+    fetchJson<SapBapiHydrateResult>(`${API_BASE}/sap/biz/bapi-hydrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  verifySapBapi: (payload: {
+    serverName: string;
+    functionName: string;
+    params?: Record<string, unknown>;
+    tables?: Record<string, Array<Record<string, unknown>>>;
+    mode?: 'abap' | 'rfc' | 'debug_rfc';
+    testRun?: boolean;
+    commit?: boolean;
+    verifyTable?: string;
+    verifyWhere?: string;
+    extensionEntries?: SapBapiExtensionEntry[];
+  }) =>
+    fetchJson<SapBapiVerifyResult>(`${API_BASE}/sap/biz/bapi-verify`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  traceSapAbapFlow: (payload: {
+    serverName: string;
+    objectName: string;
+    objectType?: string;
+    sourceText: string;
+    inputs?: Record<string, string>;
+    entryUnitId?: string;
+  }) =>
+    fetchJson<AbapFlowTraceResult>(`${API_BASE}/sap/biz/flow-trace`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  diagnoseSapMissingDoc: (payload: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  }) =>
+    fetchJson<AbapMissingDocDiagnosisResult>(`${API_BASE}/sap/biz/missing-doc`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getSapDocumentPanorama: (
     serverName: string,
     opts: { docType: SapDocPanoramaType; docNumber: string; companyCode?: string; fiscalYear?: string },

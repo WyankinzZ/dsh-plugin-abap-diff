@@ -17,6 +17,8 @@ import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 interface BizErrorDetectivePanelProps {
   serverName: string;
   savedPanoramas?: SavedPanoramaFavorite[];
+  initialMessage?: string | null;
+  onConsumeInitialMessage?: () => void;
   onOpenTable: (tableName: string, whereClause?: string) => void;
   onOpenPanorama: (docType: SapDocPanoramaType, docNumber: string, companyCode?: string) => void;
   onCopyPrompt?: (text: string, label: string) => void;
@@ -43,6 +45,8 @@ const MANUAL_DOC_SENTINEL = '__manual_doc__';
 export const BizErrorDetectivePanel: React.FC<BizErrorDetectivePanelProps> = ({
   serverName,
   savedPanoramas = [],
+  initialMessage,
+  onConsumeInitialMessage,
   onOpenTable,
   onOpenPanorama,
   onCopyPrompt,
@@ -83,6 +87,14 @@ export const BizErrorDetectivePanel: React.FC<BizErrorDetectivePanelProps> = ({
   useEffect(() => {
     void loadDiagContext(serverName);
   }, [loadDiagContext, serverName]);
+
+  useEffect(() => {
+    if (!initialMessage || !initialMessage.trim()) return;
+    const clean = initialMessage.trim();
+    setMessageInput(clean);
+    setSelectedPresetKey('');
+    onConsumeInitialMessage?.();
+  }, [initialMessage, onConsumeInitialMessage]);
 
   const liveParsed = useMemo(() => parseSapErrorInput(messageInput), [messageInput]);
 

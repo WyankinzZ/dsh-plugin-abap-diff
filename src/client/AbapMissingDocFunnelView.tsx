@@ -1,0 +1,445 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  detectMissingDocTargets,
+  diagnoseAbapMissingDoc,
+} from '../shared/abap-missing-doc-analyzer.ts';
+import type {
+  AbapFlowTraceParamSpec,
+  AbapMissingDocDiagnosisResult,
+  AbapMissingDocStage,
+} from '../shared/types.ts';
+import type { MergedSourceLineOrigin } from './abap-flow-favorites.ts';
+import {
+  ABAP_MISSING_DOC_DEMO_CASES,
+  createDemoFlowSqlExecutor,
+} from './abap-flow-samples.ts';
+import { abapDiffApi } from './api.ts';
+import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
+
+interface AbapMissingDocFunnelViewProps {
+  serverName: string;
+  objectName: string;
+  sourceText: string;
+  isDemo?: boolean;
+  lineOrigins: MergedSourceLineOrigin[] | null;
+  paramSpecs: AbapFlowTraceParamSpec[];
+  inputs: Record<string, string>;
+  onChangeInputs: (next: Record<string, string>) => void;
+  selectedLine: number | null;
+  onSelectRange: (startLine: number, endLine: number, title: string, detail?: string) => void;
+  onOpenTable?: (tableName: string, serverName?: string) => void;
+}
+
+const STAGE_BADGE: Record<AbapMissingDocStage['status'], { label: string; cls: string }> = {
+  pass: { label: '通过', cls: 'ok' },
+  eliminated: { label: '在此过滤', cls: 'err' },
+  post_warning: { label: '后续亦拦', cls: 'warn' },
+  hint: { label: '权限提示', cls: 'info' },
+  skipped: { label: '未执行', cls: 'muted' },
+};
+
+export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> = ({
+  serverName,
+  objectName,
+  sourceText,
+  isDemo,
+  lineOrigins,
+  paramSpecs,
+  inputs,
+  onChangeInputs,
+  selectedLine,
+  onSelectRange,
+  onOpenTable,
+}) => {
+  const candidates = useMemo(() => detectMissingDocTargets(sourceText), [sourceText]);
+  const [selectedTable, setSelectedTable] = useState<string>('');
+  const [keyFieldInput, setKeyFieldInput] = useState<string>('');
+  const [docValue, setDocValue] = useState<string>(isDemo ? '4500155757' : '');
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<AbapMissingDocDiagnosisResult | null>(null);
+
+  useEffect(() => {
+    if (candidates.length > 0) {
+      const matched = candidates.find((c) => c.baseTable === selectedTable) ?? candidates[0];
+      setSelectedTable(matched.baseTable);
+      setKeyFieldInput(matched.keyField);
+    } else {
+      setSelectedTable('');
+      setKeyFieldInput('');
+    }
+    setResult(null);
+    setError(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [candidates, objectName]);
+
+  const targetOptions = useMemo<CustomSelectOption[]>(
+    () =>
+      candidates.map((c) => ({
+        value: c.baseTable,
+        label: c.label,
+        badge: `L${c.selectLine}`,
+      })),
+    [candidates],
+  );
+
+  const activeCandidate = useMemo(
+    () => candidates.find((c) => c.baseTable === selectedTable) ?? candidates[0] ?? null,
+    [candidates, selectedTable],
+  );
+
+  const activeKeyField = keyFieldInput.trim().toUpperCase();
+
+  const fieldQuickOptions = useMemo<CustomSelectOption[]>(() => {
+    const flds = activeCandidate?.suggestedFields ?? [];
+    if (flds.length === 0) return [];
+    return flds.map((f) => ({ value: f, label: f }));
+  }, [activeCandidate?.suggestedFields]);
+
+  // Filter screen inputs to exclude the active lookup key range itself
+  const editableParams = useMemo(
+    () =>
+      paramSpecs.filter((p) => {
+        if (!activeKeyField) return true;
+        return p.name !== `S_${activeKeyField}` && p.name !== `P_${activeKeyField}`;
+      }),
+    [activeKeyField, paramSpecs],
+  );
+
+  const runDiagnosis = useCallback(
+    async (docOverride?: string, inputsOverride?: Record<string, string>) => {
+      const targetDoc = (docOverride ?? docValue).trim().toUpperCase();
+      if (!targetDoc) return;
+      if (docOverride !== undefined) setDocValue(targetDoc);
+
+      const effInputs = { ...(inputsOverride ?? inputs) };
+      if (activeKeyField) {
+        // Clear S_<KEY> if it doesn't include targetDoc so user tests why targetDoc failed under current org/status filters
+        const sKey = `S_${activeKeyField}`;
+        if (effInputs[sKey] && effInputs[sKey].trim() !== targetDoc) {
+          effInputs[sKey] = '';
+        }
+      }
+
+      setRunning(true);
+      setError(null);
+      try {
+        let diag: AbapMissingDocDiagnosisResult;
+        if (isDemo) {
+          diag = await diagnoseAbapMissingDoc(sourceText, {
+            docValue: targetDoc,
+            inputs: effInputs,
+            querySql: createDemoFlowSqlExecutor(),
+            objectName,
+            isDemo: true,
+            baseTable: activeCandidate?.baseTable,
+            ...(activeKeyField ? { keyField: activeKeyField } : {}),
+          });
+        } else {
+          diag = await abapDiffApi.diagnoseSapMissingDoc({
+            serverName,
+            objectName,
+            sourceText,
+            docValue: targetDoc,
+            inputs: effInputs,
+            baseTable: activeCandidate?.baseTable,
+            ...(activeKeyField ? { keyField: activeKeyField } : {}),
+          });
+        }
+        setResult(diag);
+        if (diag.keyField && !activeKeyField) {
+          setKeyFieldInput(diag.keyField);
+        }
+        if (diag.eliminatedStageId) {
+          const hitStage = diag.stages.find((s) => s.id === diag.eliminatedStageId);
+          if (hitStage) {
+            onSelectRange(hitStage.startLine, hitStage.endLine, hitStage.title, hitStage.summary);
+          }
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setRunning(false);
+      }
+    },
+    [activeCandidate, activeKeyField, docValue, inputs, isDemo, objectName, onSelectRange, serverName, sourceText],
+  );
+
+  // Auto-run default demo case on first open so demo users immediately see the live funnel
+  useEffect(() => {
+    if (isDemo && !result && !running && candidates.length > 0 && activeCandidate?.baseTable === 'EKKO') {
+      void runDiagnosis('4500155757');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDemo, objectName, candidates.length]);
+
+  const formatLineRef = (startLine: number, endLine: number) => {
+    const origin = lineOrigins?.[startLine - 1];
+    if (origin) {
+      return `${origin.file}:L${origin.originalLine}`;
+    }
+    return endLine > startLine ? `L${startLine}-${endLine}` : `L${startLine}`;
+  };
+
+  return (
+    <div className="abap-funnel-wrap">
+      {/* Top Input Strip */}
+      <div className="abap-funnel-bar">
+        <div className="abap-funnel-bar-left">
+          {targetOptions.length > 0 && (
+            <CustomSelect
+              minTriggerWidth={140}
+              maxTriggerWidth={210}
+              menuMinWidth={240}
+              options={targetOptions}
+              value={selectedTable}
+              onChange={(tbl) => {
+                setSelectedTable(tbl);
+                const found = candidates.find((c) => c.baseTable === tbl);
+                setKeyFieldInput(found?.keyField ?? '');
+              }}
+              title="选择排查的驱动主表"
+            />
+          )}
+
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            <input
+              type="text"
+              className="abap-diff-search"
+              style={{ width: 92, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+              placeholder="自动主键"
+              title="核对字段名（留空自动查主表主键，或改为任意业务字段如 MATNR / LIFNR）"
+              value={keyFieldInput}
+              onChange={(e) => setKeyFieldInput(e.target.value.toUpperCase())}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
+              }}
+            />
+            {fieldQuickOptions.length > 1 && (
+              <CustomSelect
+                minTriggerWidth={62}
+                menuMinWidth={150}
+                placeholder="字段"
+                options={fieldQuickOptions}
+                value={fieldQuickOptions.some((o) => o.value === activeKeyField) ? activeKeyField : ''}
+                onChange={(f) => {
+                  if (f) setKeyFieldInput(f);
+                }}
+              />
+            )}
+            <span style={{ fontSize: 12, color: 'var(--abap-text-3)', fontFamily: 'var(--abap-mono)' }}>=</span>
+            <input
+              type="text"
+              className="abap-diff-search"
+              style={{ width: 145, paddingLeft: 9, fontFamily: 'var(--abap-mono)' }}
+              placeholder="目标值"
+              value={docValue}
+              onChange={(e) => setDocValue(e.target.value.toUpperCase())}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
+              }}
+            />
+          </div>
+
+          {editableParams.slice(0, 4).map((p) => (
+            <label key={p.name} className="abap-flow-trace-field" title={p.label || p.name}>
+              <span className="abap-flow-trace-fname">{p.name}</span>
+              {p.kind === 'CHECKBOX' ? (
+                <input
+                  type="checkbox"
+                  checked={inputs[p.name] === 'X'}
+                  onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.checked ? 'X' : '' })}
+                />
+              ) : (
+                <input
+                  type="text"
+                  className="abap-diff-search"
+                  style={{ width: 76, height: 25, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
+                  value={inputs[p.name] ?? ''}
+                  onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.value.toUpperCase() })}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
+                  }}
+                />
+              )}
+            </label>
+          ))}
+
+          <button
+            type="button"
+            className="abap-diff-btn sm primary"
+            disabled={running || !docValue.trim() || candidates.length === 0}
+            onClick={() => void runDiagnosis()}
+          >
+            {running ? '排查中...' : '排查'}
+          </button>
+        </div>
+
+        {isDemo && activeCandidate?.baseTable === 'EKKO' && (
+          <div className="abap-funnel-bar-right">
+            {ABAP_MISSING_DOC_DEMO_CASES.map((c) => (
+              <button
+                key={c.docValue}
+                type="button"
+                className={`abap-biz-preset-chip ${result?.docValue === c.docValue ? 'active' : ''}`}
+                onClick={() => void runDiagnosis(c.docValue)}
+              >
+                <span style={{ fontFamily: 'var(--abap-mono)' }}>{c.docValue}</span>
+                <span style={{ opacity: 0.72 }}>{c.tag}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {error && <div className="abap-diff-error" style={{ margin: '8px 12px 0' }}>{error}</div>}
+
+      {/* Main Funnel Body */}
+      <div className="abap-funnel-body">
+        {candidates.length === 0 ? (
+          <div className="abap-detective-empty-box">
+            当前文件中未识别到主查询语句；若当前处于 TOP / SEL 包含文件，请切换至「合并逻辑」或 F01 后排查
+          </div>
+        ) : !result ? (
+          <div className="abap-detective-empty-box">
+            输入未出现在报表结果中的单号并点击「排查」，逐层核对主表、JOIN 关联、WHERE 条件与后置代码过滤
+          </div>
+        ) : (
+          <>
+            {/* Verdict Banner */}
+            <div className={`abap-funnel-verdict ${result.verdict === 'eliminated' ? 'st-err' : 'st-ok'}`}>
+              <div className="abap-funnel-verdict-top">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+                  <span className={`abap-bv-pill ${result.verdict === 'eliminated' ? 'err' : 'ok'}`}>
+                    {result.verdict === 'eliminated' ? '已定位过滤关卡' : '全关卡通过'}
+                  </span>
+                  <strong style={{ fontSize: 12.5 }}>{result.headline}</strong>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  {result.eliminatedStageId && (
+                    <button
+                      type="button"
+                      className="abap-diff-btn sm"
+                      onClick={() => {
+                        const st = result.stages.find((s) => s.id === result.eliminatedStageId);
+                        if (st) onSelectRange(st.startLine, st.endLine, st.title, st.summary);
+                      }}
+                    >
+                      定位代码
+                    </button>
+                  )}
+                  {onOpenTable && result.baseTable && result.baseTable !== '-' && (
+                    <button
+                      type="button"
+                      className="abap-diff-btn sm"
+                      onClick={() => onOpenTable(result.baseTable, serverName)}
+                    >
+                      查表 {result.baseTable}
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)', lineHeight: 1.5 }}>
+                {result.explanation}
+              </div>
+            </div>
+
+            {/* Vertical Funnel Track */}
+            <div className="abap-funnel-track">
+              {result.stages.map((st) => {
+                const badge = STAGE_BADGE[st.status];
+                const isSelected = selectedLine !== null && selectedLine >= st.startLine && selectedLine <= st.endLine;
+                return (
+                  <div
+                    key={st.id}
+                    className={`abap-funnel-stage st-${badge.cls} ${isSelected ? 'selected' : ''}`}
+                    onClick={() => onSelectRange(st.startLine, st.endLine, st.title, st.summary)}
+                  >
+                    <div className="abap-funnel-rail">
+                      <span className={`abap-funnel-num st-${badge.cls}`}>{st.seq}</span>
+                      <span className="abap-funnel-line" />
+                    </div>
+
+                    <div className="abap-funnel-card">
+                      <div className="abap-funnel-card-head">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 12.5 }}>{st.title}</strong>
+                          <span className={`abap-bv-pill ${badge.cls === 'muted' ? 'info' : badge.cls}`}>
+                            {badge.label}
+                            {st.survivingCount !== undefined ? ` · ${st.survivingCount} 行` : ''}
+                          </span>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          {st.tableName && onOpenTable && (
+                            <button
+                              type="button"
+                              className="abap-diff-btn sm ghost"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenTable(st.tableName!, serverName);
+                              }}
+                            >
+                              查表 {st.tableName}
+                            </button>
+                          )}
+                          <span className="abap-detective-chip-mono">
+                            {formatLineRef(st.startLine, st.endLine)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{st.summary}</div>
+
+                      {/* Predicate-by-Predicate Audit Table */}
+                      {st.predicates && st.predicates.length > 0 && (
+                        <div className="abap-funnel-pred-wrap">
+                          <table className="abap-funnel-pred-table">
+                            <thead>
+                              <tr>
+                                <th>代码条件</th>
+                                <th>程序要求值</th>
+                                <th>该单实库值</th>
+                                <th>核对结果</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {st.predicates.map((p, pIdx) => (
+                                <tr key={pIdx} className={p.matched ? '' : 'failed'}>
+                                  <td className="mono">{p.rawClause}</td>
+                                  <td className="mono">{p.expectedDisplay}</td>
+                                  <td className="mono strong">{p.actualDisplay}</td>
+                                  <td>
+                                    <span className={`abap-tr-pill ${p.matched ? 'ok' : 'fail'}`}>
+                                      {p.matched ? '匹配' : '不匹配'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {/* Live Sample Row Strip */}
+                      {st.sampleRow && Object.keys(st.sampleRow).length > 0 && (
+                        <div className="abap-funnel-sample">
+                          {Object.entries(st.sampleRow).map(([k, v]) => (
+                            <span key={k} className="abap-detective-chip-mono">
+                              {k}={String(v ?? '') || "''"}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -877,6 +877,27 @@ export function analyzeAbapLogicFlow(
       continue;
     }
 
+    // 4b. READ TABLE <itab> ... WITH [TABLE] KEY (key lookup inside loops / validations)
+    const mReadTab = /^READ\s+TABLE\s+([A-Za-z0-9_\->~]+)\b.*?\bWITH\s+(?:TABLE\s+)?KEY\s+(.+)$/i.exec(t);
+    if (mReadTab) {
+      const tabName = mReadTab[1].toUpperCase();
+      const isUiTab = /^(?:LT_|GT_)?(?:FCAT|FIELDCAT|SORT|FILTER|EVENTS|EXCL|TOOLBAR|SCREEN)/i.test(tabName);
+      const keyClause = mReadTab[2]
+        .replace(/\b(?:BINARY\s+SEARCH|TRANSPORTING\b.*|COMPARING\b.*|INTO\b.*|ASSIGNING\b.*)$/i, '')
+        .trim();
+      addCenterNode({
+        kind: 'query',
+        title: st.commentHint || `匹配内表 ${tabName}`,
+        subtitle: keyClause ? `KEY ${keyClause.slice(0, 50)}` : `READ TABLE ${tabName}`,
+        badge: 'READ',
+        startLine: st.startLine,
+        endLine: st.endLine,
+        codePreview: t.slice(0, 120),
+        ...(isUiTab ? { isNoise: true } : {}),
+      });
+      continue;
+    }
+
     // 5. LOOP Statements
     const mLoop = /^LOOP\s+AT\s+([A-Za-z0-9_\->~]+)/i.exec(t);
     if (mLoop) {

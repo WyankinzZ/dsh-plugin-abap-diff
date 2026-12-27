@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.4.3",
-  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、交互式 ABAP 逻辑画布（含选择屏幕真实文本池仿真与数据血缘模型）、SE16N 中文查数、异常一键诊断、跨系统对数与业务向造数沙盒。",
+  "version": "0.4.4",
+  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、ABAP 逻辑画布（模拟运行/漏单排查/选择屏幕仿真/数据血缘）、BAPI 真落库验证（含参照单据与 EXTENSIONIN）、SE16N 中文查数、异常一键诊断与跨系统对数。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
   "license": "MIT",

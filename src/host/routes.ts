@@ -1,5 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
+  AbapFlowTraceResult,
+  AbapMissingDocDiagnosisResult,
   DiffDetailResponse,
   McpConnectionsListResult,
   McpConnectionTestResult,
@@ -8,6 +10,12 @@ import type {
   QualityRunSummary,
   ReconcileSummary,
   SapAppLogEntry,
+  SapBapiExtensionEntry,
+  SapBapiHydrateResult,
+  SapBapiHydrateSpec,
+  SapBapiInspectResult,
+  SapBapiTeStructResult,
+  SapBapiVerifyResult,
   SapDiagContextOptions,
   SapDocPanoramaResult,
   SapDocPanoramaType,
@@ -112,6 +120,43 @@ export interface AbapDiffHttpHandlerOptions {
     kind: 'PO' | 'MAT' | 'PR';
     docNumber: string;
   }) => Promise<SapSandboxCloneResult>;
+  inspectSapBapi?: (query: { serverName: string; functionName: string }) => Promise<SapBapiInspectResult>;
+  getSapBapiTeStructure?: (query: { serverName: string; structureName: string }) => Promise<SapBapiTeStructResult>;
+  hydrateSapBapiFromDoc?: (input: {
+    serverName: string;
+    functionName: string;
+    docNumber: string;
+    sourceKind?: SapBapiHydrateSpec['kind'];
+  }) => Promise<SapBapiHydrateResult>;
+  verifySapBapi?: (input: {
+    serverName: string;
+    functionName: string;
+    params?: Record<string, unknown>;
+    tables?: Record<string, Array<Record<string, unknown>>>;
+    mode?: 'abap' | 'rfc' | 'debug_rfc';
+    testRun?: boolean;
+    commit?: boolean;
+    verifyTable?: string;
+    verifyWhere?: string;
+    extensionEntries?: SapBapiExtensionEntry[];
+  }) => Promise<SapBapiVerifyResult>;
+  traceSapAbapFlow?: (input: {
+    serverName: string;
+    objectName: string;
+    objectType?: string;
+    sourceText: string;
+    inputs?: Record<string, string>;
+    entryUnitId?: string;
+  }) => Promise<AbapFlowTraceResult>;
+  diagnoseSapMissingDoc?: (input: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  }) => Promise<AbapMissingDocDiagnosisResult>;
   getSapDocumentPanorama?: (query: {
     serverName: string;
     docType: SapDocPanoramaType;
@@ -1042,6 +1087,216 @@ export function createAbapDiffHttpHandler(
           serverName,
           kind: kindRaw,
           docNumber,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/bapi-inspect') {
+        if (typeof options.inspectSapBapi !== 'function') {
+          sendJson(res, 501, { error: 'SAP BAPI inspect endpoint is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const functionName = (url.searchParams.get('name') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        if (!functionName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: name' });
+          return;
+        }
+        const result = await options.inspectSapBapi({ serverName, functionName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/bapi-te-struct') {
+        if (typeof options.getSapBapiTeStructure !== 'function') {
+          sendJson(res, 501, { error: 'SAP BAPI TE structure endpoint is not configured' });
+          return;
+        }
+        const serverName = (url.searchParams.get('server') ?? '').trim();
+        const structureName = (url.searchParams.get('structure') ?? '').trim();
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing server' });
+          return;
+        }
+        if (!structureName) {
+          sendJson(res, 400, { error: 'Missing required query parameter: structure' });
+          return;
+        }
+        const result = await options.getSapBapiTeStructure({ serverName, structureName });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/bapi-hydrate') {
+        if (typeof options.hydrateSapBapiFromDoc !== 'function') {
+          sendJson(res, 501, { error: 'SAP BAPI hydrate endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const functionName = typeof body.functionName === 'string' ? body.functionName.trim() : '';
+        const docNumber = typeof body.docNumber === 'string' ? body.docNumber.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!functionName || !docNumber) {
+          sendJson(res, 400, { error: 'Missing required fields: functionName, docNumber' });
+          return;
+        }
+        const rawKind = typeof body.sourceKind === 'string' ? body.sourceKind.trim().toUpperCase() : '';
+        const validKinds: SapBapiHydrateSpec['kind'][] = ['PO', 'MATDOC', 'PR', 'MAT', 'SO', 'FI', 'IV', 'GENERIC'];
+        const sourceKind = validKinds.includes(rawKind as SapBapiHydrateSpec['kind'])
+          ? (rawKind as SapBapiHydrateSpec['kind'])
+          : undefined;
+        const result = await options.hydrateSapBapiFromDoc({
+          serverName,
+          functionName,
+          docNumber,
+          ...(sourceKind ? { sourceKind } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/bapi-verify') {
+        if (typeof options.verifySapBapi !== 'function') {
+          sendJson(res, 501, { error: 'SAP BAPI verify endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const functionName = typeof body.functionName === 'string' ? body.functionName.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!functionName) {
+          sendJson(res, 400, { error: 'Missing required field: functionName' });
+          return;
+        }
+        const modeRaw = typeof body.mode === 'string' ? body.mode : 'abap';
+        const mode = modeRaw === 'rfc' || modeRaw === 'debug_rfc' ? modeRaw : 'abap';
+        const result = await options.verifySapBapi({
+          serverName,
+          functionName,
+          ...(body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+            ? { params: body.params as Record<string, unknown> }
+            : {}),
+          ...(body.tables && typeof body.tables === 'object' && !Array.isArray(body.tables)
+            ? { tables: body.tables as Record<string, Array<Record<string, unknown>>> }
+            : {}),
+          mode,
+          ...(typeof body.testRun === 'boolean' ? { testRun: body.testRun } : {}),
+          ...(typeof body.commit === 'boolean' ? { commit: body.commit } : {}),
+          ...(typeof body.verifyTable === 'string' && body.verifyTable.trim()
+            ? { verifyTable: body.verifyTable.trim() }
+            : {}),
+          ...(typeof body.verifyWhere === 'string' && body.verifyWhere.trim()
+            ? { verifyWhere: body.verifyWhere.trim() }
+            : {}),
+          ...(Array.isArray(body.extensionEntries)
+            ? { extensionEntries: body.extensionEntries as SapBapiExtensionEntry[] }
+            : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/flow-trace') {
+        if (typeof options.traceSapAbapFlow !== 'function') {
+          sendJson(res, 501, { error: 'SAP ABAP flow tracer is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const sourceText = typeof body.sourceText === 'string' ? body.sourceText : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!sourceText.trim()) {
+          sendJson(res, 400, { error: 'Missing required field: sourceText' });
+          return;
+        }
+        const rawInputs =
+          body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs)
+            ? Object.fromEntries(
+                Object.entries(body.inputs as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+              )
+            : {};
+        const result = await options.traceSapAbapFlow({
+          serverName,
+          objectName: typeof body.objectName === 'string' && body.objectName.trim() ? body.objectName.trim() : 'PROGRAM',
+          ...(typeof body.objectType === 'string' && body.objectType.trim() ? { objectType: body.objectType.trim() } : {}),
+          sourceText,
+          inputs: rawInputs,
+          ...(typeof body.entryUnitId === 'string' && body.entryUnitId.trim() ? { entryUnitId: body.entryUnitId.trim() } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/missing-doc') {
+        if (typeof options.diagnoseSapMissingDoc !== 'function') {
+          sendJson(res, 501, { error: 'SAP missing-document funnel endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const sourceText = typeof body.sourceText === 'string' ? body.sourceText : '';
+        const docValue = typeof body.docValue === 'string' ? body.docValue.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!sourceText.trim() || !docValue) {
+          sendJson(res, 400, { error: 'Missing required fields: sourceText, docValue' });
+          return;
+        }
+        const rawInputs =
+          body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs)
+            ? Object.fromEntries(
+                Object.entries(body.inputs as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+              )
+            : {};
+        const result = await options.diagnoseSapMissingDoc({
+          serverName,
+          ...(typeof body.objectName === 'string' && body.objectName.trim() ? { objectName: body.objectName.trim() } : {}),
+          sourceText,
+          docValue,
+          inputs: rawInputs,
+          ...(typeof body.baseTable === 'string' && body.baseTable.trim() ? { baseTable: body.baseTable.trim() } : {}),
+          ...(typeof body.keyField === 'string' && body.keyField.trim() ? { keyField: body.keyField.trim() } : {}),
         });
         sendJson(res, 200, result);
         return;

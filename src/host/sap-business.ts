@@ -1,3 +1,19 @@
+import { analyzeAbapLogicFlow } from '../shared/abap-flow-analyzer.ts';
+import { traceAbapLogicFlow } from '../shared/abap-flow-tracer.ts';
+import {
+  detectMissingDocTargets,
+  diagnoseAbapMissingDoc,
+} from '../shared/abap-missing-doc-analyzer.ts';
+import {
+  analyzeBapiSignatureMeta,
+  diffDbSnapshots,
+  generateProductionAbapBapiCode,
+  mapHydratedDocToBapiPayload,
+  runBapiPreflightCheck,
+  suggestHydrateSpecForBapi,
+  suggestTeStructuresForBapi,
+  synthesizeBapiVerdict,
+} from '../shared/sap-bapi-verifier.ts';
 import {
   isWriteExecutionBlocked,
   MAX_BUSINESS_QUERY_ROWS,
@@ -5,14 +21,28 @@ import {
   SAFE_TABLE_NAME_RE,
   validateReadOnlySelectSql,
 } from '../shared/sap-business-guards.ts';
+import { extractCreatedDocFromResult } from '../shared/sap-sandbox-compiler.ts';
 import {
   extractThrowContextFromAbapSource,
   parseSapErrorInput,
 } from '../shared/sap-error-detective-helpers.ts';
 import { buildJoinSelectSql, type BuiltJoinSqlFieldMeta } from '../shared/sap-table-relations.ts';
 import type {
+  AbapFlowTraceResult,
+  AbapMissingDocDiagnosisResult,
   SapAppLogEntry,
   SapAppLogMessage,
+  SapBapiDbProof,
+  SapBapiExtensionEntry,
+  SapBapiHydrateResult,
+  SapBapiHydrateSpec,
+  SapBapiInspectResult,
+  SapBapiRecentDocItem,
+  SapBapiSm13Item,
+  SapBapiStructField,
+  SapBapiTeStructResult,
+  SapBapiVerifyResult,
+  SapBapiVerifyStep,
   SapDiagContextOptions,
   SapDocPanoramaBlocker,
   SapDocPanoramaMetric,
@@ -1009,10 +1039,12 @@ function buildAbapCallSnippet(
   paramTypes: Map<string, string>,
   commit: boolean,
   testRun: boolean,
+  paramKinds?: Map<string, string>,
 ): string {
   const lines: string[] = [];
   const bindings: string[] = [];
   const exportingLines: string[] = [];
+  const importingLines: string[] = [];
   const tableLines: string[] = [];
 
   for (const [paramNameRaw, val] of Object.entries(args)) {
@@ -1058,13 +1090,35 @@ function buildAbapCallSnippet(
     }
   }
 
-  if (testRun && !Object.keys(args).some((k) => k.toUpperCase() === 'TESTRUN')) {
+  const hasKnownMeta = Boolean(paramKinds && paramKinds.size > 0);
+  const supportsTestRun = !hasKnownMeta || paramKinds!.has('TESTRUN');
+  if (testRun && supportsTestRun && !Object.keys(args).some((k) => k.toUpperCase() === 'TESTRUN')) {
     exportingLines.push(`    TESTRUN = 'X'`);
+  }
+
+  // Ensure RETURN parameter is captured using its true direction (IMPORTING struct vs TABLES table)
+  const retKind = paramKinds?.get('RETURN');
+  const hasReturnParam = retKind === 'E' || retKind === 'T' || (!hasKnownMeta && (paramTypes.has('RETURN') || functionName.startsWith('BAPI_')));
+  const alreadyBoundReturn = tableLines.some((l) => l.trim().startsWith('RETURN '));
+  if (hasReturnParam && !alreadyBoundReturn) {
+    const retType = paramTypes.get('RETURN') || 'bapiret2';
+    if (retKind === 'E') {
+      lines.push(`DATA ls_return TYPE ${retType}.`);
+      importingLines.push('    RETURN = ls_return');
+      bindings.unshift('ls_return');
+    } else {
+      lines.push(`DATA lt_return TYPE STANDARD TABLE OF ${retType}.`);
+      tableLines.push('    RETURN = lt_return');
+      bindings.unshift('lt_return');
+    }
   }
 
   const callParts = [`CALL FUNCTION '${functionName}'`];
   if (exportingLines.length > 0) {
     callParts.push('  EXPORTING', ...exportingLines);
+  }
+  if (importingLines.length > 0) {
+    callParts.push('  IMPORTING', ...importingLines);
   }
   if (tableLines.length > 0) {
     callParts.push('  TABLES', ...tableLines);
@@ -1073,7 +1127,25 @@ function buildAbapCallSnippet(
 
   lines.push(...callParts);
   if (commit && !testRun) {
-    lines.push("IF sy-subrc = 0. CALL FUNCTION 'BAPI_TRANSACTION_COMMIT' EXPORTING wait = 'X'. ENDIF.");
+    if (bindings[0] === 'ls_return') {
+      lines.push(
+        "IF sy-subrc = 0 AND ls_return-type NA 'EAX'.",
+        "  CALL FUNCTION 'BAPI_TRANSACTION_COMMIT' EXPORTING wait = 'X'.",
+        'ELSE.',
+        "  CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.",
+        'ENDIF.',
+      );
+    } else if (bindings[0] === 'lt_return') {
+      lines.push(
+        "IF sy-subrc = 0 AND NOT line_exists( lt_return[ type = 'E' ] ) AND NOT line_exists( lt_return[ type = 'A' ] ).",
+        "  CALL FUNCTION 'BAPI_TRANSACTION_COMMIT' EXPORTING wait = 'X'.",
+        'ELSE.',
+        "  CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.",
+        'ENDIF.',
+      );
+    } else {
+      lines.push("IF sy-subrc = 0. CALL FUNCTION 'BAPI_TRANSACTION_COMMIT' EXPORTING wait = 'X'. ENDIF.");
+    }
   }
   if (bindings.length > 0) {
     lines.push(`RETURN_VALUE( ${bindings[0]} ).`);
@@ -1129,10 +1201,13 @@ export async function executeSapFunction(
       throw new Error(`系统 ${serverName} 未挂载 SAP 工具`);
     }
     const paramTypes = new Map<string, string>();
+    const paramKinds = new Map<string, string>();
     const meta = await describeSapFunction(ctx, { serverName, functionName }).catch(() => null);
     if (meta) {
       for (const p of meta.params) {
-        if (p.structure) paramTypes.set(p.name, p.structure);
+        const pn = p.name.trim().toUpperCase();
+        if (p.structure) paramTypes.set(pn, p.structure);
+        paramKinds.set(pn, p.paramType);
       }
     }
     const snippet = buildAbapCallSnippet(
@@ -1142,6 +1217,7 @@ export async function executeSapFunction(
       paramTypes,
       commit,
       testRun,
+      paramKinds,
     );
     res = await invokeReadToolResult(
       ctx,
@@ -3185,4 +3261,796 @@ export async function cloneSapDocForSandbox(
     items: [],
     fetchedAt: new Date().toISOString(),
   };
+}
+
+async function fetchDdicStructFields(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  serverName: string,
+  stName: string,
+): Promise<SapBapiStructField[]> {
+  const clean = stName.trim().toUpperCase();
+  if (!clean || !SAFE_TABLE_NAME_RE.test(clean)) return [];
+  const sql = `SELECT a~fieldname, a~keyflag, a~datatype, a~leng, a~position, b~ddtext FROM dd03l AS a LEFT OUTER JOIN dd04t AS b ON a~rollname = b~rollname AND b~ddlanguage IN ('1', 'E') AND b~as4local = 'A' WHERE a~tabname = '${clean}' AND a~as4local = 'A' ORDER BY a~position ASCENDING`;
+  const res = await runSqlRows(ctx, serverName, sql, 180);
+  const byField = new Map<string, SapBapiStructField>();
+  for (const r of res.rows) {
+    const fn = String(r.FIELDNAME ?? '').trim().toUpperCase();
+    if (!fn || fn.startsWith('.') || fn === 'MANDT' || fn === 'CLIENT') continue;
+    const desc = String(r.DDTEXT ?? '').trim();
+    const prev = byField.get(fn);
+    if (!prev || (/[\u4e00-\u9fff]/.test(desc) && !/[\u4e00-\u9fff]/.test(prev.description || ''))) {
+      byField.set(fn, {
+        fieldName: fn,
+        dataType: String(r.DATATYPE ?? '').trim() || undefined,
+        length: Number(r.LENG) || undefined,
+        description: desc || prev?.description || undefined,
+        isKey: String(r.KEYFLAG ?? '').trim().toUpperCase() === 'X',
+      });
+    }
+  }
+  return [...byField.values()];
+}
+
+async function fetchRecentDocsForHydrate(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  serverName: string,
+  spec: SapBapiHydrateSpec,
+): Promise<SapBapiRecentDocItem[]> {
+  try {
+    const stripZ = (v: unknown) => {
+      const s = String(v ?? '').trim();
+      return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s;
+    };
+    if (spec.kind === 'PO' || spec.kind === 'MATDOC') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT ebeln, bsart, bukrs, lifnr FROM ekko ORDER BY ebeln DESCENDING', 8);
+      return res.rows
+        .map((r) => ({
+          docNumber: String(r.EBELN ?? '').trim(),
+          subtitle: `${String(r.BSART ?? '').trim()} · ${String(r.BUKRS ?? '').trim()} · ${stripZ(r.LIFNR)}`.replace(/^ · | · $/g, ''),
+        }))
+        .filter((x) => x.docNumber);
+    }
+    if (spec.kind === 'PR') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT banfn, bsart, werks FROM eban ORDER BY banfn DESCENDING', 8);
+      const seen = new Set<string>();
+      const out: SapBapiRecentDocItem[] = [];
+      for (const r of res.rows) {
+        const doc = String(r.BANFN ?? '').trim();
+        if (!doc || seen.has(doc)) continue;
+        seen.add(doc);
+        out.push({ docNumber: doc, subtitle: `${String(r.BSART ?? '').trim()} · ${String(r.WERKS ?? '').trim()}` });
+      }
+      return out;
+    }
+    if (spec.kind === 'MAT') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT matnr, mtart, matkl FROM mara', 8);
+      return res.rows
+        .map((r) => ({
+          docNumber: stripZ(r.MATNR),
+          subtitle: `${String(r.MTART ?? '').trim()} · ${String(r.MATKL ?? '').trim()}`,
+        }))
+        .filter((x) => x.docNumber);
+    }
+    if (spec.kind === 'SO') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT vbeln, auart, vkorg, kunnr FROM vbak ORDER BY vbeln DESCENDING', 8);
+      return res.rows
+        .map((r) => ({
+          docNumber: String(r.VBELN ?? '').trim(),
+          subtitle: `${String(r.AUART ?? '').trim()} · ${String(r.VKORG ?? '').trim()} · ${stripZ(r.KUNNR)}`,
+        }))
+        .filter((x) => x.docNumber);
+    }
+    if (spec.kind === 'FI') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT belnr, bukrs, gjahr, blart FROM bkpf ORDER BY budat DESCENDING', 8);
+      return res.rows
+        .map((r) => ({
+          docNumber: String(r.BELNR ?? '').trim(),
+          subtitle: `${String(r.BUKRS ?? '').trim()} / ${String(r.GJAHR ?? '').trim()} · ${String(r.BLART ?? '').trim()}`,
+        }))
+        .filter((x) => x.docNumber);
+    }
+    if (spec.kind === 'IV') {
+      const res = await runSqlRows(ctx, serverName, 'SELECT belnr, bukrs, gjahr, blart FROM rbkp ORDER BY belnr DESCENDING', 8);
+      return res.rows
+        .map((r) => ({
+          docNumber: String(r.BELNR ?? '').trim(),
+          subtitle: `${String(r.BUKRS ?? '').trim()} / ${String(r.GJAHR ?? '').trim()}`,
+        }))
+        .filter((x) => x.docNumber);
+    }
+  } catch {
+    // Non-fatal: user can still type any document number manually
+  }
+  return [];
+}
+
+/**
+ * Deeply inspects any SAP BAPI / RFC function module:
+ * - Reads FUPARAREF/TFTIT parameters via describeSapFunction
+ * - Auto-detects TESTRUN support, COMMIT requirement, *X update-flag pairs, EXTENSIONIN/BAPI_TE_* structures,
+ *   RETURN parameter, hydrate capability & suggested verify table
+ * - Queries DD03L + DD04T for top key Import/Table + BAPI_TE_* DDIC structures in parallel.
+ */
+export async function inspectSapBapi(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string; functionName: string },
+): Promise<SapBapiInspectResult> {
+  const serverName = query.serverName.trim();
+  const functionName = normalizeTableName(query.functionName);
+  const meta = await describeSapFunction(ctx, { serverName, functionName });
+  const dna = analyzeBapiSignatureMeta(functionName, meta.params);
+
+  // Pick up to 8 key Import / Table structures (excluding *X and BAPIRET*) to inspect their DDIC fields in parallel
+  const structCandidates = meta.params
+    .filter((p) => {
+      if (p.paramType !== 'I' && p.paramType !== 'T') return false;
+      const st = (p.structure || '').trim().toUpperCase();
+      if (!st || !SAFE_TABLE_NAME_RE.test(st)) return false;
+      if (p.name.toUpperCase().endsWith('X') || /BAPIRET/i.test(st) || p.name.toUpperCase() === 'RETURN') {
+        return false;
+      }
+      return true;
+    })
+    .slice(0, 8);
+
+  const teStructsToPreload: string[] = [];
+  if (dna.supportsExtensionIn && dna.teStructCandidates?.length) {
+    for (const cand of dna.teStructCandidates.slice(0, 2)) {
+      teStructsToPreload.push(cand.structure);
+      if (cand.xStructure) teStructsToPreload.push(cand.xStructure);
+    }
+  }
+
+  const uniqueStructs = [
+    ...new Set([
+      ...structCandidates.map((p) => p.structure!.trim().toUpperCase()),
+      ...teStructsToPreload,
+    ]),
+  ];
+  const structFields: Record<string, SapBapiStructField[]> = {};
+
+  const [, recentDocs] = await Promise.all([
+    Promise.all(
+      uniqueStructs.map(async (stName) => {
+        try {
+          const fields = await fetchDdicStructFields(ctx, serverName, stName);
+          if (fields.length > 0) structFields[stName] = fields;
+        } catch {
+          // Ignore single structure lookup errors (e.g. elementary data elements)
+        }
+      }),
+    ),
+    dna.hydrateSupported
+      ? fetchRecentDocsForHydrate(ctx, serverName, dna.hydrateSupported)
+      : Promise.resolve<SapBapiRecentDocItem[]>([]),
+  ]);
+
+  return {
+    serverName,
+    functionName,
+    ...(meta.description ? { description: meta.description } : {}),
+    ...dna,
+    ...(recentDocs.length > 0 ? { recentDocs } : {}),
+    params: meta.params,
+    structFields,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Loads exact ordered DDIC fields (DD03L + DD04T) for any BAPI_TE_* or custom Z* EXTENSIONIN structure
+ * plus its paired *X structure if one exists in SAP DDIC.
+ */
+export async function getSapBapiTeStructure(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  query: { serverName: string; structureName: string },
+): Promise<SapBapiTeStructResult> {
+  const serverName = query.serverName.trim();
+  const structure = normalizeTableName(query.structureName);
+  const candidateX = structure.endsWith('X') ? undefined : `${structure}X`;
+
+  const [fields, xFields] = await Promise.all([
+    fetchDdicStructFields(ctx, serverName, structure),
+    candidateX ? fetchDdicStructFields(ctx, serverName, candidateX).catch(() => []) : Promise.resolve([]),
+  ]);
+
+  if (fields.length === 0) {
+    throw new Error(`未在系统 ${serverName} DDIC 中找到结构 ${structure} 的激活字段定义`);
+  }
+
+  return {
+    serverName,
+    structure,
+    ...(candidateX && xFields.length > 0 ? { xStructure: candidateX } : {}),
+    fields,
+    xFields,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Reverse-hydrates a live SAP document (PO / Material Doc / PR / Material / SO / FI Doc / Invoice)
+ * directly into ready-to-verify BAPI params, tables, *X flags & custom EXTENSIONIN entries.
+ */
+export async function hydrateSapBapiFromDoc(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  input: {
+    serverName: string;
+    functionName: string;
+    docNumber: string;
+    sourceKind?: SapBapiHydrateSpec['kind'];
+  },
+): Promise<SapBapiHydrateResult> {
+  const serverName = input.serverName.trim();
+  const functionName = normalizeTableName(input.functionName);
+  const rawDoc = String(input.docNumber ?? '').trim().toUpperCase();
+  if (!rawDoc) throw new Error('请输入要参照克隆的真实单号或物料号');
+  if (/[';]/.test(rawDoc)) throw new Error('单号中不能包含单引号或分号');
+
+  const spec = suggestHydrateSpecForBapi(functionName);
+  const sourceKind = input.sourceKind ?? spec?.kind ?? 'GENERIC';
+
+  // Load any primary BAPI_TE_* struct fields so custom Z* columns on live tables auto-hydrate into EXTENSIONIN
+  const teCands = suggestTeStructuresForBapi(functionName).slice(0, 2);
+  const teStructFields: Record<string, SapBapiStructField[]> = {};
+  await Promise.all(
+    teCands.map(async (c) => {
+      try {
+        const f = await fetchDdicStructFields(ctx, serverName, c.structure);
+        if (f.length > 0) teStructFields[c.structure] = f;
+      } catch {
+        // Optional
+      }
+    }),
+  );
+
+  let headerRow: Record<string, unknown> | undefined;
+  let itemRows: Array<Record<string, unknown>> = [];
+  const extraRows: Record<string, Array<Record<string, unknown>>> = {};
+
+  if (sourceKind === 'PO') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'EBELN' }).replace(/'/g, "''");
+    const [hRes, iRes] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM ekko WHERE ebeln = '${padded}'`, 1),
+      runSqlRows(ctx, serverName, `SELECT * FROM ekpo WHERE ebeln = '${padded}' AND loekz = ''`, 15),
+    ]);
+    headerRow = hRes.rows[0];
+    itemRows = iRes.rows;
+    if (!headerRow) throw new Error(`未在系统 ${serverName} 的 EKKO 表中找到采购订单 ${rawDoc}`);
+  } else if (sourceKind === 'MATDOC') {
+    const paddedPo = padSapAlphaValue(rawDoc, { fieldName: 'EBELN' }).replace(/'/g, "''");
+    const [poHead, poItems] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM ekko WHERE ebeln = '${paddedPo}'`, 1).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(ctx, serverName, `SELECT * FROM ekpo WHERE ebeln = '${paddedPo}' AND loekz = ''`, 15).catch(() => ({ columns: [], rows: [] })),
+    ]);
+    if (poHead.rows[0]) {
+      headerRow = poHead.rows[0];
+      itemRows = poItems.rows;
+    } else {
+      const paddedDoc = padSapAlphaValue(rawDoc, { fieldName: 'MBLNR' }).replace(/'/g, "''");
+      const [mkRes, msRes] = await Promise.all([
+        runSqlRows(ctx, serverName, `SELECT * FROM mkpf WHERE mblnr = '${paddedDoc}' ORDER BY mjahr DESCENDING`, 1),
+        runSqlRows(ctx, serverName, `SELECT * FROM mseg WHERE mblnr = '${paddedDoc}' ORDER BY mjahr DESCENDING`, 15),
+      ]);
+      headerRow = mkRes.rows[0];
+      itemRows = msRes.rows;
+      if (!headerRow) throw new Error(`未在系统 ${serverName} 找到采购订单或物料凭证 ${rawDoc}`);
+    }
+  } else if (sourceKind === 'PR') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'BANFN' }).replace(/'/g, "''");
+    const res = await runSqlRows(ctx, serverName, `SELECT * FROM eban WHERE banfn = '${padded}' AND loekz = ''`, 15);
+    if (res.rows.length === 0) throw new Error(`未在系统 ${serverName} 的 EBAN 表中找到采购申请 ${rawDoc}`);
+    headerRow = res.rows[0];
+    itemRows = res.rows;
+  } else if (sourceKind === 'MAT') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'MATNR' }).replace(/'/g, "''");
+    const [maraRes, maktRes, marcRes, mardRes] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM mara WHERE matnr = '${padded}'`, 1),
+      runSqlRows(ctx, serverName, `SELECT maktx FROM makt WHERE matnr = '${padded}' AND spras IN ('1', 'E')`, 2).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(ctx, serverName, `SELECT * FROM marc WHERE matnr = '${padded}'`, 1).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(ctx, serverName, `SELECT * FROM mard WHERE matnr = '${padded}'`, 1).catch(() => ({ columns: [], rows: [] })),
+    ]);
+    headerRow = maraRes.rows[0];
+    if (!headerRow) throw new Error(`未在系统 ${serverName} 的 MARA 表中找到物料 ${rawDoc}`);
+    extraRows.MAKT = maktRes.rows;
+    extraRows.MARC = marcRes.rows;
+    extraRows.MARD = mardRes.rows;
+  } else if (sourceKind === 'SO') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'VBELN' }).replace(/'/g, "''");
+    const [hRes, iRes] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM vbak WHERE vbeln = '${padded}'`, 1),
+      runSqlRows(ctx, serverName, `SELECT * FROM vbap WHERE vbeln = '${padded}'`, 15),
+    ]);
+    headerRow = hRes.rows[0];
+    itemRows = iRes.rows;
+    if (!headerRow) throw new Error(`未在系统 ${serverName} 的 VBAK 表中找到销售订单 ${rawDoc}`);
+  } else if (sourceKind === 'FI') {
+    const padded = padSapAlphaValue(rawDoc, { fieldName: 'BELNR' }).replace(/'/g, "''");
+    const [hRes, iRes] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM bkpf WHERE belnr = '${padded}' ORDER BY gjahr DESCENDING`, 1),
+      runSqlRows(ctx, serverName, `SELECT * FROM bseg WHERE belnr = '${padded}' ORDER BY gjahr DESCENDING`, 20),
+    ]);
+    headerRow = hRes.rows[0];
+    itemRows = iRes.rows;
+    if (!headerRow) throw new Error(`未在系统 ${serverName} 的 BKPF 表中找到会计凭证 ${rawDoc}`);
+  } else if (sourceKind === 'IV') {
+    const paddedDoc = padSapAlphaValue(rawDoc, { fieldName: 'BELNR' }).replace(/'/g, "''");
+    const [rbRes, rsRes] = await Promise.all([
+      runSqlRows(ctx, serverName, `SELECT * FROM rbkp WHERE belnr = '${paddedDoc}' ORDER BY gjahr DESCENDING`, 1).catch(() => ({ columns: [], rows: [] })),
+      runSqlRows(ctx, serverName, `SELECT * FROM rseg WHERE belnr = '${paddedDoc}' ORDER BY gjahr DESCENDING`, 15).catch(() => ({ columns: [], rows: [] })),
+    ]);
+    if (rbRes.rows[0]) {
+      headerRow = rbRes.rows[0];
+      itemRows = rsRes.rows;
+    } else {
+      const paddedPo = padSapAlphaValue(rawDoc, { fieldName: 'EBELN' }).replace(/'/g, "''");
+      const [hRes, iRes] = await Promise.all([
+        runSqlRows(ctx, serverName, `SELECT * FROM ekko WHERE ebeln = '${paddedPo}'`, 1),
+        runSqlRows(ctx, serverName, `SELECT * FROM ekpo WHERE ebeln = '${paddedPo}' AND loekz = ''`, 15),
+      ]);
+      headerRow = hRes.rows[0];
+      itemRows = iRes.rows;
+      if (!headerRow) throw new Error(`未在系统 ${serverName} 找到发票或采购订单 ${rawDoc}`);
+    }
+  } else {
+    throw new Error(`当前 BAPI (${functionName}) 暂无预置单据灌装映射，可在参数向导中手动配置`);
+  }
+
+  const mapped = mapHydratedDocToBapiPayload({
+    functionName,
+    sourceKind,
+    docNumber: rawDoc,
+    headerRow,
+    itemRows,
+    extraRows,
+    teStructFields,
+  });
+
+  return {
+    serverName,
+    functionName,
+    sourceKind,
+    docNumber: rawDoc,
+    ...mapped,
+    fetchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * End-to-end 5-step BAPI Verification & Silent-Failure Detective:
+ * 1. Static preflight audit (*X flags, COMMIT, stateless RFC, ALPHA zeros)
+ * 2. Before-execution DB snapshot on target table
+ * 3. Controlled BAPI execution (enforcing QAS/PRD & readOnlyLock guard)
+ * 4. After-execution DB snapshot + Before/After field diff + SM13 (VBHDR) async update check
+ * 5. Verdict synthesis (真成功 / 假成功警报 / 模拟通过 / BAPI报错) + production ABAP snippet.
+ */
+export async function verifySapBapi(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  store: SessionStore,
+  input: {
+    serverName: string;
+    functionName: string;
+    params?: Record<string, unknown>;
+    tables?: Record<string, Array<Record<string, unknown>>>;
+    mode?: 'abap' | 'rfc' | 'debug_rfc';
+    testRun?: boolean;
+    commit?: boolean;
+    verifyTable?: string;
+    verifyWhere?: string;
+    extensionEntries?: SapBapiExtensionEntry[];
+  },
+): Promise<SapBapiVerifyResult> {
+  const totalStart = Date.now();
+  const serverName = input.serverName.trim();
+  const functionName = normalizeTableName(input.functionName);
+  const mode = input.mode ?? 'abap';
+  const testRun = input.testRun === true;
+  const commit = !testRun && input.commit !== false;
+  const params = input.params ?? {};
+  const tables = input.tables ?? {};
+  const stepsLog: SapBapiVerifyStep[] = [];
+
+  // Enforce write guard before touching SAP execution
+  const summary = await store.getStateSummary();
+  const guard = isWriteExecutionBlocked(
+    serverName,
+    summary.settings?.serverProfiles?.[serverName],
+    summary.serverInfos?.[serverName],
+  );
+  if (guard.blocked) {
+    throw new ForbiddenBusinessWriteError(guard.reason || '当前系统禁止执行 BAPI 验证写调用');
+  }
+
+  // Step 1: Signature & Static Preflight Audit
+  const s1 = Date.now();
+  const meta = await describeSapFunction(ctx, { serverName, functionName }).catch(() => null);
+  const inspectLite = meta
+    ? {
+        ...analyzeBapiSignatureMeta(functionName, meta.params),
+        params: meta.params,
+      }
+    : null;
+  const preflightIssues = runBapiPreflightCheck({
+    functionName,
+    inspect: inspectLite,
+    params,
+    tables,
+    mode,
+    testRun,
+    commit,
+  });
+  stepsLog.push({
+    step: '入参预检',
+    status: preflightIssues.some((i) => i.severity === 'err')
+      ? 'err'
+      : preflightIssues.length > 0
+        ? 'warn'
+        : 'ok',
+    summary:
+      preflightIssues.length === 0
+        ? '未发现 *X / COMMIT / 前导零隐患'
+        : `发现 ${preflightIssues.length} 项风险提示`,
+    durationMs: Date.now() - s1,
+  });
+
+  // Step 2: Before-Execution DB Snapshot (when verifyTable + verifyWhere specified) + baseline SM13 keys
+  const cleanVerifyTable = input.verifyTable?.trim().toUpperCase() || '';
+  const initialWhere = input.verifyWhere?.trim() || '';
+  let beforeRows: Array<Record<string, unknown>> = [];
+  let verifyFieldLabels: Record<string, string> = {};
+  let beforeError: string | undefined;
+  const beforeVbKeys = new Set<string>();
+  const todayYmd = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+
+  const s2 = Date.now();
+  if (!testRun) {
+    try {
+      const vbBase = await runSqlRows(
+        ctx,
+        serverName,
+        `SELECT vbkey FROM vbhdr WHERE vbdate = '${todayYmd}' AND vbstate <> 0`,
+        25,
+      );
+      for (const r of vbBase.rows) {
+        const k = String(r.VBKEY ?? '').trim();
+        if (k) beforeVbKeys.add(k);
+      }
+    } catch {
+      // Ignore VBHDR auth restrictions cleanly
+    }
+  }
+  if (cleanVerifyTable && SAFE_TABLE_NAME_RE.test(cleanVerifyTable)) {
+    const schema = await getSapTableSchema(ctx, { serverName, tableName: cleanVerifyTable }).catch(() => null);
+    if (schema) {
+      for (const f of schema.fields) {
+        if (f.description) verifyFieldLabels[f.fieldName.toUpperCase()] = f.description;
+      }
+    }
+    if (initialWhere) {
+      try {
+        const sql = `SELECT * FROM ${cleanVerifyTable} WHERE ${initialWhere}`;
+        validateReadOnlySelectSql(sql, { maxRows: 10 });
+        const snap = await runSqlRows(ctx, serverName, sql, 10);
+        beforeRows = snap.rows;
+        stepsLog.push({
+          step: '执行前快照',
+          status: 'ok',
+          summary: `${cleanVerifyTable} 命中 ${beforeRows.length} 行`,
+          durationMs: Date.now() - s2,
+        });
+      } catch (err) {
+        beforeError = err instanceof Error ? err.message : String(err);
+        stepsLog.push({
+          step: '执行前快照',
+          status: 'warn',
+          summary: `查询失败：${beforeError.slice(0, 60)}`,
+          durationMs: Date.now() - s2,
+        });
+      }
+    } else {
+      stepsLog.push({
+        step: '执行前快照',
+        status: 'skip',
+        summary: `待 BAPI 返回单号后核验 ${cleanVerifyTable}`,
+        durationMs: Date.now() - s2,
+      });
+    }
+  } else {
+    stepsLog.push({
+      step: '执行前快照',
+      status: 'skip',
+      summary: '未配置落库验真表',
+      durationMs: Date.now() - s2,
+    });
+  }
+
+  // Step 3: Execute BAPI
+  const s3 = Date.now();
+  const execRes = await executeSapFunction(ctx, store, {
+    serverName,
+    functionName,
+    params,
+    tables,
+    mode,
+    testRun,
+    commit,
+  });
+  const hasBapiErr = execRes.returnMessages.some((m) => m.type === 'E' || m.type === 'A' || m.type === 'X');
+  stepsLog.push({
+    step: '执行 BAPI',
+    status: hasBapiErr ? 'err' : 'ok',
+    summary: hasBapiErr
+      ? `返回 ${execRes.returnMessages.filter((m) => m.type === 'E' || m.type === 'A' || m.type === 'X').length} 条报错`
+      : `执行完成 (${execRes.durationMs}ms)`,
+    durationMs: Date.now() - s3,
+  });
+
+  // Extract created doc number if any
+  const createdDoc =
+    extractCreatedDocFromResult(execRes, 'custom') ??
+    (() => {
+      if (!inspectLite?.suggestedVerify?.docType) return undefined;
+      const m = /\b(\d{8,12})\b/.exec(execRes.returnMessages.map((x) => x.message).join(' '));
+      return m?.[1]
+        ? { docType: inspectLite.suggestedVerify.docType, docNumber: m[1] }
+        : undefined;
+    })() ??
+    undefined;
+
+  // Step 4: After-Execution DB Verification + SM13 Async Update Failure Check
+  const s4 = Date.now();
+  let dbProof: SapBapiDbProof | undefined;
+  const sm13Failures: SapBapiSm13Item[] = [];
+
+  let effectiveWhere = initialWhere;
+  if (!effectiveWhere && cleanVerifyTable && createdDoc?.docNumber && inspectLite?.suggestedVerify?.keyField) {
+    const kf = inspectLite.suggestedVerify.keyField;
+    const padded = padSapAlphaValue(createdDoc.docNumber, { fieldName: kf }).replace(/'/g, "''");
+    effectiveWhere = `${kf} = '${padded}'`;
+  }
+
+  if (cleanVerifyTable && SAFE_TABLE_NAME_RE.test(cleanVerifyTable) && effectiveWhere) {
+    try {
+      const sql = `SELECT * FROM ${cleanVerifyTable} WHERE ${effectiveWhere}`;
+      validateReadOnlySelectSql(sql, { maxRows: 10 });
+      const afterSnap = await runSqlRows(ctx, serverName, sql, 10);
+      dbProof = diffDbSnapshots(
+        cleanVerifyTable,
+        effectiveWhere,
+        beforeRows,
+        afterSnap.rows,
+        verifyFieldLabels,
+      );
+    } catch (err) {
+      dbProof = {
+        tableName: cleanVerifyTable,
+        whereClause: effectiveWhere,
+        beforeCount: beforeRows.length,
+        afterCount: beforeRows.length,
+        rowDelta: 0,
+        fieldDiffs: [],
+        changed: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  } else if (beforeError && cleanVerifyTable) {
+    dbProof = {
+      tableName: cleanVerifyTable,
+      whereClause: initialWhere,
+      beforeCount: 0,
+      afterCount: 0,
+      rowDelta: 0,
+      fieldDiffs: [],
+      changed: false,
+      error: beforeError,
+    };
+  }
+
+  // Check SM13 (VBHDR) for NEW async update terminations created during this verification run
+  if (!testRun) {
+    try {
+      const vbRes = await runSqlRows(
+        ctx,
+        serverName,
+        `SELECT vbkey, vbprog, vbtcode, vbusr, vbdate, vbtime FROM vbhdr WHERE vbdate = '${todayYmd}' AND vbstate <> 0 ORDER BY vbtime DESCENDING`,
+        10,
+      );
+      for (const r of vbRes.rows) {
+        const vbkey = String(r.VBKEY ?? '').trim();
+        if (!vbkey || beforeVbKeys.has(vbkey)) continue;
+        sm13Failures.push({
+          vbkey,
+          program: String(r.VBPROG ?? '').trim() || undefined,
+          tcode: String(r.VBTCODE ?? '').trim() || undefined,
+          user: String(r.VBUSR ?? '').trim() || undefined,
+          date: String(r.VBDATE ?? '').trim() || undefined,
+          time: String(r.VBTIME ?? '').trim() || undefined,
+        });
+      }
+    } catch {
+      // Ignore VBHDR auth restrictions cleanly
+    }
+  }
+
+  stepsLog.push({
+    step: '落库与 SM13 核验',
+    status:
+      sm13Failures.length > 0
+        ? 'err'
+        : dbProof?.changed
+          ? 'ok'
+          : dbProof && !dbProof.error
+            ? 'warn'
+            : 'skip',
+    summary:
+      sm13Failures.length > 0
+        ? `捕获 ${sm13Failures.length} 条 SM13 更新失败`
+        : dbProof?.changed
+          ? `${dbProof.tableName} 已证实落库变更`
+          : dbProof && !dbProof.error
+            ? `${dbProof.tableName} 无数据变化`
+            : '未执行落库对比',
+    durationMs: Date.now() - s4,
+  });
+
+  // Step 5: Verdict + Production ABAP Snippet
+  const normalizedReturnMessages = execRes.returnMessages.map((m) => ({
+    ...m,
+    type: String(m.type || 'I').trim().toUpperCase() || 'I',
+  }));
+  const verdict = synthesizeBapiVerdict({
+    functionName,
+    testRun,
+    commit,
+    mode,
+    returnMessages: normalizedReturnMessages,
+    preflightIssues,
+    dbProof,
+    sm13Failures,
+    createdDoc,
+  });
+
+  const abapSnippet = generateProductionAbapBapiCode({
+    functionName,
+    params,
+    tables,
+    inspect: inspectLite,
+    ...(input.extensionEntries?.length ? { extensionEntries: input.extensionEntries } : {}),
+    testRun,
+    commit,
+  });
+
+  return {
+    serverName,
+    functionName,
+    mode,
+    testRun,
+    commit,
+    verdict,
+    preflightIssues,
+    returnMessages: normalizedReturnMessages,
+    ...(dbProof ? { dbProof } : {}),
+    sm13Failures,
+    stepsLog,
+    abapSnippet,
+    durationMs: Date.now() - totalStart,
+    rawText: execRes.rawText,
+    executedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Runs the read-only data-driven ABAP path tracer against live SAP database tables:
+ * executes bounded SELECT queries via runSqlRows (strictly guarded by validateReadOnlySelectSql)
+ * and evaluates ABAP branch/loop/PERFORM paths without modifying code or writing to SAP.
+ */
+export async function traceSapAbapFlow(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  input: {
+    serverName: string;
+    objectName: string;
+    objectType?: string;
+    sourceText: string;
+    inputs?: Record<string, string>;
+    entryUnitId?: string;
+  },
+): Promise<AbapFlowTraceResult> {
+  const serverName = input.serverName.trim();
+  const sourceText = String(input.sourceText ?? '');
+  if (!sourceText.trim()) {
+    throw new Error('缺少 ABAP 源码，无法执行带数推演');
+  }
+
+  const graph = analyzeAbapLogicFlow(sourceText, {
+    objectName: input.objectName.trim() || 'PROGRAM',
+    objectType: input.objectType?.trim() || 'PROG',
+    serverName,
+  });
+
+  return traceAbapLogicFlow(sourceText, graph, {
+    inputs: input.inputs ?? {},
+    entryUnitId: input.entryUnitId,
+    serverName,
+    querySql: async (sql, maxRows) => {
+      try {
+        const cap = Math.min(50, Math.max(1, maxRows));
+        validateReadOnlySelectSql(sql, { maxRows: cap });
+        const res = await runSqlRows(ctx, serverName, sql, cap);
+        return { rows: res.rows };
+      } catch (err) {
+        return { rows: [], error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  });
+}
+
+/**
+ * Runs Funnel Elimination Diagnostics ("Why wasn't this document returned by the report?")
+ * against live SAP tables in strictly read-only mode.
+ */
+export async function diagnoseSapMissingDoc(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  input: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  },
+): Promise<AbapMissingDocDiagnosisResult> {
+  const serverName = input.serverName.trim();
+  const sourceText = String(input.sourceText ?? '');
+  if (!sourceText.trim()) {
+    throw new Error('缺少 ABAP 源码，无法执行漏单排查');
+  }
+
+  // If no explicit keyField was provided and the table is custom (Z*/Y*/*) or has no inferred key,
+  // auto-detect its true primary key from DD03L.
+  let resolvedBaseTable = input.baseTable?.trim().toUpperCase();
+  let resolvedKeyField = input.keyField?.trim().toUpperCase();
+  if (!resolvedKeyField) {
+    const candidates = detectMissingDocTargets(sourceText);
+    const primary = resolvedBaseTable
+      ? candidates.find((c) => c.baseTable === resolvedBaseTable)
+      : candidates[0];
+    if (primary) {
+      resolvedBaseTable = primary.baseTable;
+      if (!primary.keyField || /^(Z|Y|\/)/i.test(primary.baseTable)) {
+        try {
+          const schema = await getSapTableSchema(ctx, { serverName, tableName: primary.baseTable });
+          const firstKey = schema.fields.find(
+            (f) => f.isKey && f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT',
+          );
+          if (firstKey) resolvedKeyField = firstKey.fieldName.toUpperCase();
+        } catch {
+          // fallback to inferred keyField from WHERE clause
+        }
+      }
+    }
+  }
+
+  return diagnoseAbapMissingDoc(sourceText, {
+    docValue: input.docValue,
+    inputs: input.inputs ?? {},
+    objectName: input.objectName,
+    serverName,
+    ...(resolvedBaseTable ? { baseTable: resolvedBaseTable } : {}),
+    ...(resolvedKeyField ? { keyField: resolvedKeyField } : {}),
+    querySql: async (sql, maxRows) => {
+      const cap = Math.min(25, Math.max(1, maxRows));
+      validateReadOnlySelectSql(sql, { maxRows: cap });
+      const res = await runSqlRows(ctx, serverName, sql, cap);
+      return { rows: res.rows };
+    },
+  });
 }
