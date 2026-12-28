@@ -7,6 +7,8 @@ import type {
   AbapFlowTraceParamSpec,
   AbapMissingDocDiagnosisResult,
   AbapMissingDocStage,
+  SapProgramTextPool,
+  SapTableSchema,
 } from '../shared/types.ts';
 import type { MergedSourceLineOrigin } from './abap-flow-favorites.ts';
 import {
@@ -28,7 +30,22 @@ interface AbapMissingDocFunnelViewProps {
   selectedLine: number | null;
   onSelectRange: (startLine: number, endLine: number, title: string, detail?: string) => void;
   onOpenTable?: (tableName: string, serverName?: string) => void;
+  textPool?: SapProgramTextPool | null;
+  tableLabels?: Record<string, string>;
 }
+
+const DEMO_FALLBACK_FIELD_LABELS: Record<string, string> = {
+  EBELN: '采购订单号',
+  BUKRS: '公司代码',
+  WERKS: '工厂',
+  LIFNR: '供应商',
+  MATNR: '物料',
+  VBELN: '销售凭证',
+  KUNNR: '客户',
+  BELNR: '凭证编号',
+  ERDAT: '创建日期',
+  TEST: '模拟运行',
+};
 
 const STAGE_BADGE: Record<AbapMissingDocStage['status'], { label: string; cls: string }> = {
   pass: { label: '通过', cls: 'ok' },
@@ -50,6 +67,8 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
   selectedLine,
   onSelectRange,
   onOpenTable,
+  textPool,
+  tableLabels,
 }) => {
   const candidates = useMemo(() => detectMissingDocTargets(sourceText), [sourceText]);
   const [selectedTable, setSelectedTable] = useState<string>('');
@@ -58,6 +77,7 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AbapMissingDocDiagnosisResult | null>(null);
+  const [schemaCache, setSchemaCache] = useState<Record<string, SapTableSchema>>({});
 
   useEffect(() => {
     if (candidates.length > 0) {
@@ -73,14 +93,89 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [candidates, objectName]);
 
+  // Silently fetch live DDIC schema (DD02T + DD03L/DD04T/DD03T) for the active table to show real SAP Chinese texts
+  const activeSchemaKey = !isDemo && serverName && selectedTable ? `${serverName}::${selectedTable}` : '';
+  const activeSchema = activeSchemaKey ? schemaCache[activeSchemaKey] ?? null : null;
+
+  useEffect(() => {
+    if (!activeSchemaKey || schemaCache[activeSchemaKey]) return;
+    let cancelled = false;
+    void abapDiffApi
+      .getSapTableSchema(serverName, selectedTable)
+      .then((schema) => {
+        if (!cancelled) {
+          setSchemaCache((prev) => ({ ...prev, [activeSchemaKey]: schema }));
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep technical field names when offline or unauthorized
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSchemaKey, schemaCache, selectedTable, serverName]);
+
+  const schemaFieldMap = useMemo(() => {
+    const map = new Map<string, { description?: string; isKey: boolean }>();
+    for (const f of activeSchema?.fields ?? []) {
+      const fn = f.fieldName.toUpperCase();
+      if (fn && fn !== 'MANDT' && fn !== 'CLIENT') {
+        map.set(fn, { description: f.description?.trim() || undefined, isKey: Boolean(f.isKey) });
+      }
+    }
+    return map;
+  }, [activeSchema]);
+
+  const resolveFieldDesc = useCallback(
+    (fieldName: string): string => {
+      const fn = fieldName.trim().toUpperCase();
+      if (!fn) return '';
+      const fromSchema = schemaFieldMap.get(fn)?.description;
+      if (fromSchema) return fromSchema;
+      const tblKey = selectedTable ? `${selectedTable}-${fn}` : '';
+      if (tblKey && textPool?.ddicLabels?.[tblKey]) return textPool.ddicLabels[tblKey];
+      if (textPool?.ddicLabels?.[fn]) return textPool.ddicLabels[fn];
+      if (isDemo && DEMO_FALLBACK_FIELD_LABELS[fn]) return DEMO_FALLBACK_FIELD_LABELS[fn];
+      return '';
+    },
+    [isDemo, schemaFieldMap, selectedTable, textPool],
+  );
+
+  const resolveParamLabel = useCallback(
+    (p: AbapFlowTraceParamSpec): string => {
+      const selRaw = textPool?.selections?.[p.name]?.trim() || '';
+      if (selRaw && !/^D\s*\.?$/i.test(selRaw)) return selRaw;
+      const ref = p.fieldRef?.toUpperCase();
+      if (ref && textPool?.ddicLabels?.[ref]) return textPool.ddicLabels[ref];
+      const bare = p.name.replace(/^[SP]_/i, '').toUpperCase();
+      if (bare) {
+        const fromSchema = schemaFieldMap.get(bare)?.description;
+        if (fromSchema) return fromSchema;
+        if (textPool?.ddicLabels?.[bare]) return textPool.ddicLabels[bare];
+      }
+      if (p.label && p.label.toUpperCase() !== p.name.toUpperCase()) return p.label;
+      if (isDemo && bare && DEMO_FALLBACK_FIELD_LABELS[bare]) return DEMO_FALLBACK_FIELD_LABELS[bare];
+      return '';
+    },
+    [isDemo, schemaFieldMap, textPool],
+  );
+
   const targetOptions = useMemo<CustomSelectOption[]>(
     () =>
-      candidates.map((c) => ({
-        value: c.baseTable,
-        label: c.label,
-        badge: `L${c.selectLine}`,
-      })),
-    [candidates],
+      candidates.map((c) => {
+        const liveDesc =
+          tableLabels?.[c.baseTable] ||
+          (serverName ? schemaCache[`${serverName}::${c.baseTable}`]?.description : undefined);
+        const staticDesc = c.label !== c.baseTable ? c.label.replace(/^[^()]+\((.*)\)$/, '$1').trim() : '';
+        const fullDesc = liveDesc || staticDesc || undefined;
+        return {
+          value: c.baseTable,
+          label: c.baseTable,
+          ...(fullDesc ? { description: fullDesc } : {}),
+          badge: `L${c.selectLine}`,
+        };
+      }),
+    [candidates, schemaCache, serverName, tableLabels],
   );
 
   const activeCandidate = useMemo(
@@ -88,13 +183,47 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
     [candidates, selectedTable],
   );
 
+  const activeTableDesc = useMemo(() => {
+    if (!selectedTable) return '';
+    return targetOptions.find((o) => o.value === selectedTable)?.description || '';
+  }, [selectedTable, targetOptions]);
+
   const activeKeyField = keyFieldInput.trim().toUpperCase();
+  const activeKeyFieldDesc = useMemo(
+    () => (activeKeyField ? resolveFieldDesc(activeKeyField) : ''),
+    [activeKeyField, resolveFieldDesc],
+  );
 
   const fieldQuickOptions = useMemo<CustomSelectOption[]>(() => {
-    const flds = activeCandidate?.suggestedFields ?? [];
-    if (flds.length === 0) return [];
-    return flds.map((f) => ({ value: f, label: f }));
-  }, [activeCandidate?.suggestedFields]);
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    const pushField = (raw?: string) => {
+      const f = raw?.trim().toUpperCase() || '';
+      if (!f || f === 'MANDT' || f === 'CLIENT' || seen.has(f)) return;
+      seen.add(f);
+      ordered.push(f);
+    };
+
+    if (activeKeyField) pushField(activeKeyField);
+    for (const f of activeCandidate?.suggestedFields ?? []) pushField(f);
+    for (const f of activeSchema?.fields ?? []) {
+      if (f.isKey) pushField(f.fieldName);
+    }
+    for (const f of activeSchema?.fields ?? []) {
+      if (!f.isKey) pushField(f.fieldName);
+    }
+
+    return ordered.map((f) => {
+      const desc = resolveFieldDesc(f);
+      const isKey = schemaFieldMap.get(f)?.isKey;
+      return {
+        value: f,
+        label: desc || f,
+        ...(desc ? { description: f } : {}),
+        ...(isKey ? { badge: '主键' } : {}),
+      };
+    });
+  }, [activeCandidate?.suggestedFields, activeKeyField, activeSchema?.fields, resolveFieldDesc, schemaFieldMap]);
 
   // Filter screen inputs to exclude the active lookup key range itself
   const editableParams = useMemo(
@@ -188,9 +317,8 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
         <div className="abap-funnel-bar-left">
           {targetOptions.length > 0 && (
             <CustomSelect
-              minTriggerWidth={140}
-              maxTriggerWidth={210}
-              menuMinWidth={240}
+              minTriggerWidth={110}
+              menuMinWidth={260}
               options={targetOptions}
               value={selectedTable}
               onChange={(tbl) => {
@@ -198,32 +326,36 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
                 const found = candidates.find((c) => c.baseTable === tbl);
                 setKeyFieldInput(found?.keyField ?? '');
               }}
-              title="选择排查的驱动主表"
+              title={activeTableDesc ? `${selectedTable} · ${activeTableDesc}` : '选择排查的驱动主表'}
             />
           )}
 
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <input
-              type="text"
-              className="abap-diff-search"
-              style={{ width: 92, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
-              placeholder="自动主键"
-              title="核对字段名（留空自动查主表主键，或改为任意业务字段如 MATNR / LIFNR）"
-              value={keyFieldInput}
-              onChange={(e) => setKeyFieldInput(e.target.value.toUpperCase())}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
-              }}
-            />
-            {fieldQuickOptions.length > 1 && (
+            {fieldQuickOptions.length > 0 ? (
               <CustomSelect
-                minTriggerWidth={62}
-                menuMinWidth={150}
-                placeholder="字段"
+                searchable
+                searchPlaceholder="搜索字段名或中文..."
+                minTriggerWidth={76}
+                menuMinWidth={220}
+                placeholder="核对字段"
+                title={activeKeyFieldDesc ? `${activeKeyField} · ${activeKeyFieldDesc}` : activeKeyField || '选择核对字段'}
                 options={fieldQuickOptions}
-                value={fieldQuickOptions.some((o) => o.value === activeKeyField) ? activeKeyField : ''}
+                value={activeKeyField}
                 onChange={(f) => {
                   if (f) setKeyFieldInput(f);
+                }}
+              />
+            ) : (
+              <input
+                type="text"
+                className="abap-diff-search"
+                style={{ width: 90, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+                placeholder="自动主键"
+                title="核对字段名（留空自动查主表主键）"
+                value={keyFieldInput}
+                onChange={(e) => setKeyFieldInput(e.target.value.toUpperCase())}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
                 }}
               />
             )}
@@ -231,8 +363,9 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
             <input
               type="text"
               className="abap-diff-search"
-              style={{ width: 145, paddingLeft: 9, fontFamily: 'var(--abap-mono)' }}
-              placeholder="目标值"
+              style={{ width: 112, paddingLeft: 8, fontFamily: 'var(--abap-mono)' }}
+              placeholder={activeKeyFieldDesc ? activeKeyField : '目标值'}
+              title={activeKeyFieldDesc ? `输入 ${activeKeyFieldDesc} (${activeKeyField})` : '输入要排查的目标值'}
               value={docValue}
               onChange={(e) => setDocValue(e.target.value.toUpperCase())}
               onKeyDown={(e) => {
@@ -241,29 +374,37 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
             />
           </div>
 
-          {editableParams.slice(0, 4).map((p) => (
-            <label key={p.name} className="abap-flow-trace-field" title={p.label || p.name}>
-              <span className="abap-flow-trace-fname">{p.name}</span>
-              {p.kind === 'CHECKBOX' ? (
-                <input
-                  type="checkbox"
-                  checked={inputs[p.name] === 'X'}
-                  onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.checked ? 'X' : '' })}
-                />
-              ) : (
-                <input
-                  type="text"
-                  className="abap-diff-search"
-                  style={{ width: 76, height: 25, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
-                  value={inputs[p.name] ?? ''}
-                  onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.value.toUpperCase() })}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
-                  }}
-                />
-              )}
-            </label>
-          ))}
+          {editableParams.slice(0, 4).map((p) => {
+            const zhLabel = resolveParamLabel(p);
+            return (
+              <label
+                key={p.name}
+                className="abap-flow-trace-field"
+                title={zhLabel ? `${p.name} · ${zhLabel}` : p.fieldRef || p.name}
+              >
+                <span className="abap-flow-trace-fname">{zhLabel || p.name}</span>
+                {p.kind === 'CHECKBOX' ? (
+                  <input
+                    type="checkbox"
+                    checked={inputs[p.name] === 'X'}
+                    onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.checked ? 'X' : '' })}
+                  />
+                ) : (
+                  <input
+                    type="text"
+                    className="abap-diff-search"
+                    style={{ width: 72, height: 25, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
+                    placeholder={zhLabel ? p.name : ''}
+                    value={inputs[p.name] ?? ''}
+                    onChange={(e) => onChangeInputs({ ...inputs, [p.name]: e.target.value.toUpperCase() })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && docValue.trim()) void runDiagnosis();
+                    }}
+                  />
+                )}
+              </label>
+            );
+          })}
 
           <button
             type="button"
@@ -425,11 +566,18 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
                       {/* Live Sample Row Strip */}
                       {st.sampleRow && Object.keys(st.sampleRow).length > 0 && (
                         <div className="abap-funnel-sample">
-                          {Object.entries(st.sampleRow).map(([k, v]) => (
-                            <span key={k} className="abap-detective-chip-mono">
-                              {k}={String(v ?? '') || "''"}
-                            </span>
-                          ))}
+                          {Object.entries(st.sampleRow).map(([k, v]) => {
+                            const fDesc = resolveFieldDesc(k);
+                            return (
+                              <span
+                                key={k}
+                                className="abap-detective-chip-mono"
+                                title={fDesc ? `${k} · ${fDesc}` : k}
+                              >
+                                {k}={String(v ?? '') || "''"}
+                              </span>
+                            );
+                          })}
                         </div>
                       )}
                     </div>

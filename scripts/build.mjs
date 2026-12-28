@@ -8,7 +8,7 @@ const libDir = path.join(root, 'lib');
 
 await fs.mkdir(libDir, { recursive: true });
 
-// 1. Build Host plugin (ESM for Node / Cordis)
+// 1. Build DSH Host plugin (ESM for Node / Cordis)
 await esbuild.build({
   entryPoints: [path.join(root, 'src/host/index.ts')],
   outfile: path.join(libDir, 'index.js'),
@@ -16,6 +16,7 @@ await esbuild.build({
   platform: 'node',
   format: 'esm',
   target: 'node22',
+  minify: true,
   sourcemap: true,
   external: [
     '@deepseek-ai/*',
@@ -26,7 +27,7 @@ await esbuild.build({
   },
 });
 
-// 2. Build Client plugin (wrapped for DSH window.__ModuleLoader__.load)
+// 2. Build DSH Client plugin (wrapped for DSH window.__ModuleLoader__.load)
 const clientResult = await esbuild.build({
   entryPoints: [path.join(root, 'src/client/index.tsx')],
   write: false,
@@ -36,6 +37,10 @@ const clientResult = await esbuild.build({
   target: 'es2022',
   jsx: 'automatic',
   jsxImportSource: 'react',
+  minify: true,
+  define: {
+    'process.env.NODE_ENV': '"production"',
+  },
   external: [
     'react',
     'react/jsx-runtime',
@@ -61,4 +66,35 @@ const wrappedClient = [
 ].join('\n');
 
 await fs.writeFile(path.join(libDir, 'client.js'), wrappedClient, 'utf8');
-console.log('[build] Built lib/index.js and lib/client.js');
+
+// 3. Build All-Platform Standalone CLI + Local Web Server + Universal MCP Proxy (zero DSH deps)
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/standalone/cli.ts')],
+  outfile: path.join(libDir, 'standalone-cli.js'),
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node20',
+  minify: true,
+  external: [
+    'node:*',
+  ],
+});
+
+// 4. Build All-Platform Standalone & Qoder/VS Code Webview Client Bundle (includes React)
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/client/standalone-entry.tsx')],
+  outfile: path.join(libDir, 'standalone-client.js'),
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'es2022',
+  jsx: 'automatic',
+  jsxImportSource: 'react',
+  minify: true,
+  define: {
+    'process.env.NODE_ENV': '"production"',
+  },
+});
+
+console.log('[build] Built lib/index.js, lib/client.js, lib/standalone-cli.js, and lib/standalone-client.js');

@@ -4,6 +4,7 @@ import path from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import type { AbapDiffSettings } from '../shared/types.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
+import { listDshLlmModels, runDshAbapAiExplain } from './dsh-llm-bridge.ts';
 import {
   deleteMcpConnection,
   listMcpConnections,
@@ -17,6 +18,7 @@ import {
   compareSapTableData,
   describeSapFunction,
   diagnoseSapMissingDoc,
+  enrichSapAbapFlowMetadata,
   executeSapFunction,
   getSapBapiTeStructure,
   getSapDiagContextOptions,
@@ -35,6 +37,7 @@ import {
   readSapSpool,
   searchSapTablesByFieldText,
   traceSapAbapFlow,
+  traceSapFieldValue,
   verifySapBapi,
 } from './sap-business.ts';
 import {
@@ -253,6 +256,10 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           verifySapBapi: (input) => verifySapBapi(ctx, store, input),
           traceSapAbapFlow: (input) => traceSapAbapFlow(ctx, input),
           diagnoseSapMissingDoc: (input) => diagnoseSapMissingDoc(ctx, input),
+          traceSapFieldValue: (input) => traceSapFieldValue(ctx, input),
+          enrichSapAbapFlowMetadata: (input) => enrichSapAbapFlowMetadata(ctx, input),
+          listDshLlmModels: () => listDshLlmModels(ctx, mcpOpts),
+          runDshAbapAiExplain: (req) => runDshAbapAiExplain(ctx, req, mcpOpts),
           getSapDocumentPanorama: (query) => getSapDocumentPanorama(ctx, query),
           querySapTableData: (query) => querySapTableData(ctx, query),
           compareSapTableData: (query) => compareSapTableData(ctx, query),

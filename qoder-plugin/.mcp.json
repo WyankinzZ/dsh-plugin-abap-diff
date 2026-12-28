@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "sap-lens": {
+      "command": "node",
+      "args": [
+        "${QODER_PLUGIN_ROOT}/bin/standalone-cli.js",
+        "proxy",
+        "--all",
+        "--with-lens-tools",
+        "--client",
+        "qoder"
+      ]
+    }
+  }
+}

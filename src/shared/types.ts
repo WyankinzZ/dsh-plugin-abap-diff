@@ -736,6 +736,45 @@ export interface McpConnectionTestResult {
   message: string;
 }
 
+export type SapLensRuntimeMode = 'dsh' | 'standalone' | 'vscode';
+
+export interface AgentMcpSnippet {
+  agentId: 'qoder' | 'cursor' | 'claude' | 'vscode' | 'antigravity' | 'windsurf';
+  agentLabel: string;
+  configPathHint: string;
+  singleServerJson: string;
+  hubJson: string;
+}
+
+export interface SapLensPlatformInfo {
+  runtimeMode: SapLensRuntimeMode;
+  version: string;
+  hotReloadSupported: boolean;
+  daemonUrl?: string;
+  dataDir?: string;
+  configPath?: string;
+  detectedSources?: Array<{ source: string; path: string; count: number }>;
+  agentSnippets?: AgentMcpSnippet[];
+}
+
+export interface McpConnectionsImportResult {
+  imported: number;
+  skipped: number;
+  sources: string[];
+  list: McpConnectionsListResult;
+}
+
+export interface ProxyToolDefinition {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface ProxyToolCallResult {
+  content: Array<{ type: string; text: string }>;
+  isError?: boolean;
+}
+
 export type SavedBizFilterOp =
   | 'eq'
   | 'ne'
@@ -1232,4 +1271,159 @@ export interface AbapMissingDocDiagnosisResult {
   queriesExecuted: number;
   durationMs: number;
   diagnosedAt: string;
+}
+
+export interface SapFlowTcodeRef {
+  tcode: string;
+  text?: string;
+}
+
+export interface SapFlowEnrichResult {
+  serverName: string;
+  programTitle?: string;
+  tcodes?: SapFlowTcodeRef[];
+  tableLabels: Record<string, string>;
+  fmLabels?: Record<string, string>;
+  messageTexts?: Record<string, string>;
+  textSymbols: Record<string, string>;
+}
+
+export interface DshLlmModelOption {
+  provider: string;
+  model: string;
+  label: string;
+  isFast?: boolean;
+}
+
+export interface DshLlmModelsResponse {
+  available: boolean;
+  models: DshLlmModelOption[];
+  recommended?: { provider: string; model: string };
+}
+
+export type AbapAiExplainScope = 'overview' | 'unit' | 'node';
+
+export interface AbapAiExplainRequest {
+  scope: AbapAiExplainScope;
+  objectName: string;
+  objectType?: string;
+  targetId?: string;
+  targetName?: string;
+  codeSlice: string;
+  glossary?: {
+    programTitle?: string;
+    tcodes?: string[];
+    tables?: Record<string, string>;
+    functions?: Record<string, string>;
+    messages?: Record<string, string>;
+    textSymbols?: Record<string, string>;
+  };
+  provider?: string;
+  model?: string;
+}
+
+export interface AbapAiExplainResult {
+  scope: AbapAiExplainScope;
+  targetId?: string;
+  targetName?: string;
+  purpose: string;
+  steps: string[];
+  /** Optional short Chinese annotations keyed by unit name or line ref (e.g. "FRM_GET_DATA" or "L105") */
+  notes?: Record<string, string>;
+  gotcha?: string;
+  provider: string;
+  model: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+    estimatedPromptTokens: number;
+  };
+  durationMs: number;
+  generatedAt: string;
+}
+
+export interface AbapTraceableFieldCandidate {
+  field: string;
+  label?: string;
+  kind: 'field' | 'var';
+  mutationCount: number;
+  readCount: number;
+  hasArithmetic?: boolean;
+  hasClear?: boolean;
+  hasConditional?: boolean;
+  sampleExpr?: string;
+}
+
+export interface AbapFieldValueOperand {
+  expr: string;
+  fieldKey: string;
+  value: string;
+}
+
+export type AbapFieldValueEventKind =
+  | 'db_read'
+  | 'loop_bind'
+  | 'table_lookup'
+  | 'compute'
+  | 'assign'
+  | 'clear'
+  | 'output'
+  | 'branch_skip';
+
+export interface AbapFieldValueEvent {
+  id: string;
+  seq: number;
+  kind: AbapFieldValueEventKind;
+  title: string;
+  targetExpr: string;
+  line: number;
+  endLine: number;
+  unitName?: string;
+  tableName?: string;
+  beforeValue?: string;
+  afterValue?: string;
+  changed: boolean;
+  formulaDisplay?: string;
+  conditionTrail?: string[];
+  summary: string;
+  codeSnippet: string;
+  operands?: AbapFieldValueOperand[];
+  skipped?: boolean;
+  rowContext?: Record<string, string>;
+}
+
+export type AbapFieldValueTraceVerdict =
+  | 'mutated'
+  | 'calculated'
+  | 'cleared'
+  | 'db_untouched'
+  | 'doc_not_found'
+  | 'field_not_hit';
+
+export interface AbapFieldValueTraceResult {
+  objectName: string;
+  serverName?: string;
+  isDemo?: boolean;
+  baseTable: string;
+  keyField: string;
+  docValue: string;
+  paddedDocValue: string;
+  targetField: string;
+  targetFieldLabel?: string;
+  verdict: AbapFieldValueTraceVerdict;
+  initialValue?: string;
+  finalValue?: string;
+  changedCount: number;
+  lastMutatedLine?: number;
+  lastMutatedEventId?: string;
+  headline: string;
+  explanation: string;
+  events: AbapFieldValueEvent[];
+  skippedEvents: AbapFieldValueEvent[];
+  relatedOperands: AbapFieldValueOperand[];
+  baseRow?: Record<string, unknown>;
+  queriesExecuted: number;
+  durationMs: number;
+  tracedAt: string;
 }

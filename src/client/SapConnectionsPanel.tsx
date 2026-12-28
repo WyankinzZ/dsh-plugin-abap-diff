@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
+  AgentMcpSnippet,
   McpConnectionsListResult,
   McpConnectionTestResult,
   McpServerConfigEntry,
   McpServerUpsertInput,
   SapEnvTag,
+  SapLensPlatformInfo,
   SapSystemInfoSnapshot,
   ServerProfile,
   ServerWritePolicy,
@@ -81,6 +83,12 @@ export function SapConnectionsPanel({
   const [testResults, setTestResults] = useState<Record<string, McpConnectionTestResult & { testing?: boolean }>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [platformInfo, setPlatformInfo] = useState<SapLensPlatformInfo | null>(null);
+  const [importingLocal, setImportingLocal] = useState(false);
+  const [agentModalOpen, setAgentModalOpen] = useState(false);
+  const [activeAgentId, setActiveAgentId] = useState<AgentMcpSnippet['agentId']>('qoder');
+  const [agentSnippetMode, setAgentSnippetMode] = useState<'single' | 'hub'>('single');
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   // Add/Edit Modal state
   const [editorOpen, setEditorOpen] = useState(false);
@@ -109,9 +117,19 @@ export function SapConnectionsPanel({
     }
   }, []);
 
+  const loadPlatformInfo = useCallback(async () => {
+    try {
+      const info = await abapDiffApi.getPlatformInfo();
+      setPlatformInfo(info);
+    } catch {
+      // ignore on older DSH host builds
+    }
+  }, []);
+
   useEffect(() => {
     void loadConnections();
-  }, [loadConnections]);
+    void loadPlatformInfo();
+  }, [loadConnections, loadPlatformInfo]);
 
   const selectedServerEntry = useMemo(
     () => connList?.servers.find((s) => s.id === selectedId) ?? connList?.servers[0] ?? null,
@@ -234,9 +252,15 @@ export function SapConnectionsPanel({
             : {}),
       });
       await refreshTrackerState();
+      void loadPlatformInfo();
       setEditorOpen(false);
-      setRestartNeeded(true);
-      setNotice(`已保存 ${srvKey}`);
+      if (platformInfo?.hotReloadSupported) {
+        setRestartNeeded(false);
+        setNotice(`已保存 ${srvKey} 并即时生效`);
+      } else {
+        setRestartNeeded(true);
+        setNotice(`已保存 ${srvKey}`);
+      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -296,8 +320,14 @@ export function SapConnectionsPanel({
     try {
       const updated = await abapDiffApi.toggleMcpConnection(srv.id, !srv.disabled);
       setConnList(updated);
-      setRestartNeeded(true);
-      setNotice(`已${srv.disabled ? '启用' : '停用'} ${srv.serverName}`);
+      void loadPlatformInfo();
+      if (platformInfo?.hotReloadSupported) {
+        setRestartNeeded(false);
+        setNotice(`已${srv.disabled ? '启用' : '停用'} ${srv.serverName} 并即时生效`);
+      } else {
+        setRestartNeeded(true);
+        setNotice(`已${srv.disabled ? '启用' : '停用'} ${srv.serverName}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -315,9 +345,15 @@ export function SapConnectionsPanel({
       const updated = await abapDiffApi.deleteMcpConnection(srv.id);
       setConnList(updated);
       setConfirmDeleteId(null);
-      setRestartNeeded(true);
+      void loadPlatformInfo();
+      if (platformInfo?.hotReloadSupported) {
+        setRestartNeeded(false);
+        setNotice(`已删除 ${srv.serverName}`);
+      } else {
+        setRestartNeeded(true);
+        setNotice(`已删除 ${srv.serverName}`);
+      }
       setSelectedId(updated.servers[0]?.id ?? null);
-      setNotice(`已删除 ${srv.serverName}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -381,6 +417,54 @@ export function SapConnectionsPanel({
     await refreshTrackerState();
   };
 
+  const handleImportLocal = async () => {
+    setImportingLocal(true);
+    setError(null);
+    try {
+      const res = await abapDiffApi.importDetectedMcpConnections();
+      setConnList(res.list);
+      if (res.list.servers.length > 0 && !selectedId) {
+        setSelectedId(res.list.servers[0].id);
+      }
+      await refreshTrackerState();
+      await loadPlatformInfo();
+      setNotice(
+        res.imported > 0
+          ? `已导入 ${res.imported} 个连接（来源：${res.sources.join(' / ')}）`
+          : res.sources.length > 0
+            ? `未发现新增连接（已跳过 ${res.skipped} 个同名项）`
+            : '未在本机检测到其他 Agent 的 SAP MCP 配置',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingLocal(false);
+    }
+  };
+
+  const activeAgentSnippet = useMemo(
+    () =>
+      platformInfo?.agentSnippets?.find((s) => s.agentId === activeAgentId) ??
+      platformInfo?.agentSnippets?.[0] ??
+      null,
+    [platformInfo, activeAgentId],
+  );
+
+  const handleCopyAgentJson = async () => {
+    if (!activeAgentSnippet) return;
+    const text =
+      agentSnippetMode === 'hub'
+        ? activeAgentSnippet.hubJson
+        : activeAgentSnippet.singleServerJson;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedSnippet(true);
+      setTimeout(() => setCopiedSnippet(false), 1800);
+    } catch {
+      // ignore clipboard denial
+    }
+  };
+
   const activeSrv = selectedServerEntry;
   const activeProf = activeSrv ? serverProfiles[activeSrv.serverName] ?? {} : {};
   const activeInfo = activeSrv ? serverInfos[activeSrv.serverName] : undefined;
@@ -406,6 +490,28 @@ export function SapConnectionsPanel({
           <button type="button" className="abap-diff-btn sm primary" onClick={() => openNewEditor('dev')}>
             + 新建连接
           </button>
+          {platformInfo && platformInfo.runtimeMode !== 'dsh' && (
+            <>
+              <button
+                type="button"
+                className="abap-diff-btn sm"
+                disabled={importingLocal}
+                onClick={() => void handleImportLocal()}
+              >
+                {importingLocal ? '导入中…' : '导入本机配置'}
+              </button>
+              <button
+                type="button"
+                className="abap-diff-btn sm"
+                onClick={() => {
+                  setCopiedSnippet(false);
+                  setAgentModalOpen(true);
+                }}
+              >
+                接入 Agent
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="abap-diff-btn sm"
@@ -967,6 +1073,81 @@ export function SapConnectionsPanel({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Agent MCP Proxy Snippet Modal (Qoder / Cursor / Claude / VS Code / Antigravity / Windsurf) */}
+      {agentModalOpen && platformInfo?.agentSnippets && (
+        <div
+          className="abap-conn-modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAgentModalOpen(false);
+          }}
+        >
+          <div className="abap-conn-modal" style={{ maxWidth: 680 }}>
+            <div className="abap-conn-modal-header">
+              <strong>接入外部 AI Agent（MCP 代理）</strong>
+              <button type="button" className="abap-diff-btn sm ghost" onClick={() => setAgentModalOpen(false)}>
+                ×
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <div className="abap-diff-seg">
+                {platformInfo.agentSnippets.map((item) => (
+                  <button
+                    key={item.agentId}
+                    type="button"
+                    className={activeAgentId === item.agentId ? 'active' : ''}
+                    onClick={() => {
+                      setActiveAgentId(item.agentId);
+                      setCopiedSnippet(false);
+                    }}
+                  >
+                    {item.agentLabel}
+                  </button>
+                ))}
+              </div>
+              <div className="abap-diff-seg">
+                <button
+                  type="button"
+                  className={agentSnippetMode === 'single' ? 'active' : ''}
+                  onClick={() => {
+                    setAgentSnippetMode('single');
+                    setCopiedSnippet(false);
+                  }}
+                >
+                  透明代理
+                </button>
+                <button
+                  type="button"
+                  className={agentSnippetMode === 'hub' ? 'active' : ''}
+                  onClick={() => {
+                    setAgentSnippetMode('hub');
+                    setCopiedSnippet(false);
+                  }}
+                >
+                  聚合 + 诊断工具
+                </button>
+              </div>
+            </div>
+
+            {activeAgentSnippet && (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--abap-text-2)' }}>
+                  <span>{activeAgentSnippet.configPathHint}</span>
+                  <button type="button" className="abap-diff-btn sm primary" onClick={() => void handleCopyAgentJson()}>
+                    {copiedSnippet ? '已复制' : '复制 JSON'}
+                  </button>
+                </div>
+                <pre className="abap-agent-code">
+                  {agentSnippetMode === 'hub'
+                    ? activeAgentSnippet.hubJson
+                    : activeAgentSnippet.singleServerJson}
+                </pre>
+              </>
+            )}
           </div>
         </div>
       )}

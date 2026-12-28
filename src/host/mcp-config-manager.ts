@@ -205,7 +205,7 @@ function extractEntryFromLines(lines: string[], itemIndent: number): { isMcpClie
   return { isMcpClient, entry };
 }
 
-function parseCordisPatchMcpBlocks(content: string): {
+export function parseCordisPatchMcpBlocks(content: string): {
   lines: string[];
   blocks: ParsedBlock[];
   insertLineIndex: number;

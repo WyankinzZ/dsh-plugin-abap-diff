@@ -126,6 +126,71 @@ export function extractFlowTraceParams(
   const allSources = [...extraSources, sourceText].filter(Boolean);
   const byName = new Map<string, AbapFlowTraceParamSpec>();
 
+  // Build local variable -> DDIC type map (e.g. DATA: gs_log TYPE zsdti005_log, gv_vbeln TYPE vbak-vbeln)
+  // so SELECT-OPTIONS s_vbeln FOR gs_log-vbeln resolves to ZSDTI005_LOG-VBELN for live DDIC text lookup.
+  const localTypeMap = new Map<string, string>();
+  for (const src of allSources) {
+    const lines = src.split(/\r?\n/);
+    let inDataChain = false;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || rawLine.startsWith('*') || trimmed.startsWith('"')) continue;
+      const { code } = stripInlineAbapComment(rawLine);
+      const clean = code.trim();
+      if (!clean) continue;
+
+      let work = clean;
+      let processLine = false;
+      if (/^(?:DATA|STATICS)\s*:/i.test(work)) {
+        inDataChain = true;
+        work = work.replace(/^(?:DATA|STATICS)\s*:\s*/i, '');
+        processLine = true;
+      } else if (/^(?:DATA|STATICS)\s+/i.test(work)) {
+        inDataChain = false;
+        work = work.replace(/^(?:DATA|STATICS)\s+/i, '');
+        processLine = true;
+      } else if (inDataChain) {
+        processLine = true;
+      }
+
+      if (processLine) {
+        const endsChain = work.endsWith('.');
+        const clauses = work.replace(/[.,]\s*$/, '').split(',');
+        for (const cl of clauses) {
+          const mDecl =
+            /^([A-Za-z_][A-Za-z0-9_]{1,29})\s+(?:TYPE|LIKE)\s+(?:(?:STANDARD|SORTED|HASHED)\s+)?(?:(?:TABLE|LINE)\s+OF\s+)?([A-Za-z0-9_\/]+(?:-[A-Za-z0-9_\/]+)?)\b/i.exec(
+              cl.trim(),
+            );
+          if (mDecl) {
+            const varName = mDecl[1].toUpperCase();
+            const typeTarget = mDecl[2].toUpperCase();
+            if (!localTypeMap.has(varName) && !/^(C|N|I|P|F|D|T|STRING|XSTRING|CHAR\d*|NUMC\d*|INT\d*)$/i.test(typeTarget)) {
+              localTypeMap.set(varName, typeTarget);
+            }
+          }
+        }
+        if (endsChain) inDataChain = false;
+      }
+    }
+  }
+
+  const resolveFieldRef = (rawRef?: string): string | undefined => {
+    if (!rawRef) return undefined;
+    const up = rawRef.toUpperCase();
+    const dashIdx = up.indexOf('-');
+    if (dashIdx > 0) {
+      const prefix = up.slice(0, dashIdx);
+      const col = up.slice(dashIdx + 1);
+      const mapped = localTypeMap.get(prefix);
+      if (mapped && !mapped.includes('-')) {
+        return `${mapped}-${col}`;
+      }
+      return up;
+    }
+    const mapped = localTypeMap.get(up);
+    return mapped || up;
+  };
+
   for (const src of allSources) {
     const lines = src.split(/\r?\n/);
     let chainMode: 'PARAM' | 'SELOPT' | null = null;
@@ -144,7 +209,10 @@ export function extractFlowTraceParams(
         chainMode = null;
         work = work.replace(/^PARAMETERS?\s+/i, '');
         const spec = parseSingleParamClause(work, 'PARAM', comment);
-        if (spec && !byName.has(spec.name)) byName.set(spec.name, spec);
+        if (spec && !byName.has(spec.name)) {
+          const resolved = resolveFieldRef(spec.fieldRef);
+          byName.set(spec.name, resolved ? { ...spec, fieldRef: resolved } : spec);
+        }
         continue;
       } else if (/^SELECT-OPTIONS?\s*:/i.test(work)) {
         chainMode = 'SELOPT';
@@ -153,7 +221,10 @@ export function extractFlowTraceParams(
         chainMode = null;
         work = work.replace(/^SELECT-OPTIONS?\s+/i, '');
         const spec = parseSingleParamClause(work, 'SELOPT', comment);
-        if (spec && !byName.has(spec.name)) byName.set(spec.name, spec);
+        if (spec && !byName.has(spec.name)) {
+          const resolved = resolveFieldRef(spec.fieldRef);
+          byName.set(spec.name, resolved ? { ...spec, fieldRef: resolved } : spec);
+        }
         continue;
       }
 
@@ -162,7 +233,10 @@ export function extractFlowTraceParams(
         const parts = work.replace(/[.,]\s*$/, '').split(',');
         for (const p of parts) {
           const spec = parseSingleParamClause(p.trim(), chainMode, comment);
-          if (spec && !byName.has(spec.name)) byName.set(spec.name, spec);
+          if (spec && !byName.has(spec.name)) {
+            const resolved = resolveFieldRef(spec.fieldRef);
+            byName.set(spec.name, resolved ? { ...spec, fieldRef: resolved } : spec);
+          }
         }
         if (endsChain) chainMode = null;
       }

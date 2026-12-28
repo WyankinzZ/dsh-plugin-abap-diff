@@ -63,8 +63,10 @@ import {
   buildAbapFlowAiSpecPrompt,
   computeAbapFlowLayout,
   computeAbapMacroLayout,
+  formatQueriesAsMarkdownTable,
   generateAbapFlowMermaid,
   generateAbapFlowSvg,
+  traceAbapFieldLineage,
 } from '../shared/abap-flow-analyzer.ts';
 import {
   classifyIncludeRole,
@@ -82,6 +84,16 @@ import {
   extractFlowTraceParams,
   traceAbapLogicFlow,
 } from '../shared/abap-flow-tracer.ts';
+import {
+  buildCompactProgramSkeleton,
+  minifyAbapForLlm,
+  parseCompactAiExplainJson,
+  synthesizeUnitBehaviorSummary,
+} from '../shared/abap-flow-ai-prompt.ts';
+import {
+  detectTraceableValueFields,
+  traceAbapFieldValue,
+} from '../shared/abap-field-value-tracer.ts';
 import {
   detectMissingDocTargets,
   diagnoseAbapMissingDoc,
@@ -117,6 +129,7 @@ import {
   compareSapTableData,
   describeSapFunction,
   diagnoseSapMissingDoc,
+  enrichSapAbapFlowMetadata,
   executeSapFunction,
   getSapBapiTeStructure,
   getSapDiagContextOptions,
@@ -135,8 +148,10 @@ import {
   readSapSpool,
   searchSapTablesByFieldText,
   traceSapAbapFlow,
+  traceSapFieldValue,
   verifySapBapi,
 } from './sap-business.ts';
+import { listDshLlmModels, parseDshConfigModels, runDshAbapAiExplain } from './dsh-llm-bridge.ts';
 import { SessionStore } from './session-store.ts';
 import { ShadowGitRepo } from './shadow-git.ts';
 
@@ -2584,6 +2599,797 @@ describe('v0.4.0 business workbench suite (B1-B6)', () => {
       assert.equal(out.json.verdict, 'eliminated');
       assert.match(String(out.json.headline), /DELETE WHERE/);
       assert.ok(out.json.stages.some((s: any) => s.kind === 'auth_hint'));
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B25: extracts per-table SELECT fields, WHERE clauses, business purpose, and downstream usages for in-place canvas cards', () => {
+    const bpMaintainCode = [
+      'FUNCTION zfn_bp_maintain.',
+      '  " 查到则修改，否则新增',
+      '  SELECT SINGLE partner FROM but0id',
+      '    WHERE type = @cns_zid001 AND idnumber = @ls_partner-idnumber',
+      '    INTO @DATA(lv_partner).',
+      '  IF sy-subrc = 0.',
+      '    gv_command = cns_m.',
+      '    PERFORM frm_get_base_data.',
+      '  ELSE.',
+      '    gv_command = cns_i.',
+      '  ENDIF.',
+      '',
+      '* 校验客户编码是否存在',
+      '  SELECT SINGLE kunnr, name1 FROM kna1',
+      '    WHERE kunnr = @ls_partner-kunnr',
+      '    INTO @DATA(ls_kna1).',
+      '  IF sy-subrc <> 0.',
+      '    ev_type = \'E\'.',
+      '    RETURN.',
+      '  ENDIF.',
+      '',
+      '  " 拉取业务伙伴通用数据供下发接口',
+      '  SELECT partner, bu_group FROM but000',
+      '    INTO TABLE @DATA(lt_bp)',
+      '    WHERE partner = @lv_partner.',
+      '  CALL FUNCTION \'ZFN_PARTNER_SEND\'',
+      '    TABLES',
+      '      et_bp = lt_bp.',
+      'ENDFUNCTION.',
+    ].join('\n');
+
+    const g = analyzeAbapLogicFlow(bpMaintainCode, {
+      objectName: 'ZFN_BP_MAINTAIN',
+      objectType: 'FUNC',
+    });
+
+    assert.equal(g.queries.length, 3);
+
+    const qBut0id = g.queries.find((q) => q.table === 'BUT0ID')!;
+    assert.ok(qBut0id);
+    assert.equal(qBut0id.tableLabel, '业务伙伴标识号');
+    assert.deepEqual(qBut0id.fields, ['PARTNER']);
+    assert.equal(qBut0id.intoTarget, 'LV_PARTNER');
+    assert.match(qBut0id.whereClause || '', /type = @cns_zid001/i);
+    assert.equal(qBut0id.purposeKind, 'existence_mode');
+    assert.equal(qBut0id.purposeLabel, '判重/定增改');
+    assert.ok(qBut0id.usages.some((u) => u.summary.includes('gv_command')));
+    assert.ok(qBut0id.usages.some((u) => u.summary.includes('frm_get_base_data')));
+
+    const qKna1 = g.queries.find((q) => q.table === 'KNA1')!;
+    assert.ok(qKna1);
+    assert.deepEqual(qKna1.fields, ['KUNNR', 'NAME1']);
+    assert.equal(qKna1.purposeKind, 'validation');
+    assert.equal(qKna1.purposeLabel, '校验拦截');
+
+    const qBut000 = g.queries.find((q) => q.table === 'BUT000')!;
+    assert.ok(qBut000);
+    assert.equal(qBut000.tableLabel, '业务伙伴通用数据');
+    assert.equal(qBut000.purposeKind, 'interface_payload');
+    assert.equal(qBut000.purposeLabel, '接口入参');
+
+    // Left-lane table_read card directly embeds purpose badge + fields subtitle + queryDetails
+    const macro = computeAbapMacroLayout(g);
+    const but0idCard = macro.nodes.find((n) => n.kind === 'table_read' && n.title === 'BUT0ID')!;
+    assert.ok(but0idCard);
+    assert.equal(but0idCard.badge, '判重/定增改');
+    assert.match(but0idCard.subtitle || '', /业务伙伴标识号.*PARTNER.*LV_PARTNER/);
+    assert.equal(but0idCard.queryDetails?.length, 1);
+
+    // Center unit_card aggregates all queries of ZFN_BP_MAINTAIN for inspector display
+    const unitCard = macro.nodes.find((n) => n.kind === 'unit_card' && n.title === 'ZFN_BP_MAINTAIN')!;
+    assert.ok(unitCard);
+    assert.equal(unitCard.queryDetails?.length, 3);
+
+    const md = formatQueriesAsMarkdownTable('ZFN_BP_MAINTAIN', g.queries);
+    assert.match(md, /BUT0ID/);
+    assert.match(md, /判重\/定增改/);
+    assert.match(md, /校验拦截/);
+  });
+
+  it('B26: detects soft interface errors, outbound FM params, constants/hardcodes, deep risks, external PERFORMs, implicit read FMs, and field lineage', () => {
+    const complexFm = [
+      'FUNCTION zfn_bp_maintain.',
+      '*"----------------------------------------------------------------------',
+      '*"  IMPORTING',
+      '*"     VALUE(IS_PARTNER) TYPE  ZSTR_BP_IN',
+      '*"  EXPORTING',
+      '*"     VALUE(EV_TYPE) TYPE  BAPI_MTYPE',
+      '*"     VALUE(EV_MSG) TYPE  BAPI_MSG',
+      '*"----------------------------------------------------------------------',
+      '  CONSTANTS: cns_zid001 TYPE bu_id_type VALUE \'ZID001\',',
+      '             cns_m      TYPE char1      VALUE \'M\'.',
+      '  " 查到则修改，否则新增',
+      '  SELECT SINGLE partner FROM but0id',
+      '    WHERE type = @cns_zid001 AND idnumber = @is_partner-idnumber',
+      '    INTO @DATA(lv_partner).',
+      '  IF sy-subrc = 0.',
+      '    gv_command = cns_m.',
+      '    PERFORM frm_get_base_data.',
+      '  ENDIF.',
+      '',
+      '  " 未排序直接二分查找（高危隐患）',
+      '  READ TABLE gt_idnumber WITH KEY partner = lv_partner BINARY SEARCH INTO DATA(ls_idnumber).',
+      '  IF sy-subrc = 0 AND ls_idnumber-idnumber <> is_partner-idnumber.',
+      '    ev_msg = TEXT-m02.',
+      '    ev_type = \'E\'.',
+      '    RETURN.',
+      '  ENDIF.',
+      '',
+      '  " 未判空 FAE + 大表 SELECT * + 硬编码公司代码',
+      '  SELECT * FROM ekpo INTO TABLE @DATA(lt_ekpo)',
+      '    FOR ALL ENTRIES IN @gt_po',
+      '    WHERE ebeln = @gt_po-ebeln AND bukrs = \'CN01\'.',
+      '',
+      '  " 封装长文本读取',
+      '  CALL FUNCTION \'READ_TEXT\'',
+      '    EXPORTING',
+      '      id = \'LTXT\'',
+      '      name = lv_partner',
+      '    TABLES',
+      '      lines = lt_lines.',
+      '',
+      '  " 跨系统 RFC 下发 OA',
+      '  CALL FUNCTION \'ZFN_COMM_SEND_OA\' DESTINATION \'RFC_OA\'',
+      '    EXPORTING',
+      '      iv_partner = lv_partner',
+      '    IMPORTING',
+      '      ev_type = ev_type',
+      '      ev_msg  = ev_msg',
+      '    TABLES',
+      '      it_ekpo = lt_ekpo.',
+      '  IF ev_type = \'E\'.',
+      '    CALL FUNCTION \'BAPI_TRANSACTION_ROLLBACK\'.',
+      '  ENDIF.',
+      '',
+      '  CALL FUNCTION \'BAPI_PO_CHANGE\'',
+      '    EXPORTING',
+      '      purchaseorder = lv_ebeln.',
+      '  CALL FUNCTION \'BAPI_TRANSACTION_COMMIT\'.',
+      'ENDFUNCTION.',
+    ].join('\n');
+
+    const g = analyzeAbapLogicFlow(complexFm, {
+      objectName: 'ZFN_BP_MAINTAIN',
+      objectType: 'FUNC',
+    });
+
+    // 1. Interface signature extracted & surfaced on left lane
+    assert.ok(g.interfaceSignature.some((p) => p.name === 'IS_PARTNER' && p.direction === 'IMPORTING'));
+    assert.ok(g.interfaceSignature.some((p) => p.name === 'EV_TYPE' && p.direction === 'EXPORTING'));
+    assert.ok(g.nodes.some((n) => n.lane === 'left' && n.kind === 'input' && n.badge === '接口契约'));
+
+    // 2. Constants inline-annotated in WHERE + hardcodes extracted
+    assert.equal(g.constants.CNS_ZID001?.value, 'ZID001');
+    const qBut0id = g.queries.find((q) => q.table === 'BUT0ID')!;
+    assert.match(qBut0id.whereClause || '', /'ZID001'/);
+    assert.ok(g.hardcodes.some((h) => h.field === 'BUKRS' && h.literal === '\'CN01\'' && h.isOrgCritical));
+
+    // 3. Soft error exit (ev_type = 'E' + TEXT-m02 + RETURN) detected!
+    assert.ok(g.stats.throws >= 1);
+    const softErr = g.errors.find((e) => e.kind === 'SOFT_RETURN')!;
+    assert.ok(softErr);
+    assert.equal(softErr.textSymbolId, 'M02');
+    assert.equal(softErr.exitsImmediately, true);
+    assert.match(softErr.triggerCondition || '', /ls_idnumber-idnumber/i);
+    assert.ok(g.textSymbols.includes('M02'));
+
+    // 4. Outbound RFC call parsed with destination, exporting/importing/tables & error check
+    const oaCall = g.calls.find((c) => c.targetName === 'ZFN_COMM_SEND_OA')!;
+    assert.ok(oaCall);
+    assert.equal(oaCall.execMode, 'RFC_DEST');
+    assert.equal(oaCall.destination, 'RFC_OA');
+    assert.ok(oaCall.exporting.some((b) => b.param === 'IV_PARTNER' && /lv_partner/i.test(b.value)));
+    assert.ok(oaCall.importing.some((b) => b.param === 'EV_TYPE'));
+    assert.ok(oaCall.tables.some((b) => b.param === 'IT_EKPO'));
+    assert.equal(oaCall.hasErrorCheck, true);
+
+    // 5. Implicit read FM READ_TEXT surfaces STXH on left lane
+    assert.ok(g.nodes.some((n) => n.kind === 'table_read' && n.title === 'STXH'));
+
+    // 6. External unexpanded PERFORM detected
+    assert.ok(g.externalPerforms.some((ep) => ep.formName === 'FRM_GET_BASE_DATA'));
+
+    // 7. Deep production risks detected (BINARY SEARCH, FAE, SELECT * large table, BAPI no check, hardcoded org)
+    assert.ok(g.risks.some((r) => r.title.includes('BINARY SEARCH')));
+    assert.ok(g.risks.some((r) => r.title.includes('FOR ALL ENTRIES 未判空')));
+    assert.ok(g.risks.some((r) => r.title.includes('大表全字段查询')));
+    assert.ok(g.risks.some((r) => r.title.includes('BAPI 未检返回')));
+    assert.ok(g.risks.some((r) => r.title.includes('硬编码组织')));
+
+    // 8. Single-field lineage traces LV_PARTNER from BUT0ID -> READ TABLE -> ZFN_COMM_SEND_OA
+    const lineage = traceAbapFieldLineage(complexFm, g, 'LV_PARTNER');
+    assert.ok(lineage.steps.some((s) => s.stage === 'source' && s.table === 'BUT0ID'));
+    assert.ok(lineage.steps.some((s) => s.stage === 'output' && s.callTarget === 'ZFN_COMM_SEND_OA'));
+    assert.ok(lineage.matchedNodeIds.length >= 2);
+  });
+
+  it('B27: enriches live DD02T Chinese table labels and SAPL<FUGR> TEXT-* symbols via /sap/biz/flow-enrich', async () => {
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-ds4-110__SAP', {
+      async execute(args: any) {
+        const action = String(args?.action || '');
+        const params = (args?.params || {}) as Record<string, unknown>;
+        const sql = String(params.sql_query || '').toUpperCase();
+        if (action === 'query' && sql.includes('FROM DD02T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { TABNAME: 'ZMM_VERIFY_RULE', DDLANGUAGE: 'E', DDTEXT: 'Verify Rule EN' },
+                    { TABNAME: 'ZMM_VERIFY_RULE', DDLANGUAGE: '1', DDTEXT: '采购核销规则配置表' },
+                    { TABNAME: 'ZCUSTOM_BP', DDLANGUAGE: 'E', DDTEXT: 'Custom BP Extension' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (action === 'i18n' && params.op === 'texts_get' && params.program_name === 'SAPLZFG_MDI004') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  language: 'ZH',
+                  entries: [{ id: 'I', key: 'M02', text: '同一业务伙伴标识号不允许重复维护' }],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-enrich-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        enrichSapAbapFlowMetadata: (q) => enrichSapAbapFlowMetadata(ctx as any, q),
+      });
+
+      const r = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/flow-enrich', {
+          serverName: 'abap-adt-ds4-110',
+          tables: ['ZMM_VERIFY_RULE', 'ZCUSTOM_BP'],
+          functionGroup: 'ZFG_MDI004',
+          textSymbols: ['M02'],
+        }),
+        r.res,
+      );
+      const out = r.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.tableLabels.ZMM_VERIFY_RULE, '采购核销规则配置表'); // Prefers Chinese over English
+      assert.equal(out.json.tableLabels.ZCUSTOM_BP, 'Custom BP Extension'); // Falls back to English cleanly
+      assert.equal(out.json.textSymbols.M02, '同一业务伙伴标识号不允许重复维护');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B28: resolves local struct/var fieldRefs, DD03T built-in Z-field texts, and DD04T rollname fallbacks', async () => {
+    const topSrc = [
+      'DATA: gs_log TYPE zsdti005_log,',
+      '      gv_vbeln TYPE vbak-vbeln.',
+    ].join('\n');
+    const selSrc = [
+      'SELECT-OPTIONS: s_zbtype FOR gs_log-zbtype,',
+      '                s_vbeln  FOR gv_vbeln,',
+      '                s_werks  FOR werks_d.',
+    ].join('\n');
+
+    const specs = extractFlowTraceParams(selSrc, [topSrc]);
+    const mapByName = new Map(specs.map((s) => [s.name, s]));
+    assert.equal(mapByName.get('S_ZBTYPE')?.fieldRef, 'ZSDTI005_LOG-ZBTYPE');
+    assert.equal(mapByName.get('S_VBELN')?.fieldRef, 'VBAK-VBELN');
+    assert.equal(mapByName.get('S_WERKS')?.fieldRef, 'WERKS_D');
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-ds4-110__SAP', {
+      async execute(args: any) {
+        const action = String(args?.action || '');
+        const params = (args?.params || {}) as Record<string, unknown>;
+        const sql = String(params.sql_query || '').toUpperCase();
+        if (action === 'i18n' && params.op === 'texts_get') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  language: 'ZH',
+                  entries: [
+                    { id: 'S', key: 'S_ZBTYPE', text: 'D       .' },
+                    { id: 'S', key: 'S_VBELN', text: '        销售凭证' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (action === 'query' && sql.includes('FROM DD02T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { DDLANGUAGE: 'E', DDTEXT: 'SD Interface Log' },
+                    { DDLANGUAGE: '1', DDTEXT: 'SD接口日志表' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (action === 'query' && sql.includes('FROM DD03L AS A LEFT JOIN DD04T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { FIELDNAME: 'ZBTYPE', KEYFLAG: 'X', ROLLNAME: '', DATATYPE: 'CHAR', LENG: 10, POSITION: 2, DDLANGUAGE: '', DDTEXT: '' },
+                    { FIELDNAME: 'VBELN', KEYFLAG: 'X', ROLLNAME: 'VBELN_VA', DATATYPE: 'CHAR', LENG: 10, POSITION: 3, DDLANGUAGE: 'E', DDTEXT: 'Sales Document' },
+                    { FIELDNAME: 'VBELN', KEYFLAG: 'X', ROLLNAME: 'VBELN_VA', DATATYPE: 'CHAR', LENG: 10, POSITION: 3, DDLANGUAGE: '1', DDTEXT: '销售凭证' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (action === 'query' && sql.includes('FROM DD03T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ FIELDNAME: 'ZBTYPE', DDLANGUAGE: '1', DDTEXT: '业务类型' }],
+                }),
+              },
+            ],
+          };
+        }
+        if (action === 'query' && sql.includes('FROM DD04T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { ROLLNAME: 'WERKS_D', DDLANGUAGE: 'E', SCRTEXT_M: 'Plant', DDTEXT: 'Plant' },
+                    { ROLLNAME: 'WERKS_D', DDLANGUAGE: '1', SCRTEXT_M: '工厂', DDTEXT: '工厂' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ Rows: [] }) }] };
+      },
+    });
+
+    const pool = await getSapProgramTexts(ctx as any, {
+      serverName: 'abap-adt-ds4-110',
+      programName: 'ZSDI005',
+      fieldRefs: ['ZSDTI005_LOG-ZBTYPE', 'WERKS_D'],
+    });
+    assert.equal(pool.selections.S_VBELN, '销售凭证');
+    assert.equal(pool.selections.S_ZBTYPE, undefined); // Dictionary ref marker filtered out
+    assert.equal(pool.ddicLabels?.['ZSDTI005_LOG-ZBTYPE'], '业务类型'); // Resolved from DD03T built-in text!
+    assert.equal(pool.ddicLabels?.WERKS_D, '工厂'); // Resolved from standalone DD04T rollname (Chinese-first)!
+
+    const schema = await getSapTableSchema(ctx as any, {
+      serverName: 'abap-adt-ds4-110',
+      tableName: 'ZSDTI005_LOG',
+    });
+    assert.equal(schema.description, 'SD接口日志表');
+    const zbtypeMeta = schema.fields.find((f) => f.fieldName === 'ZBTYPE');
+    const vbelnMeta = schema.fields.find((f) => f.fieldName === 'VBELN');
+    assert.equal(zbtypeMeta?.description, '业务类型');
+    assert.equal(vbelnMeta?.description, '销售凭证');
+  });
+
+  it('B29: replays live single-field values (EKBE aggregation, IF override, CLEAR, operand drill, and /sap/biz/field-value-trace)', async () => {
+    const calcSample = ABAP_FLOW_DEMO_SAMPLES.find((s) => s.id === 'zmm-open-po-calc')!;
+    assert.ok(calcSample, 'ZMM_OPEN_PO_CALC demo sample should exist');
+    const demoSql = createDemoFlowSqlExecutor();
+
+    // 1. Auto-detect traceable fields with inline Chinese comments
+    const cands = detectTraceableValueFields(calcSample.sourceText);
+    const openQtyCand = cands.find((c) => c.field === 'OPEN_QTY');
+    const openAmtCand = cands.find((c) => c.field === 'OPEN_AMT');
+    assert.ok(openQtyCand?.hasArithmetic);
+    assert.equal(openQtyCand?.label, '未清数量');
+    assert.ok(openAmtCand?.hasClear);
+    assert.equal(openAmtCand?.label, '未清金额');
+
+    // 2. PO 4500155753 item 00010/00020 -> OPEN_QTY calculated via EKBE LOOP sum
+    const rQty = await traceAbapFieldValue(calcSample.sourceText, {
+      docValue: '4500155753',
+      targetField: 'OPEN_QTY',
+      querySql: demoSql,
+      objectName: 'ZMM_OPEN_PO_CALC',
+      isDemo: true,
+    });
+    assert.equal(rQty.verdict, 'calculated');
+    assert.ok(rQty.events.some((e) => e.kind === 'compute' && e.formulaDisplay?.includes('100') && e.formulaDisplay?.includes('60') && e.afterValue === '40'));
+    assert.ok(rQty.relatedOperands.some((o) => o.fieldKey === 'LV_GR_QTY'));
+
+    // 2b. Recursive upstream drill-down into LV_GR_QTY shows 0 -> 35 -> 60 additions!
+    const rGr = await traceAbapFieldValue(calcSample.sourceText, {
+      docValue: '4500155753',
+      targetField: 'LV_GR_QTY',
+      querySql: demoSql,
+      objectName: 'ZMM_OPEN_PO_CALC',
+      isDemo: true,
+    });
+    assert.ok(rGr.events.some((e) => e.kind === 'compute' && e.afterValue === '35'));
+    assert.ok(rGr.events.some((e) => e.kind === 'compute' && e.afterValue === '60'));
+
+    // 3. PO 4500155754 -> ELIKZ = 'X' triggers conditional override OPEN_AMT = 0
+    const rAmtZero = await traceAbapFieldValue(calcSample.sourceText, {
+      docValue: '4500155754',
+      targetField: 'OPEN_AMT',
+      querySql: demoSql,
+      objectName: 'ZMM_OPEN_PO_CALC',
+      isDemo: true,
+    });
+    assert.equal(rAmtZero.verdict, 'mutated');
+    assert.equal(rAmtZero.finalValue, '0');
+    assert.ok(rAmtZero.events.some((e) => e.kind === 'compute' && e.afterValue === '900.00'));
+    assert.ok(rAmtZero.events.some((e) => e.kind === 'assign' && e.afterValue === '0' && (e.conditionTrail?.join(' ') || '').includes('ELIKZ')));
+
+    // 4. PO 4500155755 -> vendor missing AKONT triggers CLEAR OPEN_AMT & STATUS = 'E'
+    const rCleared = await traceAbapFieldValue(calcSample.sourceText, {
+      docValue: '4500155755',
+      targetField: 'OPEN_AMT',
+      querySql: demoSql,
+      objectName: 'ZMM_OPEN_PO_CALC',
+      isDemo: true,
+    });
+    assert.equal(rCleared.verdict, 'cleared');
+    assert.equal(rCleared.finalValue, '');
+    assert.ok(rCleared.events.some((e) => e.kind === 'clear'));
+
+    const rStatus = await traceAbapFieldValue(calcSample.sourceText, {
+      docValue: '4500155755',
+      targetField: 'STATUS',
+      querySql: demoSql,
+      objectName: 'ZMM_OPEN_PO_CALC',
+      isDemo: true,
+    });
+    assert.equal(rStatus.verdict, 'mutated');
+    assert.equal(rStatus.finalValue, 'E');
+
+    // 5. HTTP endpoint /sap/biz/field-value-trace with custom Z* primary key auto-detection
+    const zProg = [
+      'SELECT * FROM zsdti005_log INTO TABLE @DATA(lt_log) WHERE vbeln = @p_vbeln.',
+      'LOOP AT lt_log ASSIGNING FIELD-SYMBOL(<fs_log>).',
+      "  IF <fs_log>-ztype = 'E'.",
+      "    <fs_log>-zstatus = 'FAILED'.",
+      '  ENDIF.',
+      'ENDLOOP.',
+    ].join('\n');
+
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-ds4-110__SAP', {
+      async execute(args: any) {
+        const sql = String(args?.params?.sql_query || '').toUpperCase();
+        if (sql.includes('FROM DD03L') && sql.includes('ZSDTI005_LOG')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { FIELDNAME: 'MANDT', KEYFLAG: 'X', POSITION: 1 },
+                    { FIELDNAME: 'VBELN', KEYFLAG: 'X', POSITION: 2, DDTEXT: '销售凭证' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM ZSDTI005_LOG')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ VBELN: '0000100025', ZTYPE: 'E', ZSTATUS: 'INIT' }],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ Rows: [] }) }] };
+      },
+    });
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-fvt-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        traceSapFieldValue: (q) => traceSapFieldValue(ctx as any, q),
+      });
+
+      const r = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/field-value-trace', {
+          serverName: 'abap-adt-ds4-110',
+          objectName: 'ZSDI005',
+          sourceText: zProg,
+          docValue: '100025',
+          targetField: 'ZSTATUS',
+        }),
+        r.res,
+      );
+      const out = r.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.keyField, 'VBELN');
+      assert.equal(out.json.verdict, 'mutated');
+      assert.equal(out.json.initialValue, 'INIT');
+      assert.equal(out.json.finalValue, 'FAILED');
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('B30: enriches Layer-1 SAP metadata (TRDIRT, TSTC/TSTCT, TFTIT, T100, DD02T) and Layer-2 behavior summaries', async () => {
+    const { ctx, registeredTools } = createBizHarness();
+    registeredTools.set('mcp__abap-adt-ds4-110__SAP', {
+      async execute(args: any) {
+        const sql = String(args?.params?.sql_query || '').toUpperCase();
+        if (sql.includes('FROM DD02T')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ TABNAME: 'ZSDTI005_LOG', DDLANGUAGE: '1', DDTEXT: 'MES发货过账日志表' }],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM TFTIT')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [
+                    { FUNCNAME: 'ZFN_SD_SEND_MES', SPRAS: 'E', STEXT: 'Send MES EN' },
+                    { FUNCNAME: 'ZFN_SD_SEND_MES', SPRAS: '1', STEXT: '推送MES发货过账接口' },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM T100')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ ARBGB: 'ZSD', MSGNR: '012', SPRSL: '1', TEXT: '交货单 &1 尚未过账，禁止推送' }],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM TRDIRT')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ NAME: 'ZSDI005', SPRSL: '1', TEXT: 'MES发货过账监控平台' }],
+                }),
+              },
+            ],
+          };
+        }
+        if (sql.includes('FROM TSTC')) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  Rows: [{ TCODE: 'ZSD05', SPRSL: '1', TTEXT: 'MES发货过账监控' }],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ Rows: [] }) }] };
+      },
+    });
+
+    const enriched = await enrichSapAbapFlowMetadata(ctx as any, {
+      serverName: 'abap-adt-ds4-110',
+      programName: 'ZSDI005',
+      tables: ['ZSDTI005_LOG'],
+      functions: ['ZFN_SD_SEND_MES'],
+      messages: [{ msgClass: 'ZSD', msgNo: '012' }],
+    });
+    assert.equal(enriched.programTitle, 'MES发货过账监控平台');
+    assert.equal(enriched.tcodes?.[0]?.tcode, 'ZSD05');
+    assert.equal(enriched.tableLabels.ZSDTI005_LOG, 'MES发货过账日志表');
+    assert.equal(enriched.fmLabels?.ZFN_SD_SEND_MES, '推送MES发货过账接口');
+    assert.equal(enriched.messageTexts?.['ZSD:012'], '交货单 &1 尚未过账，禁止推送');
+
+    // Layer 2: uncommented FORM gets crisp Chinese behavior summary using live DD02T + TFTIT
+    const bareCode = [
+      'REPORT zsdi005.',
+      'START-OF-SELECTION.',
+      '  PERFORM frm_001.',
+      'FORM frm_001.',
+      '  SELECT * FROM zsdti005_log INTO TABLE @DATA(lt_log).',
+      "  CALL FUNCTION 'ZFN_SD_SEND_MES' TABLES it_log = lt_log.",
+      '  IF sy-subrc <> 0.',
+      '    MESSAGE e012(zsd) WITH lv_vbeln.',
+      '  ENDIF.',
+      'ENDFORM.',
+    ].join('\n');
+    const g = analyzeAbapLogicFlow(bareCode, { objectName: 'ZSDI005', objectType: 'PROG' });
+    const formUnit = g.units.find((u) => u.name === 'FRM_001')!;
+    assert.ok(formUnit);
+    const autoSub = synthesizeUnitBehaviorSummary(formUnit, g, enriched);
+    assert.ok(autoSub?.includes('MES发货过账日志表'));
+    assert.ok(autoSub?.includes('推送MES发货过账接口'));
+
+    // Token-saving minifier collapses ALV fieldcat boilerplate & banners
+    const bloated = [
+      '*&---------------------------------------------------------------------*',
+      '*& Author: TEST',
+      'gs_fcat-fieldname = \'VBELN\'.',
+      'APPEND gs_fcat TO gt_fcat.',
+      'gs_fcat-fieldname = \'MATNR\'.',
+      'APPEND gs_fcat TO gt_fcat.',
+      'SELECT * FROM zsdti005_log INTO TABLE @gt_log.',
+    ].join('\n');
+    const minified = minifyAbapForLlm(bloated, 2000);
+    assert.ok(!minified.includes('*&---'));
+    assert.ok(minified.includes('省略 ALV 字段目录'));
+    assert.ok(minified.includes('SELECT * FROM zsdti005_log'));
+
+    const skel = buildCompactProgramSkeleton(g, enriched);
+    assert.ok(skel.includes('MES发货过账监控平台'));
+    assert.ok(skel.includes('推送MES发货过账接口'));
+  });
+
+  it('B31: discovers DSH ctx.llm models (fast-first) and runs low-token /sap/biz/ai-explain', async () => {
+    let capturedCall: Record<string, unknown> | null = null;
+    const mockCtx = {
+      get(key: string) {
+        if (key !== 'llm') return undefined;
+        return {
+          async listProviders() {
+            return ['deepseek-official'];
+          },
+          async listModels(provider: string) {
+            if (provider === 'deepseek-official') {
+              return [
+                { id: 'deepseek-reasoner', displayName: 'DeepSeek R1' },
+                { id: 'deepseek-v4-flash', displayName: 'DeepSeek Flash' },
+              ];
+            }
+            return [];
+          },
+          async *stream(opts: Record<string, unknown>) {
+            capturedCall = opts;
+            yield { type: 'reasoning-delta', delta: 'internal thinking should be ignored' };
+            yield {
+              type: 'text-delta',
+              delta: '```json\n{"purpose":"拉取MES过账日志并推送外部MES接口","steps":["查ZSDTI005_LOG","调ZFN_SD_SEND_MES"],"notes":{"L5":"读取待推送日志"},"gotcha":"需检查返回状态"}\n```',
+            };
+            yield { type: 'usage', inputTokens: 210, outputTokens: 86, totalTokens: 296 };
+            yield { type: 'finish' };
+          },
+        };
+      },
+    };
+
+    const catalog = await listDshLlmModels(mockCtx);
+    assert.equal(catalog.available, true);
+    assert.equal(catalog.models.length, 2);
+    // Recommends cheapest/fastest flash model ahead of reasoner!
+    assert.equal(catalog.recommended?.model, 'deepseek-v4-flash');
+    assert.equal(catalog.models[0].isFast, true);
+
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'abap-ai-'));
+    try {
+      const git = new ShadowGitRepo(tmpRoot);
+      const store = new SessionStore(tmpRoot, git);
+      await store.init();
+      const handler = createAbapDiffHttpHandler(store, {
+        admitRequest: () => undefined,
+        listDshLlmModels: () => listDshLlmModels(mockCtx),
+        runDshAbapAiExplain: (req) => runDshAbapAiExplain(mockCtx, req),
+      });
+
+      const rMod = makeRes();
+      await handler(makeReq('GET', '/dsh-abap-diff/sap/biz/llm-models'), rMod.res);
+      assert.equal(rMod.read().status, 200);
+      assert.equal(rMod.read().json.recommended.model, 'deepseek-v4-flash');
+
+      const rExp = makeRes();
+      await handler(
+        makeReq('POST', '/dsh-abap-diff/sap/biz/ai-explain', {
+          scope: 'unit',
+          objectName: 'ZSDI005',
+          targetName: 'FRM_001',
+          codeSlice: "FORM frm_001.\nSELECT * FROM zsdti005_log INTO TABLE @gt_log.\nCALL FUNCTION 'ZFN_SD_SEND_MES'.\nENDFORM.",
+          glossary: { tables: { ZSDTI005_LOG: 'MES发货过账日志表' } },
+        }),
+        rExp.res,
+      );
+      const out = rExp.read();
+      assert.equal(out.status, 200);
+      assert.equal(out.json.model, 'deepseek-v4-flash');
+      assert.equal(out.json.purpose, '拉取MES过账日志并推送外部MES接口');
+      assert.equal(out.json.steps.length, 2);
+      assert.equal(out.json.notes.L5, '读取待推送日志');
+      assert.equal(out.json.usage.totalTokens, 296);
+      assert.ok((capturedCall as any)?.maxTokens <= 520);
+
+      // Graceful degradation when ctx.llm is unavailable
+      const emptyCat = await listDshLlmModels({});
+      assert.equal(emptyCat.available, false);
+      const plainFallback = parseCompactAiExplainJson('1. 校验采购订单\n2. 写入审批日志');
+      assert.equal(plainFallback.purpose, '校验采购订单');
+      assert.equal(plainFallback.steps[0], '写入审批日志');
+
+      // Fallback model discovery from documented DSH cordis.patch.yml (non-secret provider/model IDs only)
+      const samplePatch = [
+        '- id: agent-default-model',
+        "  name: '@deepseek-ai/dsh-agent-default-model'",
+        '  config:',
+        '    provider: deepseek-official',
+        '    model: deepseek-v4-flash',
+        '- id: llm-pi-ai',
+        "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+        '  config:',
+        '    providers:',
+        '      custom-gw:',
+        '        apiKeyEnv: SHOULD_NEVER_BE_READ',
+        '        models:',
+        '          - id: gpt-4o-mini',
+        '            name: GPT 4o Mini',
+      ].join('\n');
+      const cfgParsed = parseDshConfigModels(samplePatch);
+      assert.equal(cfgParsed.defaultRoute?.provider, 'deepseek-official');
+      assert.equal(cfgParsed.defaultRoute?.model, 'deepseek-v4-flash');
+      assert.ok(cfgParsed.models.some((m) => m.provider === 'custom-gw' && m.model === 'gpt-4o-mini' && m.isFast));
+
+      // Verify ctx.llm with empty listModels() still discovers models from cordis.patch.yml
+      const cfgPath = path.join(tmpRoot, 'cordis.patch.yml');
+      await fs.writeFile(cfgPath, samplePatch, 'utf8');
+      const noCatalogCtx = {
+        get: (k: string) =>
+          k === 'llm'
+            ? {
+                listProviders: async () => [{ id: 'deepseek-official' }, { id: 'custom-gw' }],
+                listModels: async () => [],
+                stream: async function* () {},
+              }
+            : undefined,
+      };
+      const cfgCat = await listDshLlmModels(noCatalogCtx, { configPath: cfgPath });
+      assert.equal(cfgCat.available, true);
+      assert.equal(cfgCat.recommended?.model, 'deepseek-v4-flash');
+      assert.ok(cfgCat.models.some((m) => m.provider === 'custom-gw' && m.model === 'gpt-4o-mini'));
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }

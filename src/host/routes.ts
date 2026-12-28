@@ -1,11 +1,18 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
+  AbapAiExplainRequest,
+  AbapAiExplainResult,
+  AbapFieldValueTraceResult,
   AbapFlowTraceResult,
   AbapMissingDocDiagnosisResult,
   DiffDetailResponse,
+  DshLlmModelsResponse,
+  McpConnectionsImportResult,
   McpConnectionsListResult,
   McpConnectionTestResult,
   McpServerUpsertInput,
+  ProxyToolCallResult,
+  ProxyToolDefinition,
   QualityCheckKind,
   QualityRunSummary,
   ReconcileSummary,
@@ -22,12 +29,14 @@ import type {
   SapDumpDetail,
   SapDumpSummary,
   SapErrorDetectiveResult,
+  SapFlowEnrichResult,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
   SapJobItem,
   SapJoinClauseInput,
+  SapLensPlatformInfo,
   SapPackageInventory,
   SapProgramTextPool,
   SapRelatedTablesResult,
@@ -157,6 +166,27 @@ export interface AbapDiffHttpHandlerOptions {
     baseTable?: string;
     keyField?: string;
   }) => Promise<AbapMissingDocDiagnosisResult>;
+  traceSapFieldValue?: (input: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    targetField: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  }) => Promise<AbapFieldValueTraceResult>;
+  enrichSapAbapFlowMetadata?: (input: {
+    serverName: string;
+    tables?: string[];
+    functions?: string[];
+    messages?: Array<{ msgClass: string; msgNo: string }>;
+    programName?: string;
+    functionGroup?: string;
+    textSymbols?: string[];
+  }) => Promise<SapFlowEnrichResult>;
+  listDshLlmModels?: () => Promise<DshLlmModelsResponse>;
+  runDshAbapAiExplain?: (req: AbapAiExplainRequest) => Promise<AbapAiExplainResult>;
   getSapDocumentPanorama?: (query: {
     serverName: string;
     docType: SapDocPanoramaType;
@@ -223,6 +253,16 @@ export interface AbapDiffHttpHandlerOptions {
     sapPassword?: string;
     sapInsecure?: boolean;
   }) => Promise<McpConnectionTestResult>;
+  getPlatformInfo?: () => Promise<SapLensPlatformInfo>;
+  importDetectedMcpConnections?: () => Promise<McpConnectionsImportResult>;
+  listProxyTools?: (query: { serverName?: string; includeLensTools?: boolean }) => Promise<ProxyToolDefinition[]>;
+  callProxyTool?: (input: {
+    serverName?: string;
+    toolName: string;
+    args?: Record<string, unknown>;
+    sessionId?: string;
+    clientName?: string;
+  }) => Promise<ProxyToolCallResult>;
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -350,6 +390,87 @@ export function createAbapDiffHttpHandler(
         };
         req.on('close', cleanup);
         res.on('close', cleanup);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'health') {
+        const info =
+          typeof options.getPlatformInfo === 'function'
+            ? await options.getPlatformInfo()
+            : { runtimeMode: 'dsh' as const, version: '0.5.0', hotReloadSupported: false };
+        sendJson(res, 200, { ok: true, runtimeMode: info.runtimeMode, version: info.version });
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'platform/info') {
+        const info: SapLensPlatformInfo =
+          typeof options.getPlatformInfo === 'function'
+            ? await options.getPlatformInfo()
+            : {
+                runtimeMode: 'dsh',
+                version: '0.5.0',
+                hotReloadSupported: false,
+              };
+        sendJson(res, 200, info);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'mcp/connections/import-detected') {
+        if (typeof options.importDetectedMcpConnections !== 'function') {
+          sendJson(res, 501, { error: 'Auto-import is only available in standalone / IDE mode' });
+          return;
+        }
+        const imported = await options.importDetectedMcpConnections();
+        sendJson(res, 200, imported);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'proxy/tools') {
+        if (typeof options.listProxyTools !== 'function') {
+          sendJson(res, 501, { error: 'MCP proxy bridge is not configured' });
+          return;
+        }
+        const serverName = url.searchParams.get('server')?.trim() || undefined;
+        const includeLensTools = url.searchParams.get('lens') === '1' || url.searchParams.get('lens') === 'true';
+        const tools = await options.listProxyTools({ serverName, includeLensTools });
+        sendJson(res, 200, { tools });
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'proxy/call') {
+        if (typeof options.callProxyTool !== 'function') {
+          sendJson(res, 501, { error: 'MCP proxy bridge is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const toolName = typeof body.toolName === 'string' ? body.toolName.trim() : '';
+        if (!toolName) {
+          sendJson(res, 400, { error: 'Missing required field: toolName' });
+          return;
+        }
+        const result = await options.callProxyTool({
+          ...(typeof body.serverName === 'string' && body.serverName.trim()
+            ? { serverName: body.serverName.trim() }
+            : {}),
+          toolName,
+          args:
+            body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+              ? (body.args as Record<string, unknown>)
+              : {},
+          ...(typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? { sessionId: body.sessionId.trim() }
+            : {}),
+          ...(typeof body.clientName === 'string' && body.clientName.trim()
+            ? { clientName: body.clientName.trim() }
+            : {}),
+        });
+        sendJson(res, 200, result);
         return;
       }
 
@@ -1297,6 +1418,134 @@ export function createAbapDiffHttpHandler(
           inputs: rawInputs,
           ...(typeof body.baseTable === 'string' && body.baseTable.trim() ? { baseTable: body.baseTable.trim() } : {}),
           ...(typeof body.keyField === 'string' && body.keyField.trim() ? { keyField: body.keyField.trim() } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/field-value-trace') {
+        if (typeof options.traceSapFieldValue !== 'function') {
+          sendJson(res, 501, { error: 'SAP field value trace endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const sourceText = typeof body.sourceText === 'string' ? body.sourceText : '';
+        const docValue = typeof body.docValue === 'string' ? body.docValue.trim() : '';
+        const targetField = typeof body.targetField === 'string' ? body.targetField.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!sourceText.trim() || !docValue || !targetField) {
+          sendJson(res, 400, { error: 'Missing required fields: sourceText, docValue, targetField' });
+          return;
+        }
+        const rawInputs =
+          body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs)
+            ? Object.fromEntries(
+                Object.entries(body.inputs as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+              )
+            : {};
+        const result = await options.traceSapFieldValue({
+          serverName,
+          ...(typeof body.objectName === 'string' && body.objectName.trim() ? { objectName: body.objectName.trim() } : {}),
+          sourceText,
+          docValue,
+          targetField,
+          inputs: rawInputs,
+          ...(typeof body.baseTable === 'string' && body.baseTable.trim() ? { baseTable: body.baseTable.trim() } : {}),
+          ...(typeof body.keyField === 'string' && body.keyField.trim() ? { keyField: body.keyField.trim() } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/flow-enrich') {
+        if (typeof options.enrichSapAbapFlowMetadata !== 'function') {
+          sendJson(res, 501, { error: 'SAP flow enrichment endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        const result = await options.enrichSapAbapFlowMetadata({
+          serverName,
+          tables: Array.isArray(body.tables) ? body.tables.map(String) : [],
+          functions: Array.isArray(body.functions) ? body.functions.map(String) : [],
+          messages: Array.isArray(body.messages)
+            ? body.messages
+                .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+                .map((m) => ({ msgClass: String(m.msgClass ?? ''), msgNo: String(m.msgNo ?? '') }))
+            : [],
+          ...(typeof body.programName === 'string' && body.programName.trim()
+            ? { programName: body.programName.trim() }
+            : {}),
+          ...(typeof body.functionGroup === 'string' && body.functionGroup.trim()
+            ? { functionGroup: body.functionGroup.trim() }
+            : {}),
+          textSymbols: Array.isArray(body.textSymbols) ? body.textSymbols.map(String) : [],
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/llm-models') {
+        if (typeof options.listDshLlmModels !== 'function') {
+          sendJson(res, 200, { available: false, models: [] });
+          return;
+        }
+        const catalog = await options.listDshLlmModels();
+        sendJson(res, 200, catalog);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/ai-explain') {
+        if (typeof options.runDshAbapAiExplain !== 'function') {
+          sendJson(res, 501, { error: 'DSH LLM explain endpoint is not configured' });
+          return;
+        }
+        let body: Record<string, unknown> = {};
+        try {
+          body = JSON.parse((await readBody(req)) || '{}') as Record<string, unknown>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const scope = body.scope === 'overview' || body.scope === 'unit' || body.scope === 'node' ? body.scope : null;
+        const objectName = typeof body.objectName === 'string' ? body.objectName.trim() : '';
+        const codeSlice = typeof body.codeSlice === 'string' ? body.codeSlice : '';
+        if (!scope || !objectName || !codeSlice.trim()) {
+          sendJson(res, 400, { error: 'Missing required fields: scope, objectName, codeSlice' });
+          return;
+        }
+        const result = await options.runDshAbapAiExplain({
+          scope,
+          objectName,
+          ...(typeof body.objectType === 'string' && body.objectType.trim() ? { objectType: body.objectType.trim() } : {}),
+          ...(typeof body.targetId === 'string' && body.targetId.trim() ? { targetId: body.targetId.trim() } : {}),
+          ...(typeof body.targetName === 'string' && body.targetName.trim() ? { targetName: body.targetName.trim() } : {}),
+          codeSlice,
+          ...(body.glossary && typeof body.glossary === 'object' && !Array.isArray(body.glossary)
+            ? { glossary: body.glossary as AbapAiExplainRequest['glossary'] }
+            : {}),
+          ...(typeof body.provider === 'string' && body.provider.trim() ? { provider: body.provider.trim() } : {}),
+          ...(typeof body.model === 'string' && body.model.trim() ? { model: body.model.trim() } : {}),
         });
         sendJson(res, 200, result);
         return;

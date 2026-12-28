@@ -1,0 +1,94 @@
+{
+  "name": "sap-lens",
+  "displayName": "SAP Lens",
+  "description": "All-in-one SAP ABAP & Business Workbench for Qoder, VS Code, Cursor, and Trae (Shadow Git Diff, SE80, ABAP Logic Canvas, Flow Simulation, Missing-Doc Funnel, BAPI Verifier, Web SE16N & ER Canvas, Error Detective, Cross-System Compare).",
+  "version": "0.5.0",
+  "publisher": "wyankinzz",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "homepage": "https://github.com/WyankinzZ/dsh-plugin-abap-diff",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/WyankinzZ/dsh-plugin-abap-diff.git"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages",
+    "Visualization"
+  ],
+  "keywords": [
+    "sap",
+    "abap",
+    "adt",
+    "qoder",
+    "cursor",
+    "mcp",
+    "bapi",
+    "se16n",
+    "se80"
+  ],
+  "activationEvents": [
+    "onView:sapLens.sidebar",
+    "onCommand:sapLens.openWorkbench",
+    "onCommand:sapLens.copyAgentConfig",
+    "onCommand:sapLens.openInBrowser",
+    "onCommand:sapLens.restartDaemon"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "sap-lens-activity",
+          "title": "SAP Lens",
+          "icon": "assets/activitybar-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "sap-lens-activity": [
+        {
+          "type": "webview",
+          "id": "sapLens.sidebar",
+          "name": "SAP Lens"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "sapLens.openWorkbench",
+        "title": "SAP Lens: 打开工作台"
+      },
+      {
+        "command": "sapLens.copyAgentConfig",
+        "title": "SAP Lens: 复制 Qoder / Cursor MCP 代理配置"
+      },
+      {
+        "command": "sapLens.openInBrowser",
+        "title": "SAP Lens: 在系统浏览器中打开"
+      },
+      {
+        "command": "sapLens.restartDaemon",
+        "title": "SAP Lens: 重启后台服务"
+      }
+    ],
+    "configuration": {
+      "title": "SAP Lens",
+      "properties": {
+        "sapLens.nodePath": {
+          "type": "string",
+          "default": "",
+          "description": "可选：自定义 Node.js 可执行文件路径（留空自动探测 node 或复用 IDE 内置 Node）"
+        },
+        "sapLens.homeDir": {
+          "type": "string",
+          "default": "",
+          "description": "可选：SAP Lens 数据与连接配置目录（留空默认 ~/.sap-lens）"
+        }
+      }
+    }
+  }
+}

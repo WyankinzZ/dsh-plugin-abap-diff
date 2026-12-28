@@ -5,23 +5,37 @@ import {
   applyProgramTextPoolToSelectionScreen,
 } from '../shared/abap-declarative-analyzer.ts';
 import {
+  buildCompactProgramSkeleton,
+  synthesizeUnitBehaviorSummary,
+} from '../shared/abap-flow-ai-prompt.ts';
+import {
   analyzeAbapLogicFlow,
   buildAbapFlowAiSpecPrompt,
   computeAbapFlowLayout,
   computeAbapMacroLayout,
+  formatQueriesAsMarkdownTable,
   generateAbapFlowMermaid,
   generateAbapFlowSvg,
+  traceAbapFieldLineage,
+  type AbapCallDetail,
+  type AbapErrorExitDetail,
   type AbapFlowEdge,
   type AbapFlowLayoutNode,
+  type AbapTableQueryDetail,
+  type AbapWriteDetail,
 } from '../shared/abap-flow-analyzer.ts';
 import {
   extractFlowTraceParams,
   traceAbapLogicFlow,
 } from '../shared/abap-flow-tracer.ts';
 import type {
+  AbapAiExplainResult,
+  AbapAiExplainScope,
   AbapFlowTraceNodeResult,
   AbapFlowTraceNodeStatus,
   AbapFlowTraceResult,
+  DshLlmModelsResponse,
+  SapFlowEnrichResult,
   SapProgramTextPool,
   SapSearchHit,
   SapSystemInfoSnapshot,
@@ -44,6 +58,7 @@ import {
   AbapDataModelCanvas,
   AbapSelectionScreenPreview,
 } from './AbapDeclarativeViews.tsx';
+import { AbapFieldValueTraceView } from './AbapFieldValueTraceView.tsx';
 import { AbapMissingDocFunnelView } from './AbapMissingDocFunnelView.tsx';
 import {
   ABAP_FLOW_DEMO_SAMPLES,
@@ -112,8 +127,94 @@ const EDGE_COLORS: Record<AbapFlowEdge['kind'], string> = {
 
 const SOURCE_WINDOW_HALF = 140;
 const FLOW_DRAWER_WIDTH_KEY = 'abap-diff:flow-drawer-width';
+const FLOW_INSPECTOR_HEIGHT_KEY = 'abap-diff:flow-inspector-height';
+const AI_EXPLAIN_CACHE_KEY = 'abap-diff:ai-explain-cache:v1';
 const DEFAULT_DRAWER_WIDTH = 420;
 const MIN_DRAWER_WIDTH = 220;
+const DEFAULT_INSPECTOR_HEIGHT = 320;
+const MIN_INSPECTOR_HEIGHT = 110;
+const MAX_INSPECTOR_HEIGHT = 640;
+
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function estimateJsonUtf8Bytes(val: unknown): number {
+  try {
+    const s = JSON.stringify(val);
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length;
+    return s.length * 2;
+  } catch {
+    return 0;
+  }
+}
+
+function readSavedInspectorHeight(): number {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const n = Number(window.localStorage.getItem(FLOW_INSPECTOR_HEIGHT_KEY));
+      if (Number.isFinite(n) && n >= MIN_INSPECTOR_HEIGHT && n <= MAX_INSPECTOR_HEIGHT) return Math.round(n);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_INSPECTOR_HEIGHT;
+}
+
+interface CachedAiExplainEntry {
+  result: AbapAiExplainResult;
+  cachedAt: number;
+}
+
+function hashTextFast(input: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function readAiExplainStorage(): Record<string, CachedAiExplainEntry> {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(AI_EXPLAIN_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, CachedAiExplainEntry>;
+        }
+      }
+    }
+  } catch {
+    // ignore storage parse errors
+  }
+  return {};
+}
+
+function writeAiExplainStorage(map: Record<string, CachedAiExplainEntry>) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const entries = Object.entries(map)
+        .sort((a, b) => (b[1]?.cachedAt ?? 0) - (a[1]?.cachedAt ?? 0))
+        .slice(0, 100);
+      window.localStorage.setItem(AI_EXPLAIN_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function parseAbapMessageCode(raw?: string): { msgClass: string; msgNo: string; key: string } | null {
+  if (!raw) return null;
+  const m = /\b[EAXWIS](\d{3})\(([A-Za-z0-9_\/]+)\)/i.exec(raw);
+  if (!m) return null;
+  const msgNo = m[1].padStart(3, '0');
+  const msgClass = m[2].toUpperCase();
+  return { msgClass, msgNo, key: `${msgClass}:${msgNo}` };
+}
 
 function readSavedDrawerWidth(): number {
   try {
@@ -343,11 +444,43 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   const [pasteName, setPasteName] = useState('ZCUSTOM_PROGRAM');
   const [pasteCode, setPasteCode] = useState('');
 
-  // Multi-view navigation: macro (module map) | detail (micro flow) | funnel (missing-doc diagnostics) | screen (*_SEL) | datamodel (*_TOP)
-  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'funnel' | 'screen' | 'datamodel'>('macro');
+  // Multi-view navigation: macro | detail | funnel | value_trace | screen (*_SEL) | datamodel (*_TOP)
+  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'funnel' | 'value_trace' | 'screen' | 'datamodel'>('macro');
+  const [valueTraceInitialField, setValueTraceInitialField] = useState<string>('');
   const [coreOnly, setCoreOnly] = useState(true);
   const [activeUnitId, setActiveUnitId] = useState<string>('ALL');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [inspectorFocusRange, setInspectorFocusRange] = useState<{
+    startLine: number;
+    endLine: number;
+  } | null>(null);
+  const [drawerOverviewTab, setDrawerOverviewTab] = useState<
+    null | 'queries' | 'calls' | 'errors' | 'hardcodes' | 'risks'
+  >(null);
+  const [lineageQuery, setLineageQuery] = useState('');
+  const [flowEnrichCache, setFlowEnrichCache] = useState<Record<string, SapFlowEnrichResult>>({});
+  // DSH LLM direct explain state (Layer 3 — selective, ultra-low-token, content-hash cached)
+  const [llmCatalog, setLlmCatalog] = useState<DshLlmModelsResponse>({ available: false, models: [] });
+  const [selectedLlmKey, setSelectedLlmKey] = useState<string>('');
+  const [aiExplainCache, setAiExplainCache] = useState<Record<string, CachedAiExplainEntry>>(() =>
+    readAiExplainStorage(),
+  );
+  const [aiExplainRunningKey, setAiExplainRunningKey] = useState<string | null>(null);
+  const [aiExplainError, setAiExplainError] = useState<string | null>(null);
+  const [aiHitCacheKey, setAiHitCacheKey] = useState<string | null>(null);
+  const [aiCacheModalOpen, setAiCacheModalOpen] = useState(false);
+  const [drillHistory, setDrillHistory] = useState<
+    Array<{
+      objectName: string;
+      objectType: string;
+      serverName?: string;
+      isDemo?: boolean;
+      sourceText: string;
+      bundle: ActiveBundleState;
+      lineOrigins: MergedSourceLineOrigin[] | null;
+      activeSampleId: string;
+    }>
+  >([]);
   const [declSelection, setDeclSelection] = useState<{
     startLine: number;
     endLine: number;
@@ -357,9 +490,16 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   const [showSourceDrawer, setShowSourceDrawer] = useState(true);
   const [drawerWidth, setDrawerWidth] = useState<number>(() => readSavedDrawerWidth());
   const [resizingDrawer, setResizingDrawer] = useState(false);
+  const [inspectorHeight, setInspectorHeight] = useState<number>(() => readSavedInspectorHeight());
+  const [resizingInspector, setResizingInspector] = useState(false);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
+  const [activeDetailTab, setActiveDetailTab] = useState<string | null>(null);
   const mainSplitRef = useRef<HTMLDivElement>(null);
+  const drawerElRef = useRef<HTMLDivElement>(null);
   const drawerWidthRef = useRef<number>(drawerWidth);
   drawerWidthRef.current = drawerWidth;
+  const inspectorHeightRef = useRef<number>(inspectorHeight);
+  inspectorHeightRef.current = inspectorHeight;
   const [showFullSource, setShowFullSource] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -400,6 +540,343 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     [sourceMeta, sourceText],
   );
 
+  // Discover user's configured DSH LLM models once on mount (recommends fastest / most token-efficient model)
+  useEffect(() => {
+    let cancelled = false;
+    void abapDiffApi
+      .listDshLlmModels()
+      .then((res) => {
+        if (cancelled) return;
+        setLlmCatalog(res);
+        if (res.recommended) {
+          setSelectedLlmKey(`${res.recommended.provider}::${res.recommended.model}`);
+        } else if (res.models[0]) {
+          setSelectedLlmKey(`${res.models[0].provider}::${res.models[0].model}`);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: Layer 1 & Layer 2 work with zero LLM dependency
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Silent background SAP live metadata enrichment (Layer 1: DD02T + TRDIRT + TSTC + TFTIT + T100 + TEXT-*)
+  const enrichServer = sourceMeta.serverName || selectedServer;
+  const enrichFugr = bundle?.kind === 'FUGR' ? bundle.fugrName : undefined;
+  const enrichCacheKey = `${enrichServer}::${sourceMeta.objectType}::${sourceMeta.objectName}::${enrichFugr || ''}`;
+  const liveEnrich = !sourceMeta.isDemo ? flowEnrichCache[enrichCacheKey] ?? null : null;
+
+  useEffect(() => {
+    if (sourceMeta.isDemo || !enrichServer || !sourceText.trim()) return;
+    if (flowEnrichCache[enrichCacheKey]) return;
+    const unknownTables = graph.nodes
+      .filter(
+        (n) =>
+          (n.kind === 'table_read' || n.kind === 'table_write') &&
+          (n.subtitle?.startsWith('自定义 Z* 表') || n.subtitle?.startsWith('SAP 数据表') || /^(Z|Y)/i.test(n.title)),
+      )
+      .map((n) => n.title);
+    const calledFunctions = [...new Set(graph.calls.map((c) => c.targetName).filter(Boolean))];
+    const msgRefsMap = new Map<string, { msgClass: string; msgNo: string }>();
+    for (const err of graph.errors) {
+      const parsed = parseAbapMessageCode(err.code);
+      if (parsed) msgRefsMap.set(parsed.key, { msgClass: parsed.msgClass, msgNo: parsed.msgNo });
+    }
+    for (const nd of graph.nodes) {
+      const parsed = parseAbapMessageCode(nd.messageCode || nd.title);
+      if (parsed) msgRefsMap.set(parsed.key, { msgClass: parsed.msgClass, msgNo: parsed.msgNo });
+    }
+    const wantedSymbols = graph.textSymbols ?? [];
+
+    let cancelled = false;
+    void abapDiffApi
+      .enrichSapFlowMetadata({
+        serverName: enrichServer,
+        tables: unknownTables,
+        functions: calledFunctions,
+        messages: [...msgRefsMap.values()],
+        programName: sourceMeta.objectName,
+        ...(enrichFugr ? { functionGroup: enrichFugr } : {}),
+        textSymbols: wantedSymbols,
+      })
+      .then((res) => {
+        if (!cancelled) {
+          setFlowEnrichCache((prev) => ({ ...prev, [enrichCacheKey]: res }));
+        }
+      })
+      .catch(() => {
+        // Non-fatal: keep static metadata
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    enrichCacheKey,
+    enrichFugr,
+    enrichServer,
+    flowEnrichCache,
+    graph.calls,
+    graph.errors,
+    graph.nodes,
+    graph.textSymbols,
+    sourceMeta.isDemo,
+    sourceMeta.objectName,
+    sourceText,
+  ]);
+
+  const llmModelOptions = useMemo<CustomSelectOption[]>(
+    () =>
+      llmCatalog.models.map((m) => ({
+        value: `${m.provider}::${m.model}`,
+        label: m.label,
+        description: m.provider,
+        ...(m.isFast ? { badge: '省Token' } : {}),
+      })),
+    [llmCatalog.models],
+  );
+
+  const activeLlmSelection = useMemo(() => {
+    if (selectedLlmKey && selectedLlmKey.includes('::')) {
+      const idx = selectedLlmKey.indexOf('::');
+      return {
+        provider: selectedLlmKey.slice(0, idx),
+        model: selectedLlmKey.slice(idx + 2),
+      };
+    }
+    return llmCatalog.recommended ?? (llmCatalog.models[0] ? { provider: llmCatalog.models[0].provider, model: llmCatalog.models[0].model } : undefined);
+  }, [llmCatalog.models, llmCatalog.recommended, selectedLlmKey]);
+
+  const buildAiGlossary = useCallback(
+    (tableNames?: string[], fnNames?: string[]) => {
+      const tables: Record<string, string> = {};
+      const wantTables = tableNames ?? [...new Set(graph.queries.map((q) => q.table))];
+      for (const t of wantTables.slice(0, 12)) {
+        const lbl =
+          liveEnrich?.tableLabels?.[t] ||
+          graph.nodes.find((n) => (n.kind === 'table_read' || n.kind === 'table_write') && n.title === t)?.subtitle;
+        if (lbl && !lbl.startsWith('自定义 Z* 表') && !lbl.startsWith('SAP 数据表')) {
+          tables[t] = lbl;
+        }
+      }
+      const functions: Record<string, string> = {};
+      const wantFns = fnNames ?? [...new Set(graph.calls.map((c) => c.targetName))];
+      for (const fn of wantFns.slice(0, 10)) {
+        const lbl = liveEnrich?.fmLabels?.[fn];
+        if (lbl) functions[fn] = lbl;
+      }
+      return {
+        ...(liveEnrich?.programTitle ? { programTitle: liveEnrich.programTitle } : {}),
+        ...(liveEnrich?.tcodes?.length
+          ? { tcodes: liveEnrich.tcodes.map((t) => (t.text ? `${t.tcode}(${t.text})` : t.tcode)) }
+          : {}),
+        ...(Object.keys(tables).length > 0 ? { tables } : {}),
+        ...(Object.keys(functions).length > 0 ? { functions } : {}),
+        ...(liveEnrich?.messageTexts && Object.keys(liveEnrich.messageTexts).length > 0
+          ? { messages: liveEnrich.messageTexts }
+          : {}),
+        ...(liveEnrich?.textSymbols && Object.keys(liveEnrich.textSymbols).length > 0
+          ? { textSymbols: liveEnrich.textSymbols }
+          : {}),
+      };
+    },
+    [graph.calls, graph.nodes, graph.queries, liveEnrich],
+  );
+
+  const sourceLines = useMemo(() => (sourceText || '').split(/\r?\n/), [sourceText]);
+
+  const computeAiCacheKey = useCallback(
+    (scope: AbapAiExplainScope, targetName: string, codeSlice: string) => {
+      const mKey = activeLlmSelection ? `${activeLlmSelection.provider}/${activeLlmSelection.model}` : 'auto';
+      return `${scope}::${graph.objectName}::${targetName}::${hashTextFast(codeSlice)}::${mKey}`;
+    },
+    [activeLlmSelection, graph.objectName],
+  );
+
+  const aiCacheList = useMemo(() => {
+    return Object.entries(aiExplainCache)
+      .map(([key, entry]) => {
+        const parts = key.split('::');
+        const objectName = parts[1] || entry.result.targetName || '-';
+        return {
+          key,
+          objectName,
+          entry,
+          bytes: estimateJsonUtf8Bytes(entry),
+        };
+      })
+      .sort((a, b) => (b.entry.cachedAt ?? 0) - (a.entry.cachedAt ?? 0));
+  }, [aiExplainCache]);
+
+  const aiCacheTotalBytes = useMemo(
+    () => estimateJsonUtf8Bytes(aiExplainCache),
+    [aiExplainCache],
+  );
+
+  const deleteAiCacheEntry = useCallback(
+    (key: string) => {
+      setAiExplainCache((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        writeAiExplainStorage(next);
+        return next;
+      });
+      if (aiHitCacheKey === key) setAiHitCacheKey(null);
+    },
+    [aiHitCacheKey],
+  );
+
+  const clearAiCacheForCurrentObject = useCallback(() => {
+    const curObj = graph.objectName;
+    setAiExplainCache((prev) => {
+      const next: Record<string, CachedAiExplainEntry> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const obj = k.split('::')[1];
+        if (obj !== curObj) next[k] = v;
+      }
+      writeAiExplainStorage(next);
+      return next;
+    });
+    setAiHitCacheKey(null);
+    flashToast(`已清理 ${curObj} 的 AI 缓存`);
+  }, [flashToast, graph.objectName]);
+
+  const clearAllAiCache = useCallback(() => {
+    setAiExplainCache({});
+    writeAiExplainStorage({});
+    setAiHitCacheKey(null);
+    setAiCacheModalOpen(false);
+    flashToast('已清空全部 AI 解读缓存');
+  }, [flashToast]);
+
+  const overviewSkeleton = useMemo(
+    () => buildCompactProgramSkeleton(graph, liveEnrich),
+    [graph, liveEnrich],
+  );
+  const overviewAiKey = useMemo(
+    () => computeAiCacheKey('overview', '__OVERVIEW__', overviewSkeleton),
+    [computeAiCacheKey, overviewSkeleton],
+  );
+  const overviewAi = aiExplainCache[overviewAiKey]?.result ?? null;
+
+  const unitAiMap = useMemo(() => {
+    const map = new Map<string, AbapAiExplainResult>();
+    for (const u of graph.units) {
+      const slice = sourceLines.slice(Math.max(0, u.startLine - 1), u.endLine).join('\n');
+      const k = computeAiCacheKey('unit', u.name, slice);
+      const hit = aiExplainCache[k]?.result;
+      if (hit) map.set(u.name.toUpperCase(), hit);
+    }
+    return map;
+  }, [aiExplainCache, computeAiCacheKey, graph.units, sourceLines]);
+
+  const getAiTargetForNode = useCallback(
+    (node: AbapFlowLayoutNode) => {
+      if (node.kind === 'unit_card' && node.targetUnitId) {
+        const unit = graph.units.find((u) => u.id === node.targetUnitId);
+        if (unit) {
+          const codeSlice = sourceLines.slice(Math.max(0, unit.startLine - 1), unit.endLine).join('\n');
+          return {
+            scope: 'unit' as AbapAiExplainScope,
+            targetId: unit.id,
+            targetName: unit.name,
+            codeSlice,
+            tables: [...unit.readTables, ...unit.writeTables],
+            functions: unit.bapiCalls,
+          };
+        }
+      }
+      // Focused node slice: only ±10 lines around selected node (ultra-low token!)
+      const startIdx = Math.max(0, node.startLine - 7);
+      const endIdx = Math.min(sourceLines.length, Math.max(node.endLine, node.startLine) + 12);
+      const codeSlice = sourceLines.slice(startIdx, endIdx).join('\n');
+      return {
+        scope: 'node' as AbapAiExplainScope,
+        targetId: node.id,
+        targetName: `${node.title}@L${node.startLine}`,
+        codeSlice,
+        tables: node.tables,
+        functions: node.callDetails?.map((c) => c.targetName),
+      };
+    },
+    [graph.units, sourceLines],
+  );
+
+  const runAiExplain = useCallback(
+    async (
+      params: {
+        scope: AbapAiExplainScope;
+        targetId?: string;
+        targetName: string;
+        codeSlice: string;
+        tables?: string[];
+        functions?: string[];
+      },
+      forceRefresh = false,
+    ) => {
+      const cacheKey = computeAiCacheKey(params.scope, params.targetName, params.codeSlice);
+      setAiExplainError(null);
+      if (!forceRefresh && aiExplainCache[cacheKey]) {
+        setAiHitCacheKey(cacheKey);
+        if (!showSourceDrawer) setShowSourceDrawer(true);
+        return;
+      }
+      setAiHitCacheKey(null);
+      setAiExplainRunningKey(cacheKey);
+      if (!showSourceDrawer) setShowSourceDrawer(true);
+      try {
+        const res = await abapDiffApi.explainAbapWithAi({
+          scope: params.scope,
+          objectName: graph.objectName,
+          objectType: graph.objectType,
+          ...(params.targetId ? { targetId: params.targetId } : {}),
+          targetName: params.targetName,
+          codeSlice: params.codeSlice,
+          glossary: buildAiGlossary(params.tables, params.functions),
+          ...(activeLlmSelection ? activeLlmSelection : {}),
+        });
+        setAiExplainCache((prev) => {
+          const next = { ...prev, [cacheKey]: { result: res, cachedAt: Date.now() } };
+          writeAiExplainStorage(next);
+          return next;
+        });
+        const tok = res.usage?.totalTokens ?? res.usage?.estimatedPromptTokens;
+        flashToast(tok ? `AI 解读完成 (${tok} tok)` : 'AI 解读完成');
+      } catch (err) {
+        setAiExplainError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setAiExplainRunningKey((cur) => (cur === cacheKey ? null : cur));
+      }
+    },
+    [
+      activeLlmSelection,
+      aiExplainCache,
+      buildAiGlossary,
+      computeAiCacheKey,
+      flashToast,
+      graph.objectName,
+      graph.objectType,
+      showSourceDrawer,
+    ],
+  );
+
+  const lineageResult = useMemo(() => {
+    const clean = lineageQuery.trim();
+    if (!clean) return null;
+    return traceAbapFieldLineage(sourceText, graph, clean);
+  }, [graph, lineageQuery, sourceText]);
+
+  const lineageFieldOptions = useMemo<CustomSelectOption[]>(
+    () =>
+      (graph.suggestedLineageFields ?? []).map((f) => ({
+        value: f,
+        label: f,
+      })),
+    [graph.suggestedLineageFields],
+  );
+
   const [textPoolCache, setTextPoolCache] = useState<Record<string, SapProgramTextPool>>({});
   const [textPoolLoading, setTextPoolLoading] = useState(false);
 
@@ -410,17 +887,22 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     [graph.nodes],
   );
 
-  // Extract runnable trace parameters from main source + any *_SEL include in the active program bundle
+  // Extract runnable trace parameters from main source + *_SEL / *_TOP includes in the active program bundle
   const traceParamSpecs = useMemo(() => {
     const extraSelSources: string[] = [];
+    const extraTopSources: string[] = [];
     if (bundle?.kind === 'PROG') {
       for (const [incName, incSrc] of Object.entries(bundle.includeSources)) {
-        if (classifyIncludeRole(incName).kind === 'sel' && incSrc) {
+        if (!incSrc) continue;
+        const kind = classifyIncludeRole(incName).kind;
+        if (kind === 'sel') {
           extraSelSources.push(incSrc);
+        } else if (kind === 'top') {
+          extraTopSources.push(incSrc);
         }
       }
     }
-    return extractFlowTraceParams(sourceText, extraSelSources);
+    return extractFlowTraceParams(sourceText, [...extraSelSources, ...extraTopSources]);
   }, [bundle, sourceText]);
 
   const demoTraceScenarios = useMemo(
@@ -591,14 +1073,17 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
 
   const fetchProgramTexts = useCallback(
     async (forceRefresh = false) => {
-      if (sourceMeta.isDemo || !textPoolServer || rawSelModel.totalControls === 0) return;
+      if (sourceMeta.isDemo || !textPoolServer || (rawSelModel.totalControls === 0 && traceParamSpecs.length === 0)) {
+        return;
+      }
       if (!forceRefresh && textPoolCache[textPoolCacheKey]) return;
       const fieldRefs = [
         ...new Set(
-          rawSelModel.blocks
-            .flatMap((b) => b.items)
-            .map((it) => it.typeRef || '')
-            .filter((r) => /^[A-Z0-9_\/]+-[A-Z0-9_\/]+$/i.test(r)),
+          [
+            ...rawSelModel.blocks.flatMap((b) => b.items).map((it) => it.typeRef || ''),
+            ...traceParamSpecs.map((p) => p.fieldRef || ''),
+            ...traceParamSpecs.map((p) => p.name.replace(/^[SP]_/i, '')),
+          ].filter((r) => /^[A-Z0-9_\/]+(?:-[A-Z0-9_\/]+)?$/i.test(r)),
         ),
       ];
       setTextPoolLoading(true);
@@ -624,14 +1109,33 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
       textPoolCacheKey,
       textPoolMasterProg,
       textPoolServer,
+      traceParamSpecs,
     ],
   );
 
   useEffect(() => {
-    if (viewMode === 'screen' && !sourceMeta.isDemo && rawSelModel.totalControls > 0) {
+    if (
+      !sourceMeta.isDemo &&
+      ((viewMode === 'screen' && rawSelModel.totalControls > 0) ||
+        ((traceOpen || viewMode === 'funnel' || viewMode === 'value_trace') && traceParamSpecs.length > 0))
+    ) {
       void fetchProgramTexts(false);
     }
-  }, [fetchProgramTexts, rawSelModel.totalControls, sourceMeta.isDemo, viewMode]);
+  }, [fetchProgramTexts, rawSelModel.totalControls, sourceMeta.isDemo, traceOpen, traceParamSpecs.length, viewMode]);
+
+  const resolveTraceParamLabel = useCallback(
+    (p: { name: string; label?: string; fieldRef?: string }): string => {
+      const selRaw = activeTextPool?.selections?.[p.name]?.trim() || '';
+      if (selRaw && !/^D\s*\.?$/i.test(selRaw)) return selRaw;
+      const ref = p.fieldRef?.toUpperCase();
+      if (ref && activeTextPool?.ddicLabels?.[ref]) return activeTextPool.ddicLabels[ref];
+      const bare = p.name.replace(/^[SP]_/i, '').toUpperCase();
+      if (bare && activeTextPool?.ddicLabels?.[bare]) return activeTextPool.ddicLabels[bare];
+      if (p.label && p.label.toUpperCase() !== p.name.toUpperCase()) return p.label;
+      return '';
+    },
+    [activeTextPool],
+  );
 
   const applySmartDefaultsForSource = useCallback(
     (nextSource: string, nextMeta: { objectName: string; objectType: string; serverName?: string; isDemo?: boolean }) => {
@@ -1321,8 +1825,6 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     return m;
   }, [layout.nodes]);
 
-  const sourceLines = useMemo(() => (sourceText || '').split(/\r?\n/), [sourceText]);
-
   const selectedNode = useMemo(
     () => layout.nodes.find((n) => n.id === selectedNodeId) ?? null,
     [layout.nodes, selectedNodeId],
@@ -1334,6 +1836,16 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   }, [lineOrigins, selectedNode]);
 
   const { activeNodeIds, activeEdgeIds } = useMemo(() => {
+    if (lineageResult && lineageResult.matchedNodeIds.length > 0) {
+      const nSet = new Set<string>(lineageResult.matchedNodeIds);
+      const eSet = new Set<string>();
+      for (const e of layout.edges) {
+        if (nSet.has(e.from) && nSet.has(e.to)) {
+          eSet.add(e.id);
+        }
+      }
+      return { activeNodeIds: nSet, activeEdgeIds: eSet };
+    }
     if (!selectedNodeId) return { activeNodeIds: null, activeEdgeIds: null };
     const nSet = new Set<string>([selectedNodeId]);
     const eSet = new Set<string>();
@@ -1345,7 +1857,90 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
       }
     }
     return { activeNodeIds: nSet, activeEdgeIds: eSet };
-  }, [layout.edges, selectedNodeId]);
+  }, [layout.edges, lineageResult, selectedNodeId]);
+
+  // Drill into a called Function Module / BAPI directly in SAP with breadcrumb return
+  const handleDrillIntoFunction = useCallback(
+    async (fnName: string) => {
+      const srv = sourceMeta.serverName || selectedServer;
+      if (!srv || sourceMeta.isDemo) {
+        flashToast('演示模式不支持跨函数穿透，请先选择在线 SAP 系统');
+        return;
+      }
+      const cleanName = fnName.trim().toUpperCase();
+      setDrillHistory((prev) => [
+        ...prev.slice(-5),
+        {
+          objectName: sourceMeta.objectName,
+          objectType: sourceMeta.objectType,
+          serverName: sourceMeta.serverName,
+          isDemo: sourceMeta.isDemo,
+          sourceText,
+          bundle,
+          lineOrigins,
+          activeSampleId,
+        },
+      ]);
+      setLineageQuery('');
+      setSelectedNodeId(null);
+      setInspectorFocusRange(null);
+      try {
+        const searchRes = await abapDiffApi.searchSapObjects(srv, cleanName, 10);
+        const exact = (searchRes.hits ?? []).find(
+          (h) => h.objectName.toUpperCase() === cleanName && /^FUNC/i.test(h.objectType || ''),
+        );
+        await loadLiveObjectUnified({
+          serverName: srv,
+          objectType: 'FUNC',
+          objectName: cleanName,
+          ...(exact?.objectUrl ? { objectUrl: exact.objectUrl } : {}),
+          ...(exact?.parent ? { parent: exact.parent } : {}),
+        });
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [
+      activeSampleId,
+      bundle,
+      flashToast,
+      lineOrigins,
+      loadLiveObjectUnified,
+      selectedServer,
+      sourceMeta,
+      sourceText,
+    ],
+  );
+
+  const handlePopDrillHistory = useCallback(() => {
+    setDrillHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setActiveSampleId(last.activeSampleId);
+      setBundle(last.bundle);
+      setLineOrigins(last.lineOrigins);
+      setSourceMeta({
+        objectName: last.objectName,
+        objectType: last.objectType,
+        serverName: last.serverName,
+        isDemo: last.isDemo,
+      });
+      setSourceText(last.sourceText);
+      setLineageQuery('');
+      setSelectedNodeId(null);
+      setInspectorFocusRange(null);
+      return prev.slice(0, -1);
+    });
+  }, []);
+
+  const handleExpandExternalPerforms = useCallback(() => {
+    if (bundle?.kind === 'FUGR' && bundle.activeMemberKey.startsWith('FUNC:')) {
+      const fnName = bundle.activeMemberKey.replace(/^FUNC:/, '');
+      void handleSwitchFugrMember(`FUNC_MERGED:${fnName}`);
+    } else if (bundle?.kind === 'PROG' && bundle.activeScope !== '__MERGED__') {
+      void handleSwitchProgScope('__MERGED__');
+    }
+  }, [bundle, handleSwitchFugrMember, handleSwitchProgScope]);
 
   const handleDrillIntoUnit = useCallback((unitId: string) => {
     setViewMode('detail');
@@ -1505,6 +2100,71 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     }
   }, []);
 
+  const handleInspectorResizeStart = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startY = e.clientY;
+    const startHeight = inspectorHeightRef.current;
+    const drawerH = drawerElRef.current?.clientHeight ?? 720;
+    const maxHeight = Math.min(MAX_INSPECTOR_HEIGHT, Math.max(MIN_INSPECTOR_HEIGHT + 40, Math.round(drawerH * 0.72)));
+
+    setResizingInspector(true);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: MouseEvent) => {
+      const delta = ev.clientY - startY;
+      const next = Math.max(MIN_INSPECTOR_HEIGHT, Math.min(maxHeight, Math.round(startHeight + delta)));
+      setInspectorHeight(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      setResizingInspector(false);
+      try {
+        window.localStorage?.setItem(FLOW_INSPECTOR_HEIGHT_KEY, String(inspectorHeightRef.current));
+      } catch {
+        // ignore storage errors
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  }, []);
+
+  const handleInspectorHeightReset = useCallback(() => {
+    setInspectorHeight(DEFAULT_INSPECTOR_HEIGHT);
+    try {
+      window.localStorage?.setItem(FLOW_INSPECTOR_HEIGHT_KEY, String(DEFAULT_INSPECTOR_HEIGHT));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  // Auto-select the first available detail tab when user clicks a different node (clean single-row tabs, zero clipping)
+  useEffect(() => {
+    if (!selectedNode) {
+      setActiveDetailTab(null);
+      return;
+    }
+    if (selectedNode.queryDetails && selectedNode.queryDetails.length > 0) setActiveDetailTab('queries');
+    else if (selectedNode.interfaceParams && selectedNode.interfaceParams.length > 0) setActiveDetailTab('params');
+    else if (selectedNode.callDetails && selectedNode.callDetails.length > 0) setActiveDetailTab('calls');
+    else if (selectedNode.writeDetails && selectedNode.writeDetails.length > 0) setActiveDetailTab('writes');
+    else if (selectedNode.errorDetails && selectedNode.errorDetails.length > 0) setActiveDetailTab('errors');
+    else if (selectedNode.externalPerforms && selectedNode.externalPerforms.length > 0) setActiveDetailTab('extPerforms');
+    else setActiveDetailTab(null);
+  }, [selectedNode]);
+
+  const toggleDetailTab = useCallback((key: string) => {
+    setActiveDetailTab((cur) => (cur === key ? null : key));
+  }, []);
+
   const handleSourceLineClick = useCallback(
     (lineNo: number) => {
       const matched = layout.nodes.find(
@@ -1540,6 +2200,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
         }}
         onClick={(e) => {
           e.stopPropagation();
+          setInspectorFocusRange(null);
           setSelectedNodeId((cur) => (cur === node.id ? null : node.id));
           if (!showSourceDrawer) setShowSourceDrawer(true);
         }}
@@ -1559,20 +2220,94 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               {traceInfo.badgeText}
             </span>
           ) : (
-            node.badge && <span className={`abap-flow-node-badge kind-${node.kind}`}>{node.badge}</span>
+            node.badge && (
+              <span
+                className={`abap-flow-node-badge kind-${node.kind}${
+                  node.queryDetails?.[0] ? ` purpose-${node.queryDetails[0].purposeKind}` : ''
+                }`}
+              >
+                {node.badge}
+              </span>
+            )
           )}
         </div>
-        {node.subtitle && (
-          <div className="abap-flow-node-sub" title={node.subtitle}>
-            {traceInfo?.detail?.resolvedMessage || node.subtitle}
-          </div>
-        )}
+        {(() => {
+          let displaySub = traceInfo?.detail?.resolvedMessage || node.subtitle || '';
+          let isAiSub = false;
+
+          // Layer 1: Live DD02T table names
+          if ((node.kind === 'table_read' || node.kind === 'table_write') && liveEnrich?.tableLabels?.[node.title]) {
+            const liveLbl = liveEnrich.tableLabels[node.title];
+            displaySub = displaySub
+              ? displaySub.replace(/^(?:自定义 Z\* 表|SAP 数据表)/, liveLbl)
+              : liveLbl;
+          }
+          // Layer 1: Live TFTIT Function Module descriptions
+          if (node.kind === 'bapi_out' && liveEnrich?.fmLabels?.[node.title]) {
+            displaySub = liveEnrich.fmLabels[node.title];
+          }
+          // Layer 1: Live T100 error message texts & TEXT-* symbols
+          if (node.kind === 'error_out') {
+            const parsedMsg = parseAbapMessageCode(node.messageCode || node.title);
+            if (parsedMsg && liveEnrich?.messageTexts?.[parsedMsg.key]) {
+              displaySub = liveEnrich.messageTexts[parsedMsg.key];
+            } else if (
+              node.errorDetails?.[0]?.textSymbolId &&
+              liveEnrich?.textSymbols?.[node.errorDetails[0].textSymbolId]
+            ) {
+              const symTxt = liveEnrich.textSymbols[node.errorDetails[0].textSymbolId];
+              displaySub = `${symTxt}${node.errorDetails[0].triggerCondition ? ` · ${node.errorDetails[0].triggerCondition}` : ''}`;
+            }
+          }
+          // Layer 3 (AI) -> Layer 2 (Behavior Fingerprint) for macro module cards
+          if (isMacroCard && node.targetUnitId) {
+            const unit = graph.units.find((u) => u.id === node.targetUnitId);
+            if (unit) {
+              const unitAi = unitAiMap.get(unit.name.toUpperCase());
+              const overviewNote = overviewAi?.notes?.[unit.name.toUpperCase()];
+              if (unitAi?.purpose) {
+                displaySub = unitAi.purpose;
+                isAiSub = true;
+              } else if (overviewNote) {
+                displaySub = overviewNote;
+                isAiSub = true;
+              } else if (!unit.comment) {
+                const autoSummary = synthesizeUnitBehaviorSummary(unit, graph, liveEnrich);
+                if (autoSummary) displaySub = autoSummary;
+              }
+            }
+          }
+          // Layer 3 (AI line note) for detail flow nodes
+          if (!isMacroCard && node.lane === 'center' && node.unitId) {
+            const unit = graph.units.find((u) => u.id === node.unitId);
+            const unitAi = unit ? unitAiMap.get(unit.name.toUpperCase()) : undefined;
+            const lineNote = unitAi?.notes?.[`L${node.startLine}`];
+            if (lineNote) {
+              displaySub = lineNote;
+              isAiSub = true;
+            }
+          }
+
+          if (!displaySub) return null;
+          return (
+            <div className={`abap-flow-node-sub ${isAiSub ? 'ai-annotated' : ''}`} title={displaySub}>
+              {isAiSub && <span className="abap-flow-ai-tag">AI</span>}
+              {displaySub}
+            </div>
+          );
+        })()}
         {node.tags && node.tags.length > 0 && (
           <div className="abap-flow-node-tags">
             {node.tags.map((tg) => (
               <span
                 key={tg}
-                className={`abap-flow-mini-tag ${tg.startsWith('报错') ? 'err' : tg.startsWith('写表') ? 'ok' : ''}`}
+                className={`abap-flow-mini-tag ${
+                  tg.startsWith('报错') || tg === '未检返回' || tg === '未见 COMMIT' || tg === '接口软报错'
+                    ? 'err'
+                    : tg.startsWith('写表') || tg === '含 COMMIT'
+                      ? 'ok'
+                      : ''
+                }`}
               >
                 {tg}
               </span>
@@ -1581,7 +2316,20 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
         )}
         <div className="abap-flow-node-foot">
           <span className="abap-flow-node-line">
-            {originInfo ? `${originInfo.file}:L${originInfo.originalLine}` : `L${node.startLine}${node.endLine > node.startLine ? `-${node.endLine}` : ''}`}
+            {node.kind === 'table_read' && node.queryDetails && node.queryDetails.length > 1
+              ? (() => {
+                  const uniqueLines = [...new Set(node.queryDetails.map((q) => q.startLine))];
+                  const fmt = (ln: number) => {
+                    const o = lineOrigins?.[ln - 1];
+                    return o ? `L${o.originalLine}` : `L${ln}`;
+                  };
+                  return uniqueLines.length <= 2
+                    ? uniqueLines.map(fmt).join(', ')
+                    : `${fmt(uniqueLines[0])} +${uniqueLines.length - 1}`;
+                })()
+              : originInfo
+                ? `${originInfo.file}:L${originInfo.originalLine}`
+                : `L${node.startLine}${node.endLine > node.startLine ? `-${node.endLine}` : ''}`}
           </span>
           {node.riskHint && <span className="abap-flow-node-risk">{node.riskHint}</span>}
           {node.targetUnitId && (
@@ -1608,6 +2356,21 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               查表
             </button>
           )}
+          {node.kind === 'bapi_out' &&
+            !sourceMeta.isDemo &&
+            !/^BAPI_TRANSACTION_/i.test(node.title) && (
+              <button
+                type="button"
+                className="abap-flow-inline-act"
+                title={`穿透查看 ${node.title} 内部源码逻辑`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleDrillIntoFunction(node.title);
+                }}
+              >
+                穿透 →
+              </button>
+            )}
         </div>
       </div>
     );
@@ -1770,6 +2533,49 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
 
         <div className="abap-flow-toolbar-right">
           {toastMsg && <span className="abap-flow-toast">{toastMsg}</span>}
+          {llmModelOptions.length > 1 && (
+            <CustomSelect
+              minTriggerWidth={108}
+              maxTriggerWidth={175}
+              menuMinWidth={220}
+              options={llmModelOptions}
+              value={selectedLlmKey}
+              onChange={setSelectedLlmKey}
+              title="选择用于按需解读的 DSH 模型（默认优先省 Token 模型）"
+            />
+          )}
+          <button
+            type="button"
+            className={`abap-diff-btn sm ${overviewAi ? 'active' : 'primary'}`}
+            disabled={aiExplainRunningKey === overviewAiKey}
+            title="直接调用 DSH 模型，仅发送精简骨架（约 400 Token）生成程序总览与各模块标注"
+            onClick={() =>
+              void runAiExplain(
+                {
+                  scope: 'overview',
+                  targetName: '__OVERVIEW__',
+                  codeSlice: overviewSkeleton,
+                },
+                Boolean(overviewAi),
+              )
+            }
+          >
+            {aiExplainRunningKey === overviewAiKey
+              ? '解读中...'
+              : overviewAi
+                ? '刷新 AI 概览'
+                : 'AI 概览'}
+          </button>
+          {aiCacheList.length > 0 && (
+            <button
+              type="button"
+              className="abap-diff-btn sm ghost"
+              title={`已缓存 ${aiCacheList.length} 条 AI 解读（约 ${formatBytesCompact(aiCacheTotalBytes)}），点击管理或清理`}
+              onClick={() => setAiCacheModalOpen(true)}
+            >
+              AI 缓存 ({aiCacheList.length})
+            </button>
+          )}
           <button type="button" className="abap-diff-btn sm" onClick={() => void handleCopyMermaid()}>
             Mermaid
           </button>
@@ -1779,7 +2585,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           {onCopyPrompt && (
             <button
               type="button"
-              className="abap-diff-btn sm primary"
+              className="abap-diff-btn sm"
               onClick={() =>
                 onCopyPrompt(
                   buildAbapFlowAiSpecPrompt(graph, sourceText),
@@ -1787,7 +2593,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                 )
               }
             >
-              生成业务说明
+              复制说明指令
             </button>
           )}
         </div>
@@ -1874,9 +2680,32 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
       {/* Row 2: Single-Row Clean Navigation Bar */}
       <div className="abap-flow-subbar">
         <div className="abap-flow-unit-tabs">
+          {drillHistory.length > 0 && (
+            <button
+              type="button"
+              className="abap-diff-btn sm"
+              onClick={handlePopDrillHistory}
+              title="返回上一层调用方对象"
+            >
+              ← 返回 {drillHistory[drillHistory.length - 1].objectName}
+            </button>
+          )}
           <strong className="abap-flow-obj-title">
             {graph.objectType} {graph.objectName}
           </strong>
+          {liveEnrich?.programTitle && (
+            <span className="abap-flow-obj-desc" title={liveEnrich.programTitle}>
+              {liveEnrich.programTitle}
+            </span>
+          )}
+          {liveEnrich?.tcodes && liveEnrich.tcodes.length > 0 && (
+            <span
+              className="abap-detective-chip-mono"
+              title={liveEnrich.tcodes.map((t) => (t.text ? `${t.tcode} · ${t.text}` : t.tcode)).join('\n')}
+            >
+              {liveEnrich.tcodes.slice(0, 2).map((t) => t.tcode).join(' / ')}
+            </span>
+          )}
           {graph.isDemo && <span className="abap-detective-badge demo">演示</span>}
           {loadingSource && <span className="abap-detective-chip-mono">加载中...</span>}
 
@@ -1924,6 +2753,17 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                   }}
                 >
                   漏单排查
+                </button>
+                <button
+                  type="button"
+                  className={`abap-diff-seg-btn ${viewMode === 'value_trace' ? 'active' : ''}`}
+                  onClick={() => {
+                    setViewMode('value_trace');
+                    setSelectedNodeId(null);
+                    setDeclSelection(null);
+                  }}
+                >
+                  字段溯源
                 </button>
               </>
             )}
@@ -2014,11 +2854,70 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               >
                 模拟运行
               </button>
+
+              <div className="abap-flow-lineage-bar">
+                <input
+                  type="text"
+                  className="abap-diff-search"
+                  style={{ width: 108, height: 26, paddingLeft: 8, fontSize: 11.5, fontFamily: 'var(--abap-mono)' }}
+                  placeholder="字段追踪"
+                  value={lineageQuery}
+                  onChange={(e) => {
+                    setLineageQuery(e.target.value.toUpperCase());
+                    if (e.target.value.trim()) {
+                      setSelectedNodeId(null);
+                      setShowSourceDrawer(true);
+                    }
+                  }}
+                />
+                {lineageFieldOptions.length > 0 && (
+                  <CustomSelect
+                    minTriggerWidth={56}
+                    menuMinWidth={160}
+                    placeholder="字段"
+                    options={lineageFieldOptions}
+                    value={lineageFieldOptions.some((o) => o.value === lineageQuery.trim().toUpperCase()) ? lineageQuery.trim().toUpperCase() : ''}
+                    onChange={(v) => {
+                      if (v) {
+                        setLineageQuery(v);
+                        setSelectedNodeId(null);
+                        setShowSourceDrawer(true);
+                      }
+                    }}
+                  />
+                )}
+                {lineageQuery && (
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm ghost"
+                    style={{ padding: '0 5px' }}
+                    onClick={() => {
+                      setLineageQuery('');
+                      setInspectorFocusRange(null);
+                    }}
+                    title="清除字段高亮"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
             </>
           )}
         </div>
 
         <div className="abap-flow-metrics">
+          {graph.externalPerforms.length > 0 &&
+            ((bundle?.kind === 'FUGR' && bundle.activeMemberKey.startsWith('FUNC:') && bundle.includes.some((i) => isLogicInclude(i))) ||
+              (bundle?.kind === 'PROG' && bundle.activeScope !== '__MERGED__')) && (
+              <button
+                type="button"
+                className="abap-flow-risk-pill warn"
+                title={`发现 ${graph.externalPerforms.length} 个未展开外部子例程：${graph.externalPerforms.map((e) => e.formName).join(', ')}`}
+                onClick={handleExpandExternalPerforms}
+              >
+                + 展开 {graph.externalPerforms.length} 个外部 FORM
+              </button>
+            )}
           <span className="abap-flow-stat">读表 {graph.stats.readTables}</span>
           {graph.stats.writeTables > 0 && (
             <span className="abap-flow-stat">写表 {graph.stats.writeTables}</span>
@@ -2103,34 +3002,41 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           <div className="abap-flow-tracebar-row">
             <div className="abap-flow-trace-inputs">
               {traceParamSpecs.length > 0 ? (
-                traceParamSpecs.map((p) => (
-                  <label key={p.name} className="abap-flow-trace-field" title={p.label || p.fieldRef || p.name}>
-                    <span className="abap-flow-trace-fname">{p.name}</span>
-                    {p.kind === 'CHECKBOX' ? (
-                      <input
-                        type="checkbox"
-                        checked={traceInputs[p.name] === 'X'}
-                        onChange={(e) =>
-                          setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.checked ? 'X' : '' }))
-                        }
-                      />
-                    ) : (
-                      <input
-                        type="text"
-                        className="abap-diff-search"
-                        style={{ width: p.kind === 'SELOPT' ? 116 : 84, height: 24, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
-                        placeholder={p.label || p.name}
-                        value={traceInputs[p.name] ?? ''}
-                        onChange={(e) =>
-                          setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.value.toUpperCase() }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void handleRunTrace();
-                        }}
-                      />
-                    )}
-                  </label>
-                ))
+                traceParamSpecs.map((p) => {
+                  const zhLabel = resolveTraceParamLabel(p);
+                  return (
+                    <label
+                      key={p.name}
+                      className="abap-flow-trace-field"
+                      title={zhLabel ? `${p.name} · ${zhLabel}` : p.fieldRef || p.name}
+                    >
+                      <span className="abap-flow-trace-fname">{zhLabel || p.name}</span>
+                      {p.kind === 'CHECKBOX' ? (
+                        <input
+                          type="checkbox"
+                          checked={traceInputs[p.name] === 'X'}
+                          onChange={(e) =>
+                            setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.checked ? 'X' : '' }))
+                          }
+                        />
+                      ) : (
+                        <input
+                          type="text"
+                          className="abap-diff-search"
+                          style={{ width: p.kind === 'SELOPT' ? 116 : 84, height: 24, paddingLeft: 7, fontFamily: 'var(--abap-mono)', fontSize: 11.5 }}
+                          placeholder={zhLabel ? p.name : ''}
+                          value={traceInputs[p.name] ?? ''}
+                          onChange={(e) =>
+                            setTraceInputs((prev) => ({ ...prev, [p.name]: e.target.value.toUpperCase() }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') void handleRunTrace();
+                          }}
+                        />
+                      )}
+                    </label>
+                  );
+                })
               ) : (
                 <span style={{ fontSize: 11.5, color: 'var(--abap-text-3)' }}>
                   无入口参数，可直接运行
@@ -2287,6 +3193,26 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               if (!showSourceDrawer) setShowSourceDrawer(true);
             }}
             onOpenTable={onOpenTableInBusiness}
+            textPool={activeTextPool}
+            tableLabels={liveEnrich?.tableLabels}
+          />
+        ) : viewMode === 'value_trace' ? (
+          <AbapFieldValueTraceView
+            serverName={sourceMeta.serverName || selectedServer}
+            objectName={graph.objectName}
+            sourceText={sourceText}
+            isDemo={sourceMeta.isDemo}
+            lineOrigins={lineOrigins}
+            inputs={traceInputs}
+            initialField={valueTraceInitialField}
+            selectedLine={declSelection?.startLine ?? null}
+            onSelectRange={(startLine, endLine, title, detail) => {
+              setDeclSelection({ startLine, endLine, title, detail });
+              if (!showSourceDrawer) setShowSourceDrawer(true);
+            }}
+            onOpenTable={onOpenTableInBusiness}
+            textPool={activeTextPool}
+            tableLabels={liveEnrich?.tableLabels}
           />
         ) : viewMode === 'screen' ? (
           <AbapSelectionScreenPreview
@@ -2353,7 +3279,10 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           onMouseUp={handleCanvasMouseUp}
           onMouseLeave={handleCanvasMouseUp}
           onWheel={handleCanvasWheel}
-          onClick={() => setSelectedNodeId(null)}
+          onClick={() => {
+            setSelectedNodeId(null);
+            setInspectorFocusRange(null);
+          }}
         >
           <div
             className="abap-flow-stage"
@@ -2490,49 +3419,510 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               onMouseDown={handleDrawerResizeStart}
               onDoubleClick={handleDrawerWidthReset}
             />
-            <div className="abap-flow-drawer" style={{ width: drawerWidth }}>
+            <div ref={drawerElRef} className="abap-flow-drawer" style={{ width: drawerWidth }}>
             <div className="abap-flow-drawer-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                 <strong style={{ fontFamily: 'var(--abap-mono)', fontSize: 12 }}>
                   {selectedOriginFile || graph.objectName}
                 </strong>
                 <span className="abap-detective-chip-mono">{graph.totalLines} 行</span>
-                {(selectedNode || declSelection) && (
+                {(inspectorFocusRange || selectedNode || declSelection) && (
                   <span className="abap-detective-parsed-pill">
                     L
-                    {selectedNode
-                      ? (lineOrigins?.[selectedNode.startLine - 1]?.originalLine ?? selectedNode.startLine)
-                      : declSelection!.startLine}
+                    {inspectorFocusRange
+                      ? (lineOrigins?.[inspectorFocusRange.startLine - 1]?.originalLine ??
+                        inspectorFocusRange.startLine)
+                      : selectedNode
+                        ? (lineOrigins?.[selectedNode.startLine - 1]?.originalLine ?? selectedNode.startLine)
+                        : declSelection!.startLine}
                   </span>
                 )}
               </div>
-              <button
-                type="button"
-                className="abap-diff-btn sm ghost"
-                onClick={() => setShowSourceDrawer(false)}
-              >
-                ✕
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                {(selectedNode || lineageResult || declSelection || overviewAi || graph.queries.length > 0 || graph.calls.length > 0 || graph.errors.length > 0) && (
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm ghost"
+                    onClick={() => setInspectorCollapsed((v) => !v)}
+                    title={inspectorCollapsed ? '展开上方明细区' : '收起上方明细区，放大源码视图'}
+                  >
+                    {inspectorCollapsed ? '展开明细' : '收起明细'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="abap-diff-btn sm ghost"
+                  onClick={() => setShowSourceDrawer(false)}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
-            {selectedNode ? (
-              <div className={`abap-flow-inspector kind-${selectedNode.kind}`}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <strong style={{ fontSize: 12 }}>{selectedNode.title}</strong>
-                  {selectedNode.badge && (
-                    <span className={`abap-flow-node-badge kind-${selectedNode.kind}`}>
-                      {selectedNode.badge}
-                    </span>
-                  )}
+            {inspectorCollapsed ? (
+              selectedNode && (
+                <div className="abap-flow-inspector-slim" onClick={() => setInspectorCollapsed(false)}>
+                  <strong style={{ fontSize: 11.5 }}>{selectedNode.title}</strong>
+                  <span className="abap-flow-slim-stats">
+                    {[
+                      selectedNode.queryDetails?.length ? `取数 ${selectedNode.queryDetails.length}` : '',
+                      selectedNode.callDetails?.length ? `接口 ${selectedNode.callDetails.length}` : '',
+                      selectedNode.writeDetails?.length ? `写库 ${selectedNode.writeDetails.length}` : '',
+                      selectedNode.errorDetails?.length ? `报错 ${selectedNode.errorDetails.length}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || '点击展开明细'}
+                  </span>
                 </div>
-                {selectedNode.subtitle && (
-                  <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>
-                    {selectedNode.subtitle}
+              )
+            ) : selectedNode ? (
+              <div
+                className={`abap-flow-inspector kind-${selectedNode.kind}`}
+                style={{ maxHeight: inspectorHeight }}
+              >
+                {(() => {
+                  const aiTarget = getAiTargetForNode(selectedNode);
+                  const nodeAiKey = computeAiCacheKey(aiTarget.scope, aiTarget.targetName, aiTarget.codeSlice);
+                  const nodeAi = aiExplainCache[nodeAiKey]?.result ?? null;
+                  const isRunningThis = aiExplainRunningKey === nodeAiKey;
+                  const fromCache = aiHitCacheKey === nodeAiKey;
+                  const detailTabs = [
+                    selectedNode.queryDetails?.length
+                      ? { key: 'queries', label: `取数 ${selectedNode.queryDetails.length}`, tone: '' }
+                      : null,
+                    selectedNode.interfaceParams?.length
+                      ? { key: 'params', label: `参数 ${selectedNode.interfaceParams.length}`, tone: '' }
+                      : null,
+                    selectedNode.callDetails?.length
+                      ? { key: 'calls', label: `接口 ${selectedNode.callDetails.length}`, tone: '' }
+                      : null,
+                    selectedNode.writeDetails?.length
+                      ? { key: 'writes', label: `写库 ${selectedNode.writeDetails.length}`, tone: '' }
+                      : null,
+                    selectedNode.errorDetails?.length
+                      ? { key: 'errors', label: `报错 ${selectedNode.errorDetails.length}`, tone: 'err' }
+                      : null,
+                    selectedNode.externalPerforms?.length
+                      ? { key: 'extPerforms', label: `外部 FORM ${selectedNode.externalPerforms.length}`, tone: 'warn' }
+                      : null,
+                  ].filter((x): x is { key: string; label: string; tone: string } => Boolean(x));
+
+                  return (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <strong style={{ fontSize: 12 }}>{selectedNode.title}</strong>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <button
+                            type="button"
+                            className={`abap-flow-inline-act ${nodeAi ? 'active' : ''}`}
+                            disabled={isRunningThis}
+                            title="只发送当前选中模块/片段的精简代码给 DSH 模型，极省 Token"
+                            onClick={() => void runAiExplain(aiTarget, Boolean(nodeAi))}
+                          >
+                            {isRunningThis ? '解读中...' : nodeAi ? '重析' : 'AI 解读'}
+                          </button>
+                          {selectedNode.badge && (
+                            <span className={`abap-flow-node-badge kind-${selectedNode.kind}`}>
+                              {selectedNode.badge}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {aiExplainError && (
+                        <div className="abap-flow-ai-err">{aiExplainError}</div>
+                      )}
+                      {nodeAi && (
+                        <div className="abap-flow-ai-card">
+                          <div className="abap-flow-ai-head">
+                            <span className="abap-flow-ai-tag">AI 解读</span>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <span className="abap-flow-ai-meta">
+                                {nodeAi.model}
+                                {' · '}
+                                {fromCache
+                                  ? '命中缓存 0 tok'
+                                  : `${nodeAi.usage?.totalTokens ?? nodeAi.usage?.estimatedPromptTokens ?? '-'} tok`}
+                              </span>
+                              <button
+                                type="button"
+                                className="abap-flow-inline-act"
+                                title="清除此条 AI 缓存"
+                                onClick={() => deleteAiCacheEntry(nodeAiKey)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                          <div className="abap-flow-ai-purpose">{nodeAi.purpose}</div>
+                          {nodeAi.steps.length > 0 && (
+                            <ol className="abap-flow-ai-steps">
+                              {nodeAi.steps.map((s, si) => (
+                                <li key={si}>{s}</li>
+                              ))}
+                            </ol>
+                          )}
+                          {nodeAi.gotcha && (
+                            <div className="abap-flow-ai-gotcha">注意：{nodeAi.gotcha}</div>
+                          )}
+                        </div>
+                      )}
+                      {selectedNode.subtitle && (
+                        <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>
+                          {selectedNode.subtitle}
+                        </div>
+                      )}
+                      {selectedNode.riskHint && (
+                        <div style={{ fontSize: 11, color: 'var(--abap-warn, #d97706)', fontWeight: 600 }}>
+                          {selectedNode.riskHint}
+                        </div>
+                      )}
+                      {detailTabs.length > 0 && (
+                        <div className="abap-flow-detail-tabbar">
+                          <div className="abap-flow-overview-tabs">
+                            {detailTabs.map((tb) => (
+                              <button
+                                key={tb.key}
+                                type="button"
+                                className={`abap-flow-ov-tab ${tb.tone} ${activeDetailTab === tb.key ? 'active' : ''}`}
+                                onClick={() => toggleDetailTab(tb.key)}
+                                title={activeDetailTab === tb.key ? '再次点击收起' : `查看 ${tb.label}`}
+                              >
+                                {tb.label}
+                              </button>
+                            ))}
+                          </div>
+                          {activeDetailTab === 'queries' && selectedNode.queryDetails && selectedNode.queryDetails.length > 0 && (
+                            <button
+                              type="button"
+                              className="abap-flow-inline-act"
+                              onClick={() => {
+                                void (async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(
+                                      formatQueriesAsMarkdownTable(
+                                        `${graph.objectName} · ${selectedNode.title}`,
+                                        selectedNode.queryDetails!,
+                                      ),
+                                    );
+                                    flashToast('已复制取数表');
+                                  } catch {
+                                    // ignore clipboard error
+                                  }
+                                })();
+                              }}
+                            >
+                              复制取数表
+                            </button>
+                          )}
+                          {activeDetailTab === 'extPerforms' &&
+                            ((bundle?.kind === 'FUGR' && bundle.activeMemberKey.startsWith('FUNC:')) ||
+                              (bundle?.kind === 'PROG' && bundle.activeScope !== '__MERGED__')) && (
+                              <button
+                                type="button"
+                                className="abap-flow-inline-act"
+                                onClick={() => void handleExpandExternalPerforms()}
+                              >
+                                + 合并 F01
+                              </button>
+                            )}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+                {activeDetailTab === 'queries' && selectedNode.queryDetails && selectedNode.queryDetails.length > 0 && (() => {
+                  const qList: AbapTableQueryDetail[] = selectedNode.queryDetails;
+                  const showTableTag = selectedNode.kind !== 'table_read';
+                  return (
+                    <div className="abap-flow-qdet-list" style={{ marginTop: 2 }}>
+                        {qList.map((q) => {
+                          const dispLine = lineOrigins?.[q.startLine - 1]?.originalLine ?? q.startLine;
+                          const isFocused = inspectorFocusRange?.startLine === q.startLine;
+                          const resolvedTblLbl = liveEnrich?.tableLabels?.[q.table] || q.tableLabel;
+                          return (
+                            <div
+                              key={q.id}
+                              className={`abap-flow-qdet-item ${isFocused ? 'active' : ''}`}
+                              onClick={() =>
+                                setInspectorFocusRange({ startLine: q.startLine, endLine: q.endLine })
+                              }
+                            >
+                              <div className="abap-flow-qdet-top">
+                                {showTableTag && (
+                                  <span className="abap-flow-qdet-tbl" title={resolvedTblLbl}>
+                                    {q.table}
+                                  </span>
+                                )}
+                                <span className="abap-detective-chip-mono">L{dispLine}</span>
+                                <span className={`abap-flow-node-badge purpose-${q.purposeKind}`}>
+                                  {q.purposeLabel}
+                                </span>
+                                <span className="abap-flow-qdet-mode">
+                                  {q.mode === 'SINGLE'
+                                    ? '单条'
+                                    : q.mode === 'JOIN'
+                                      ? `JOIN ${q.joinedTables.join('+')}`
+                                      : q.mode === 'FAE'
+                                        ? `FAE ${q.forAllEntries || ''}`
+                                        : '批量'}
+                                </span>
+                              </div>
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">取数</span>
+                                <span className="abap-flow-qdet-v mono">
+                                  {q.fieldsSummary}
+                                  {q.intoTarget ? (
+                                    <>
+                                      {' → '}
+                                      <button
+                                        type="button"
+                                        className="abap-flow-inline-act"
+                                        style={{ fontFamily: 'var(--abap-mono)' }}
+                                        title={`追踪 ${q.intoTarget} 全链路`}
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          setLineageQuery(q.intoTarget!.split(',')[0].trim());
+                                          setSelectedNodeId(null);
+                                        }}
+                                      >
+                                        {q.intoTarget}
+                                      </button>
+                                    </>
+                                  ) : null}
+                                </span>
+                              </div>
+                              {q.whereClause && (
+                                <div className="abap-flow-qdet-row">
+                                  <span className="abap-flow-qdet-k">条件</span>
+                                  <span className="abap-flow-qdet-v mono">{q.whereClause}</span>
+                                </div>
+                              )}
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">目的</span>
+                                <span className="abap-flow-qdet-v">{q.purposeReason}</span>
+                              </div>
+                              {q.usages.length > 0 && (
+                                <div className="abap-flow-qdet-usages">
+                                  <span className="abap-flow-qdet-k">去向</span>
+                                  <div className="abap-flow-qdet-chips">
+                                    {q.usages.map((u, uIdx) => {
+                                      const uDispLine = lineOrigins?.[u.line - 1]?.originalLine ?? u.line;
+                                      return (
+                                        <button
+                                          key={`${q.id}-u-${uIdx}`}
+                                          type="button"
+                                          className={`abap-flow-qdet-chip u-${u.kind}`}
+                                          onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            setInspectorFocusRange({ startLine: u.line, endLine: u.line });
+                                          }}
+                                          title={`定位到 L${uDispLine}`}
+                                        >
+                                          L{uDispLine} {u.summary}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  );
+                })()}
+                {activeDetailTab === 'params' && selectedNode.interfaceParams && selectedNode.interfaceParams.length > 0 && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 2 }}>
+                      {selectedNode.interfaceParams.map((ip) => (
+                        <div
+                          key={`${ip.direction}-${ip.name}`}
+                          className="abap-flow-qdet-item"
+                          onClick={() => setInspectorFocusRange({ startLine: ip.line, endLine: ip.line })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{ip.name}</span>
+                            <span className="abap-detective-chip-mono">{ip.direction}</span>
+                            {ip.typeName && <span className="abap-flow-qdet-mode">{ip.typeName}</span>}
+                            <button
+                              type="button"
+                              className="abap-flow-inline-act"
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                setLineageQuery(ip.name);
+                                setSelectedNodeId(null);
+                              }}
+                            >
+                              追踪
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                   </div>
                 )}
-                {selectedNode.riskHint && (
-                  <div style={{ fontSize: 11, color: 'var(--abap-warn, #d97706)', fontWeight: 600 }}>
-                    {selectedNode.riskHint}
+                {activeDetailTab === 'calls' && selectedNode.callDetails && selectedNode.callDetails.length > 0 && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 2 }}>
+                      {selectedNode.callDetails.map((c: AbapCallDetail) => {
+                        const dispLine = lineOrigins?.[c.startLine - 1]?.originalLine ?? c.startLine;
+                        const isFocused = inspectorFocusRange?.startLine === c.startLine;
+                        return (
+                          <div
+                            key={c.id}
+                            className={`abap-flow-qdet-item ${isFocused ? 'active' : ''}`}
+                            onClick={() =>
+                              setInspectorFocusRange({ startLine: c.startLine, endLine: c.endLine })
+                            }
+                          >
+                            <div className="abap-flow-qdet-top">
+                              <span className="abap-flow-qdet-tbl">{c.targetName}</span>
+                              <span className="abap-detective-chip-mono">L{dispLine}</span>
+                              {c.destination && (
+                                <span className="abap-flow-node-badge purpose-interface_payload">
+                                  RFC:{c.destination}
+                                </span>
+                              )}
+                              <span
+                                className={`abap-flow-node-badge ${c.hasErrorCheck ? 'purpose-enrichment' : 'purpose-validation'}`}
+                              >
+                                {c.errorHandling}
+                              </span>
+                              {!sourceMeta.isDemo && !/^BAPI_TRANSACTION_/i.test(c.targetName) && (
+                                <button
+                                  type="button"
+                                  className="abap-flow-inline-act"
+                                  style={{ marginLeft: 'auto' }}
+                                  onClick={(ev) => {
+                                    ev.stopPropagation();
+                                    void handleDrillIntoFunction(c.targetName);
+                                  }}
+                                >
+                                  穿透源码 →
+                                </button>
+                              )}
+                            </div>
+                            {c.exporting.length > 0 && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">传入</span>
+                                <span className="abap-flow-qdet-v mono">
+                                  {c.exporting.map((b) => `${b.param}=${b.value}`).join(', ')}
+                                </span>
+                              </div>
+                            )}
+                            {c.tables.length > 0 && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">表参</span>
+                                <span className="abap-flow-qdet-v mono">
+                                  {c.tables.map((b) => `${b.param}=${b.value}`).join(', ')}
+                                </span>
+                              </div>
+                            )}
+                            {c.importing.length > 0 && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">回传</span>
+                                <span className="abap-flow-qdet-v mono">
+                                  {c.importing.map((b) => `${b.param}=${b.value}`).join(', ')}
+                                </span>
+                              </div>
+                            )}
+                            {c.changing.length > 0 && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">变更</span>
+                                <span className="abap-flow-qdet-v mono">
+                                  {c.changing.map((b) => `${b.param}=${b.value}`).join(', ')}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+                {activeDetailTab === 'writes' && selectedNode.writeDetails && selectedNode.writeDetails.length > 0 && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 2 }}>
+                      {selectedNode.writeDetails.map((w: AbapWriteDetail) => {
+                        const dispLine = lineOrigins?.[w.startLine - 1]?.originalLine ?? w.startLine;
+                        return (
+                          <div
+                            key={w.id}
+                            className="abap-flow-qdet-item"
+                            onClick={() => setInspectorFocusRange({ startLine: w.startLine, endLine: w.endLine })}
+                          >
+                            <div className="abap-flow-qdet-top">
+                              <span className="abap-flow-qdet-tbl">{w.op} {w.table}</span>
+                              <span className="abap-detective-chip-mono">L{dispLine}</span>
+                              <span className={`abap-flow-node-badge ${w.hasCommitAfter ? 'purpose-enrichment' : 'purpose-validation'}`}>
+                                {w.hasCommitAfter ? '含 COMMIT' : '未见 COMMIT'}
+                              </span>
+                            </div>
+                            {w.sourceVar && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">来源</span>
+                                <span className="abap-flow-qdet-v mono">FROM {w.sourceVar}</span>
+                              </div>
+                            )}
+                            {w.setClause && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">更新</span>
+                                <span className="abap-flow-qdet-v mono">SET {w.setClause}</span>
+                              </div>
+                            )}
+                            {w.whereClause && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">条件</span>
+                                <span className="abap-flow-qdet-v mono">{w.whereClause}</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+                {activeDetailTab === 'errors' && selectedNode.errorDetails && selectedNode.errorDetails.length > 0 && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 2 }}>
+                      {selectedNode.errorDetails.map((er: AbapErrorExitDetail) => {
+                        const dispLine = lineOrigins?.[er.startLine - 1]?.originalLine ?? er.startLine;
+                        const resolvedSym = er.textSymbolId ? liveEnrich?.textSymbols?.[er.textSymbolId] : undefined;
+                        return (
+                          <div
+                            key={er.id}
+                            className="abap-flow-qdet-item"
+                            onClick={() => setInspectorFocusRange({ startLine: er.startLine, endLine: er.endLine })}
+                          >
+                            <div className="abap-flow-qdet-top">
+                              <span className="abap-flow-qdet-tbl">{er.code}</span>
+                              <span className="abap-detective-chip-mono">L{dispLine}</span>
+                              <span className="abap-flow-node-badge purpose-validation">
+                                {er.kind === 'SOFT_RETURN' ? '接口软报错' : er.kind === 'EXCEPTION' ? '类异常' : '阻断消息'}
+                              </span>
+                            </div>
+                            {er.triggerCondition && (
+                              <div className="abap-flow-qdet-row">
+                                <span className="abap-flow-qdet-k">触发</span>
+                                <span className="abap-flow-qdet-v mono">{er.triggerCondition}</span>
+                              </div>
+                            )}
+                            <div className="abap-flow-qdet-row">
+                              <span className="abap-flow-qdet-k">说明</span>
+                              <span className="abap-flow-qdet-v">
+                                {resolvedSym ? `${resolvedSym}（${er.detail}）` : er.detail}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+                {activeDetailTab === 'extPerforms' && selectedNode.externalPerforms && selectedNode.externalPerforms.length > 0 && (
+                  <div className="abap-flow-qdet-chips" style={{ marginTop: 2 }}>
+                    {selectedNode.externalPerforms.map((ep) => (
+                      <button
+                        key={`${ep.formName}-${ep.line}`}
+                        type="button"
+                        className="abap-flow-qdet-chip u-call"
+                        onClick={() => setInspectorFocusRange({ startLine: ep.line, endLine: ep.line })}
+                      >
+                        L{ep.line} PERFORM {ep.formName}
+                      </button>
+                    ))}
                   </div>
                 )}
                 {(() => {
@@ -2590,6 +3980,93 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                   );
                 })()}
               </div>
+            ) : lineageResult ? (
+              <div className="abap-flow-inspector" style={{ maxHeight: inspectorHeight }}>
+                <div className="abap-flow-qdet-head">
+                  <span>
+                    字段追踪 · <code style={{ fontFamily: 'var(--abap-mono)' }}>{lineageResult.field}</code> ({lineageResult.steps.length} 处)
+                  </span>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="abap-flow-inline-act"
+                      onClick={() => {
+                        setValueTraceInitialField(lineageResult.field);
+                        setViewMode('value_trace');
+                        setSelectedNodeId(null);
+                        setDeclSelection(null);
+                      }}
+                    >
+                      实值溯源 →
+                    </button>
+                    <button
+                      type="button"
+                      className="abap-flow-inline-act"
+                      onClick={() => {
+                        setLineageQuery('');
+                        setInspectorFocusRange(null);
+                      }}
+                    >
+                      清除
+                    </button>
+                  </div>
+                </div>
+                {lineageResult.steps.length === 0 ? (
+                  <div style={{ fontSize: 11.5, color: 'var(--abap-text-3)', marginTop: 4 }}>
+                    未在当前源码中检索到 {lineageResult.field}
+                  </div>
+                ) : (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 6 }}>
+                    {lineageResult.steps.map((st, idx) => {
+                      const dispLine = lineOrigins?.[st.line - 1]?.originalLine ?? st.line;
+                      const isFocused = inspectorFocusRange?.startLine === st.line;
+                      return (
+                        <div
+                          key={`lin-${st.line}-${idx}`}
+                          className={`abap-flow-qdet-item ${isFocused ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: st.line, endLine: st.line })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span
+                              className={`abap-flow-node-badge ${
+                                st.stage === 'source'
+                                  ? 'purpose-driver_loop'
+                                  : st.stage === 'output'
+                                    ? 'purpose-interface_payload'
+                                    : st.stage === 'error'
+                                      ? 'purpose-validation'
+                                      : 'purpose-enrichment'
+                              }`}
+                            >
+                              {st.stageLabel}
+                            </span>
+                            {st.unitName && <span className="abap-flow-qdet-mode">{st.unitName}</span>}
+                          </div>
+                          <div className="abap-flow-qdet-v mono">{st.summary}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {lineageResult.suggestedNextFields.length > 0 && (
+                  <div className="abap-flow-qdet-usages" style={{ marginTop: 6 }}>
+                    <span className="abap-flow-qdet-k">关联</span>
+                    <div className="abap-flow-qdet-chips">
+                      {lineageResult.suggestedNextFields.map((nf) => (
+                        <button
+                          key={nf}
+                          type="button"
+                          className="abap-flow-qdet-chip"
+                          onClick={() => setLineageQuery(nf)}
+                        >
+                          {nf}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             ) : declSelection ? (
               <div className="abap-flow-inspector">
                 <strong style={{ fontSize: 12 }}>{declSelection.title}</strong>
@@ -2597,13 +4074,292 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                   <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)' }}>{declSelection.detail}</div>
                 )}
               </div>
+            ) : (overviewAi || aiExplainError || graph.queries.length > 0 || graph.calls.length > 0 || graph.errors.length > 0 || graph.hardcodes.length > 0 || graph.risks.length > 0) ? (
+              <div className="abap-flow-inspector" style={{ maxHeight: inspectorHeight }}>
+                {aiExplainError && <div className="abap-flow-ai-err">{aiExplainError}</div>}
+                {overviewAi && (
+                  <div className="abap-flow-ai-card" style={{ marginBottom: 6 }}>
+                    <div className="abap-flow-ai-head">
+                      <span className="abap-flow-ai-tag">程序 AI 概览</span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <span className="abap-flow-ai-meta">
+                          {overviewAi.model}
+                          {' · '}
+                          {aiHitCacheKey === overviewAiKey
+                            ? '命中缓存 0 tok'
+                            : `${overviewAi.usage?.totalTokens ?? overviewAi.usage?.estimatedPromptTokens ?? '-'} tok`}
+                        </span>
+                        <button
+                          type="button"
+                          className="abap-flow-inline-act"
+                          title="清除程序 AI 概览缓存"
+                          onClick={() => deleteAiCacheEntry(overviewAiKey)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </div>
+                    <div className="abap-flow-ai-purpose">{overviewAi.purpose}</div>
+                    {overviewAi.steps.length > 0 && (
+                      <ol className="abap-flow-ai-steps">
+                        {overviewAi.steps.map((s, si) => (
+                          <li key={si}>{s}</li>
+                        ))}
+                      </ol>
+                    )}
+                    {overviewAi.gotcha && (
+                      <div className="abap-flow-ai-gotcha">注意：{overviewAi.gotcha}</div>
+                    )}
+                  </div>
+                )}
+                <div className="abap-flow-overview-tabs">
+                  <button
+                    type="button"
+                    className={`abap-flow-ov-tab ${drawerOverviewTab === 'queries' ? 'active' : ''}`}
+                    onClick={() => setDrawerOverviewTab((t) => (t === 'queries' ? null : 'queries'))}
+                  >
+                    取数 {graph.queries.length}
+                  </button>
+                  <button
+                    type="button"
+                    className={`abap-flow-ov-tab ${drawerOverviewTab === 'calls' ? 'active' : ''}`}
+                    onClick={() => setDrawerOverviewTab((t) => (t === 'calls' ? null : 'calls'))}
+                  >
+                    接口/写库 {graph.calls.length + graph.writes.length}
+                  </button>
+                  <button
+                    type="button"
+                    className={`abap-flow-ov-tab ${drawerOverviewTab === 'errors' ? 'active' : ''} ${graph.errors.length > 0 ? 'err' : ''}`}
+                    onClick={() => setDrawerOverviewTab((t) => (t === 'errors' ? null : 'errors'))}
+                  >
+                    报错 {graph.errors.length}
+                  </button>
+                  <button
+                    type="button"
+                    className={`abap-flow-ov-tab ${drawerOverviewTab === 'hardcodes' ? 'active' : ''}`}
+                    onClick={() => setDrawerOverviewTab((t) => (t === 'hardcodes' ? null : 'hardcodes'))}
+                  >
+                    常量/硬编码 {graph.hardcodes.length}
+                  </button>
+                  <button
+                    type="button"
+                    className={`abap-flow-ov-tab ${drawerOverviewTab === 'risks' ? 'active' : ''} ${graph.risks.length > 0 ? 'warn' : ''}`}
+                    onClick={() => setDrawerOverviewTab((t) => (t === 'risks' ? null : 'risks'))}
+                  >
+                    风险 {graph.risks.length}
+                  </button>
+                </div>
+
+                {drawerOverviewTab === 'queries' && (
+                  <div className="abap-flow-qdet-wrap">
+                    <div className="abap-flow-qdet-head">
+                      <span>全部取数清单 ({graph.queries.length})</span>
+                      {graph.queries.length > 0 && (
+                        <button
+                          type="button"
+                          className="abap-flow-inline-act"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(
+                                formatQueriesAsMarkdownTable(graph.objectName, graph.queries),
+                              );
+                              setToastMsg('已复制全部取数表');
+                              setTimeout(() => setToastMsg(null), 1800);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                        >
+                          复制取数表
+                        </button>
+                      )}
+                    </div>
+                    <div className="abap-flow-qdet-list">
+                      {graph.queries.map((q) => {
+                        const dispLine = lineOrigins?.[q.startLine - 1]?.originalLine ?? q.startLine;
+                        return (
+                          <div
+                            key={q.id}
+                            className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === q.startLine ? 'active' : ''}`}
+                            onClick={() => setInspectorFocusRange({ startLine: q.startLine, endLine: q.endLine })}
+                          >
+                            <div className="abap-flow-qdet-top">
+                              <span className="abap-flow-qdet-tbl">{q.table}</span>
+                              <span className="abap-detective-chip-mono">L{dispLine}</span>
+                              <span className={`abap-flow-node-badge purpose-${q.purposeKind}`}>{q.purposeLabel}</span>
+                            </div>
+                            <div className="abap-flow-qdet-row">
+                              <span className="abap-flow-qdet-k">取数</span>
+                              <span className="abap-flow-qdet-v mono">
+                                {q.fieldsSummary}
+                                {q.intoTarget ? ` → ${q.intoTarget}` : ''}
+                              </span>
+                            </div>
+                            <div className="abap-flow-qdet-row">
+                              <span className="abap-flow-qdet-k">目的</span>
+                              <span className="abap-flow-qdet-v">{q.purposeReason}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {drawerOverviewTab === 'calls' && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 6 }}>
+                    {graph.calls.map((c) => {
+                      const dispLine = lineOrigins?.[c.startLine - 1]?.originalLine ?? c.startLine;
+                      return (
+                        <div
+                          key={c.id}
+                          className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === c.startLine ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: c.startLine, endLine: c.endLine })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{c.targetName}</span>
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span className={`abap-flow-node-badge ${c.hasErrorCheck ? 'purpose-enrichment' : 'purpose-validation'}`}>
+                              {c.errorHandling}
+                            </span>
+                            {!sourceMeta.isDemo && !/^BAPI_TRANSACTION_/i.test(c.targetName) && (
+                              <button
+                                type="button"
+                                className="abap-flow-inline-act"
+                                style={{ marginLeft: 'auto' }}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  void handleDrillIntoFunction(c.targetName);
+                                }}
+                              >
+                                穿透 →
+                              </button>
+                            )}
+                          </div>
+                          <div className="abap-flow-qdet-v">{c.purposeSummary}</div>
+                        </div>
+                      );
+                    })}
+                    {graph.writes.map((w) => {
+                      const dispLine = lineOrigins?.[w.startLine - 1]?.originalLine ?? w.startLine;
+                      return (
+                        <div
+                          key={w.id}
+                          className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === w.startLine ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: w.startLine, endLine: w.endLine })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{w.op} {w.table}</span>
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span className={`abap-flow-node-badge ${w.hasCommitAfter ? 'purpose-enrichment' : 'purpose-validation'}`}>
+                              {w.hasCommitAfter ? '含 COMMIT' : '未见 COMMIT'}
+                            </span>
+                          </div>
+                          {w.sourceVar && <div className="abap-flow-qdet-v mono">FROM {w.sourceVar}</div>}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {drawerOverviewTab === 'errors' && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 6 }}>
+                    {graph.errors.map((er) => {
+                      const dispLine = lineOrigins?.[er.startLine - 1]?.originalLine ?? er.startLine;
+                      const resolvedSym = er.textSymbolId ? liveEnrich?.textSymbols?.[er.textSymbolId] : undefined;
+                      return (
+                        <div
+                          key={er.id}
+                          className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === er.startLine ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: er.startLine, endLine: er.endLine })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{er.code}</span>
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span className="abap-flow-node-badge purpose-validation">
+                              {er.kind === 'SOFT_RETURN' ? '接口软报错' : er.kind === 'EXCEPTION' ? '类异常' : '阻断消息'}
+                            </span>
+                          </div>
+                          {er.triggerCondition && (
+                            <div className="abap-flow-qdet-row">
+                              <span className="abap-flow-qdet-k">触发</span>
+                              <span className="abap-flow-qdet-v mono">{er.triggerCondition}</span>
+                            </div>
+                          )}
+                          <div className="abap-flow-qdet-v">{resolvedSym || er.detail}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {drawerOverviewTab === 'hardcodes' && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 6 }}>
+                    {graph.hardcodes.map((hc) => {
+                      const dispLine = lineOrigins?.[hc.line - 1]?.originalLine ?? hc.line;
+                      return (
+                        <div
+                          key={hc.id}
+                          className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === hc.line ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: hc.line, endLine: hc.line })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{hc.field}</span>
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span className={`abap-flow-node-badge ${hc.isOrgCritical ? 'purpose-validation' : 'purpose-config_rule'}`}>
+                              {hc.isOrgCritical ? '组织/业务硬编码' : hc.context}
+                            </span>
+                          </div>
+                          <div className="abap-flow-qdet-v mono">{hc.snippet}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {drawerOverviewTab === 'risks' && (
+                  <div className="abap-flow-qdet-list" style={{ marginTop: 6 }}>
+                    {graph.risks.map((rk) => {
+                      const dispLine = lineOrigins?.[rk.line - 1]?.originalLine ?? rk.line;
+                      return (
+                        <div
+                          key={rk.id}
+                          className={`abap-flow-qdet-item ${inspectorFocusRange?.startLine === rk.line ? 'active' : ''}`}
+                          onClick={() => setInspectorFocusRange({ startLine: rk.line, endLine: rk.line })}
+                        >
+                          <div className="abap-flow-qdet-top">
+                            <span className="abap-flow-qdet-tbl">{rk.title}</span>
+                            <span className="abap-detective-chip-mono">L{dispLine}</span>
+                            <span className="abap-flow-node-badge purpose-validation">
+                              {rk.severity === 'err' ? '高危' : '提醒'}
+                            </span>
+                          </div>
+                          <div className="abap-flow-qdet-v">{rk.detail}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             ) : null}
+
+            {!inspectorCollapsed &&
+              (selectedNode || lineageResult || declSelection || overviewAi || aiExplainError || graph.queries.length > 0 || graph.calls.length > 0 || graph.errors.length > 0 || graph.hardcodes.length > 0 || graph.risks.length > 0) && (
+                <div
+                  className={`abap-flow-hresizer ${resizingInspector ? 'active' : ''}`}
+                  role="separator"
+                  aria-orientation="horizontal"
+                  title="上下拖动调整明细区显示高度，双击恢复默认"
+                  onMouseDown={handleInspectorResizeStart}
+                  onDoubleClick={handleInspectorHeightReset}
+                />
+              )}
 
             <SyncedSourceCodeList
               lines={sourceLines}
               lineOrigins={lineOrigins}
-              selectedStart={selectedNode?.startLine ?? declSelection?.startLine ?? null}
-              selectedEnd={selectedNode?.endLine ?? declSelection?.endLine ?? null}
+              selectedStart={inspectorFocusRange?.startLine ?? selectedNode?.startLine ?? declSelection?.startLine ?? null}
+              selectedEnd={inspectorFocusRange?.endLine ?? selectedNode?.endLine ?? declSelection?.endLine ?? null}
               isThrow={selectedNode?.kind === 'throw'}
               showFullSource={showFullSource}
               onExpandFull={() => setShowFullSource(true)}
@@ -2613,6 +4369,91 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           </>
         )}
       </div>
+
+      {/* AI Explain Cache Manager Modal */}
+      {aiCacheModalOpen && (
+        <div className="abap-flow-modal-backdrop" onClick={() => setAiCacheModalOpen(false)}>
+          <div className="abap-flow-modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
+            <div className="abap-flow-drawer-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>AI 解读本地缓存 ({aiCacheList.length}/100)</strong>
+                <span className="abap-detective-chip-mono">
+                  约 {formatBytesCompact(aiCacheTotalBytes)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="abap-diff-btn sm ghost"
+                onClick={() => setAiCacheModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, color: 'var(--abap-text-3)' }}>
+                  仅保存精简 JSON 结论（按源码哈希自动匹配，不存源码）
+                </span>
+                <div style={{ display: 'inline-flex', gap: 6 }}>
+                  {aiCacheList.some((x) => x.objectName === graph.objectName) && (
+                    <button
+                      type="button"
+                      className="abap-diff-btn sm"
+                      onClick={clearAiCacheForCurrentObject}
+                    >
+                      清理当前程序
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm danger"
+                    disabled={aiCacheList.length === 0}
+                    onClick={clearAllAiCache}
+                  >
+                    清空全部
+                  </button>
+                </div>
+              </div>
+
+              <div className="abap-flow-cache-list">
+                {aiCacheList.length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--abap-text-3)', padding: '18px 0', textAlign: 'center' }}>
+                    暂无已缓存的 AI 解读记录
+                  </div>
+                ) : (
+                  aiCacheList.map((item) => (
+                    <div key={item.key} className="abap-flow-cache-row">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 12, fontFamily: 'var(--abap-mono)' }}>{item.objectName}</strong>
+                          <span className="abap-detective-chip-mono">
+                            {item.entry.result.scope === 'overview'
+                              ? '全局概览'
+                              : item.entry.result.targetName || item.entry.result.scope}
+                          </span>
+                          <span style={{ fontSize: 10.5, color: 'var(--abap-text-3)', fontFamily: 'var(--abap-mono)' }}>
+                            {item.entry.result.model} · {formatBytesCompact(item.bytes)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)', marginTop: 2 }}>
+                          {item.entry.result.purpose}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="abap-diff-btn sm ghost"
+                        onClick={() => deleteAiCacheEntry(item.key)}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Favorites Manager Modal */}
       {favModalOpen && (

@@ -1,3 +1,4 @@
+import { traceAbapFieldValue } from '../shared/abap-field-value-tracer.ts';
 import { analyzeAbapLogicFlow } from '../shared/abap-flow-analyzer.ts';
 import { traceAbapLogicFlow } from '../shared/abap-flow-tracer.ts';
 import {
@@ -28,6 +29,7 @@ import {
 } from '../shared/sap-error-detective-helpers.ts';
 import { buildJoinSelectSql, type BuiltJoinSqlFieldMeta } from '../shared/sap-table-relations.ts';
 import type {
+  AbapFieldValueTraceResult,
   AbapFlowTraceResult,
   AbapMissingDocDiagnosisResult,
   SapAppLogEntry,
@@ -53,6 +55,7 @@ import type {
   SapErrorDetectiveResult,
   SapErrorDetectiveStep,
   SapErrorDetectiveVerdict,
+  SapFlowEnrichResult,
   SapErrorEvidenceItem,
   SapErrorMessageMatch,
   SapFunctionDescribeResult,
@@ -233,23 +236,49 @@ export async function getSapTableSchema(
   const serverName = query.serverName.trim();
   const tableName = normalizeTableName(query.tableName);
 
-  const [tabDescRes, fieldsRes] = await Promise.all([
+  const [tabDescRes, fieldsRes, dd03tRes] = await Promise.all([
     runSqlRows(
       ctx,
       serverName,
-      `SELECT ddtext FROM dd02t WHERE tabname = '${tableName}' AND ddlanguage = @sy-langu AND as4local = 'A'`,
+      `SELECT ddtext, ddlanguage FROM dd02t WHERE tabname = '${tableName}' AND ddlanguage IN ('1', 'E') AND as4local = 'A'`,
       5,
     ).catch(() => ({ columns: [], rows: [] })),
     runSqlRows(
       ctx,
       serverName,
-      `SELECT a~fieldname, a~keyflag, a~rollname, a~domname, a~datatype, a~leng, a~position, b~ddtext FROM dd03l AS a LEFT JOIN dd04t AS b ON b~rollname = a~rollname AND b~ddlanguage = @sy-langu AND b~as4local = 'A' WHERE a~tabname = '${tableName}' AND a~as4local = 'A' ORDER BY a~position`,
-      500,
+      `SELECT a~fieldname, a~keyflag, a~rollname, a~domname, a~datatype, a~leng, a~position, b~ddlanguage, b~ddtext, b~scrtext_m FROM dd03l AS a LEFT JOIN dd04t AS b ON b~rollname = a~rollname AND b~ddlanguage IN ('1', 'E') AND b~as4local = 'A' WHERE a~tabname = '${tableName}' AND a~as4local = 'A' ORDER BY a~position`,
+      600,
     ),
+    runSqlRows(
+      ctx,
+      serverName,
+      `SELECT fieldname, ddlanguage, ddtext FROM dd03t WHERE tabname = '${tableName}' AND ddlanguage IN ('1', 'E') AND as4local = 'A'`,
+      400,
+    ).catch(() => ({ columns: [], rows: [] })),
   ]);
 
-  const tableDescRaw = tabDescRes.rows[0]?.DDTEXT;
-  const description = typeof tableDescRaw === 'string' && tableDescRaw.trim() ? tableDescRaw.trim() : undefined;
+  let description: string | undefined;
+  for (const row of tabDescRes.rows) {
+    const txt = typeof row.DDTEXT === 'string' && row.DDTEXT.trim() ? row.DDTEXT.trim() : '';
+    if (!txt) continue;
+    const lang = String(row.DDLANGUAGE ?? '').trim().toUpperCase();
+    if (!description || lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(txt)) {
+      description = txt;
+      if (lang === '1' || lang === 'ZH') break;
+    }
+  }
+
+  // Built-in type custom Z-table field texts stored directly in DD03T (where ROLLNAME is blank)
+  const dd03tMap = new Map<string, string>();
+  for (const row of dd03tRes.rows) {
+    const fn = String(row.FIELDNAME ?? '').trim().toUpperCase();
+    const txt = typeof row.DDTEXT === 'string' && row.DDTEXT.trim() ? row.DDTEXT.trim() : '';
+    if (!fn || !txt) continue;
+    const lang = String(row.DDLANGUAGE ?? '').trim().toUpperCase();
+    if (!dd03tMap.has(fn) || lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(txt)) {
+      dd03tMap.set(fn, txt);
+    }
+  }
 
   const uniqueDomains = Array.from(
     new Set(
@@ -297,11 +326,23 @@ export async function getSapTableSchema(
   }
 
   const fields: SapTableFieldMeta[] = [];
-  const seen = new Set<string>();
+  const fieldByName = new Map<string, SapTableFieldMeta>();
   for (const row of fieldsRes.rows) {
     const fieldName = String(row.FIELDNAME ?? '').trim().toUpperCase();
-    if (!fieldName || fieldName.startsWith('.') || seen.has(fieldName)) continue;
-    seen.add(fieldName);
+    if (!fieldName || fieldName.startsWith('.')) continue;
+    const lang = String(row.DDLANGUAGE ?? '').trim().toUpperCase();
+    const rawDesc =
+      (typeof row.DDTEXT === 'string' && row.DDTEXT.trim() ? row.DDTEXT.trim() : '') ||
+      (typeof row.SCRTEXT_M === 'string' && row.SCRTEXT_M.trim() ? row.SCRTEXT_M.trim() : '') ||
+      dd03tMap.get(fieldName) ||
+      '';
+    const existing = fieldByName.get(fieldName);
+    if (existing) {
+      if (rawDesc && (!existing.description || lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(rawDesc))) {
+        existing.description = rawDesc;
+      }
+      continue;
+    }
     const isKey = String(row.KEYFLAG ?? '').trim().toUpperCase() === 'X';
     const dataElement = String(row.ROLLNAME ?? '').trim().toUpperCase() || undefined;
     const domainName = String(row.DOMNAME ?? '').trim().toUpperCase() || undefined;
@@ -310,8 +351,7 @@ export async function getSapTableSchema(
     const dataType = String(row.DATATYPE ?? '').trim().toUpperCase() || undefined;
     const lenNum = Number(row.LENG);
     const posNum = Number(row.POSITION);
-    const ddtext = typeof row.DDTEXT === 'string' && row.DDTEXT.trim() ? row.DDTEXT.trim() : undefined;
-    fields.push({
+    const meta: SapTableFieldMeta = {
       fieldName,
       isKey,
       ...(dataElement ? { dataElement } : {}),
@@ -320,9 +360,11 @@ export async function getSapTableSchema(
       ...(fixedValues && Object.keys(fixedValues).length > 0 ? { fixedValues } : {}),
       ...(dataType ? { dataType } : {}),
       ...(Number.isFinite(lenNum) && lenNum > 0 ? { length: lenNum } : {}),
-      ...(ddtext ? { description: ddtext } : {}),
+      ...(rawDesc ? { description: rawDesc } : {}),
       position: Number.isFinite(posNum) ? posNum : fields.length + 1,
-    });
+    };
+    fieldByName.set(fieldName, meta);
+    fields.push(meta);
   }
 
   return {
@@ -2998,16 +3040,18 @@ export async function getSapProgramTexts(
     }
   }
 
-  // Optional DDIC fallback labels for referenced TABLE-FIELD pairs (e.g. MARA-MATNR, MARC-WERKS)
+  // Optional DDIC fallback labels for referenced TABLE-FIELD pairs (e.g. MARA-MATNR, ZSDTI005_LOG-ZBTYPE)
+  // and standalone Data Elements / Roll names (e.g. WERKS_D, VBELN_VA, MATNR)
   const ddicLabels: Record<string, string> = {};
-  const rawRefs = (query.fieldRefs ?? [])
-    .map((r) => r.trim().toUpperCase())
-    .filter((r) => /^[A-Z0-9_\/]+-[A-Z0-9_\/]+$/.test(r))
-    .slice(0, 30);
+  const normalizedRefs = [...new Set((query.fieldRefs ?? []).map((r) => r.trim().toUpperCase()))].filter(Boolean).slice(0, 45);
+  const tableFieldRefs = normalizedRefs.filter((r) => /^[A-Z0-9_\/]+-[A-Z0-9_\/]+$/.test(r));
+  const standaloneRollRefs = new Set<string>(
+    normalizedRefs.filter((r) => !r.includes('-') && SAFE_TABLE_NAME_RE.test(r)),
+  );
 
-  if (rawRefs.length > 0) {
+  if (tableFieldRefs.length > 0) {
     const byTable = new Map<string, Set<string>>();
-    for (const ref of rawRefs) {
+    for (const ref of tableFieldRefs) {
       const [tbl, fld] = ref.split('-');
       if (!SAFE_TABLE_NAME_RE.test(tbl) || !SAFE_TABLE_NAME_RE.test(fld)) continue;
       if (!byTable.has(tbl)) byTable.set(tbl, new Set());
@@ -3017,18 +3061,75 @@ export async function getSapProgramTexts(
     await Promise.all(
       tableQueries.map(async ([tbl, fldSet]) => {
         const fldIn = [...fldSet].map((f) => `'${f.replace(/'/g, "''")}'`).join(', ');
-        const sql = `SELECT a~fieldname, b~scrtext_m, b~scrtext_l, b~ddtext FROM dd03l AS a INNER JOIN dd04t AS b ON a~rollname = b~rollname WHERE a~tabname = '${tbl}' AND a~as4local = 'A' AND a~fieldname IN (${fldIn}) AND b~ddlanguage IN ('1', 'E') AND b~as4local = 'A'`;
-        const res = await runSqlRows(ctx, serverName, sql, 40).catch(() => ({ columns: [], rows: [] }));
-        for (const r of res.rows) {
+        const [dd04Res, dd03tRes] = await Promise.all([
+          runSqlRows(
+            ctx,
+            serverName,
+            `SELECT a~fieldname, b~ddlanguage, b~scrtext_m, b~scrtext_l, b~ddtext FROM dd03l AS a INNER JOIN dd04t AS b ON a~rollname = b~rollname WHERE a~tabname = '${tbl}' AND a~as4local = 'A' AND a~fieldname IN (${fldIn}) AND b~ddlanguage IN ('1', 'E') AND b~as4local = 'A'`,
+            60,
+          ).catch(() => ({ columns: [], rows: [] })),
+          runSqlRows(
+            ctx,
+            serverName,
+            `SELECT fieldname, ddlanguage, ddtext FROM dd03t WHERE tabname = '${tbl}' AND as4local = 'A' AND fieldname IN (${fldIn}) AND ddlanguage IN ('1', 'E')`,
+            40,
+          ).catch(() => ({ columns: [], rows: [] })),
+        ]);
+        for (const r of dd04Res.rows) {
           const fn = String(r.FIELDNAME ?? '').trim().toUpperCase();
+          const lang = String(r.DDLANGUAGE ?? '').trim().toUpperCase();
           const txt = cleanSapTextValue(r.SCRTEXT_M || r.SCRTEXT_L || r.DDTEXT || '');
           const key = `${tbl}-${fn}`;
-          if (fn && txt && (!ddicLabels[key] || /[\u4e00-\u9fff]/.test(txt))) {
+          if (fn && txt && (!ddicLabels[key] || lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(txt))) {
+            ddicLabels[key] = txt;
+          }
+        }
+        // Fallback to DD03T for built-in type Z* table fields without a data element
+        for (const r of dd03tRes.rows) {
+          const fn = String(r.FIELDNAME ?? '').trim().toUpperCase();
+          const lang = String(r.DDLANGUAGE ?? '').trim().toUpperCase();
+          const txt = cleanSapTextValue(r.DDTEXT || '');
+          const key = `${tbl}-${fn}`;
+          if (fn && txt && (!ddicLabels[key] || ((lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(txt)) && !/[\u4e00-\u9fff]/.test(ddicLabels[key])))) {
             ddicLabels[key] = txt;
           }
         }
       }),
     );
+
+    // If a TABLE-FIELD ref didn't resolve (e.g. local struct WA_OUT-VBELN), try its field name as a DD04T rollname
+    for (const ref of tableFieldRefs) {
+      if (!ddicLabels[ref]) {
+        const fld = ref.split('-')[1];
+        if (fld && SAFE_TABLE_NAME_RE.test(fld)) standaloneRollRefs.add(fld);
+      }
+    }
+  }
+
+  if (standaloneRollRefs.size > 0) {
+    const rollList = [...standaloneRollRefs].slice(0, 30);
+    const rollIn = rollList.map((r) => `'${r.replace(/'/g, "''")}'`).join(', ');
+    const rollRes = await runSqlRows(
+      ctx,
+      serverName,
+      `SELECT rollname, ddlanguage, scrtext_m, scrtext_l, ddtext FROM dd04t WHERE rollname IN (${rollIn}) AND ddlanguage IN ('1', 'E') AND as4local = 'A'`,
+      80,
+    ).catch(() => ({ columns: [], rows: [] }));
+    for (const r of rollRes.rows) {
+      const rn = String(r.ROLLNAME ?? '').trim().toUpperCase();
+      const lang = String(r.DDLANGUAGE ?? '').trim().toUpperCase();
+      const txt = cleanSapTextValue(r.SCRTEXT_M || r.SCRTEXT_L || r.DDTEXT || '');
+      if (rn && txt && (!ddicLabels[rn] || lang === '1' || lang === 'ZH' || /[\u4e00-\u9fff]/.test(txt))) {
+        ddicLabels[rn] = txt;
+      }
+    }
+    // Backfill unresolved TABLE-FIELD keys from resolved rollname fallback
+    for (const ref of tableFieldRefs) {
+      if (!ddicLabels[ref]) {
+        const fld = ref.split('-')[1];
+        if (fld && ddicLabels[fld]) ddicLabels[ref] = ddicLabels[fld];
+      }
+    }
   }
 
   return {
@@ -4051,6 +4152,317 @@ export async function diagnoseSapMissingDoc(
       validateReadOnlySelectSql(sql, { maxRows: cap });
       const res = await runSqlRows(ctx, serverName, sql, cap);
       return { rows: res.rows };
+    },
+  });
+}
+
+/**
+ * Live read-only enrichment for ABAP Logic Canvas (Layer 1 — Zero-Token SAP Dictionary):
+ * 1. DD02T Chinese/English table descriptions for custom Z* / uncommon tables.
+ * 2. TRDIRT + TSTC/TSTCT program Chinese title and linked transaction codes.
+ * 3. TFTIT Chinese/English short descriptions for called Z* / standard Function Modules.
+ * 4. T100 Chinese/English message texts for MESSAGE e012(zmm) error exits.
+ * 5. TEXT-xxx text pool symbols (supporting both PROG and FUGR -> SAPL<fugr>).
+ */
+export async function enrichSapAbapFlowMetadata(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  input: {
+    serverName: string;
+    tables?: string[];
+    functions?: string[];
+    messages?: Array<{ msgClass: string; msgNo: string }>;
+    programName?: string;
+    functionGroup?: string;
+    textSymbols?: string[];
+  },
+): Promise<SapFlowEnrichResult> {
+  const serverName = input.serverName.trim();
+  const tableLabels: Record<string, string> = {};
+  const fmLabels: Record<string, string> = {};
+  const messageTexts: Record<string, string> = {};
+  const textSymbols: Record<string, string> = {};
+  let programTitle: string | undefined;
+  const tcodes: Array<{ tcode: string; text?: string }> = [];
+
+  const safeTables = [...new Set((input.tables ?? []).map((t) => String(t ?? '').trim().toUpperCase()))]
+    .filter((t) => t && SAFE_TABLE_NAME_RE.test(t))
+    .slice(0, 25);
+
+  const safeFunctions = [...new Set((input.functions ?? []).map((f) => String(f ?? '').trim().toUpperCase()))]
+    .filter((f) => f && SAFE_TABLE_NAME_RE.test(f))
+    .slice(0, 25);
+
+  const safeMessages = (input.messages ?? [])
+    .map((m) => ({
+      msgClass: String(m?.msgClass ?? '').trim().toUpperCase(),
+      msgNo: String(m?.msgNo ?? '').trim().padStart(3, '0'),
+    }))
+    .filter((m) => m.msgClass && SAFE_TABLE_NAME_RE.test(m.msgClass) && /^\d{3}$/.test(m.msgNo))
+    .slice(0, 25);
+
+  const tasks: Promise<void>[] = [];
+
+  // 1. DD02T table descriptions (Chinese-first)
+  if (safeTables.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const inList = safeTables.map((t) => `'${t.replace(/'/g, "''")}'`).join(', ');
+          const sql = `SELECT tabname, ddlanguage, ddtext FROM dd02t WHERE tabname IN (${inList}) AND ddlanguage IN ('1', 'E')`;
+          validateReadOnlySelectSql(sql, { maxRows: 60 });
+          const res = await runSqlRows(ctx, serverName, sql, 60);
+          const enFallback: Record<string, string> = {};
+          for (const row of res.rows) {
+            const tab = String(row.TABNAME ?? row.tabname ?? '').trim().toUpperCase();
+            const lang = String(row.DDLANGUAGE ?? row.ddlanguage ?? '').trim().toUpperCase();
+            const txt = String(row.DDTEXT ?? row.ddtext ?? '').trim();
+            if (!tab || !txt) continue;
+            if (lang === '1' || lang === 'ZH' || lang === 'ZH-CN') {
+              tableLabels[tab] = txt;
+            } else if (!enFallback[tab]) {
+              enFallback[tab] = txt;
+            }
+          }
+          for (const [tab, txt] of Object.entries(enFallback)) {
+            if (!tableLabels[tab]) tableLabels[tab] = txt;
+          }
+        } catch {
+          // Non-fatal
+        }
+      })(),
+    );
+  }
+
+  // 2. TFTIT called Function Module descriptions (Chinese-first)
+  if (safeFunctions.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const inList = safeFunctions.map((f) => `'${f.replace(/'/g, "''")}'`).join(', ');
+          const sql = `SELECT funcname, spras, stext FROM tftit WHERE funcname IN (${inList}) AND spras IN ('1', 'E')`;
+          validateReadOnlySelectSql(sql, { maxRows: 60 });
+          const res = await runSqlRows(ctx, serverName, sql, 60);
+          const enFallback: Record<string, string> = {};
+          for (const row of res.rows) {
+            const fn = String(row.FUNCNAME ?? row.funcname ?? '').trim().toUpperCase();
+            const lang = String(row.SPRAS ?? row.spras ?? '').trim().toUpperCase();
+            const txt = String(row.STEXT ?? row.stext ?? '').trim();
+            if (!fn || !txt) continue;
+            if (lang === '1' || lang === 'ZH' || lang === 'ZH-CN') {
+              fmLabels[fn] = txt;
+            } else if (!enFallback[fn]) {
+              enFallback[fn] = txt;
+            }
+          }
+          for (const [fn, txt] of Object.entries(enFallback)) {
+            if (!fmLabels[fn]) fmLabels[fn] = txt;
+          }
+        } catch {
+          // Non-fatal
+        }
+      })(),
+    );
+  }
+
+  // 3. T100 error message texts (Chinese-first)
+  if (safeMessages.length > 0) {
+    tasks.push(
+      (async () => {
+        try {
+          const wantedKeys = new Set(safeMessages.map((m) => `${m.msgClass}:${m.msgNo}`));
+          const clsIn = [...new Set(safeMessages.map((m) => `'${m.msgClass.replace(/'/g, "''")}'`))].join(', ');
+          const noIn = [...new Set(safeMessages.map((m) => `'${m.msgNo}'`))].join(', ');
+          const sql = `SELECT arbgb, msgnr, sprsl, text FROM t100 WHERE arbgb IN (${clsIn}) AND msgnr IN (${noIn}) AND sprsl IN ('1', 'E')`;
+          validateReadOnlySelectSql(sql, { maxRows: 80 });
+          const res = await runSqlRows(ctx, serverName, sql, 80);
+          const enFallback: Record<string, string> = {};
+          for (const row of res.rows) {
+            const cls = String(row.ARBGB ?? row.arbgb ?? '').trim().toUpperCase();
+            const no = String(row.MSGNR ?? row.msgnr ?? '').trim().padStart(3, '0');
+            const key = `${cls}:${no}`;
+            if (!wantedKeys.has(key)) continue;
+            const lang = String(row.SPRSL ?? row.sprsl ?? '').trim().toUpperCase();
+            const txt = String(row.TEXT ?? row.text ?? '').trim();
+            if (!txt) continue;
+            if (lang === '1' || lang === 'ZH' || lang === 'ZH-CN') {
+              messageTexts[key] = txt;
+            } else if (!enFallback[key]) {
+              enFallback[key] = txt;
+            }
+          }
+          for (const [k, txt] of Object.entries(enFallback)) {
+            if (!messageTexts[k]) messageTexts[k] = txt;
+          }
+        } catch {
+          // Non-fatal
+        }
+      })(),
+    );
+  }
+
+  const progClean = input.programName?.trim().toUpperCase() || '';
+  const textPoolProg = input.functionGroup?.trim()
+    ? `SAPL${input.functionGroup.trim().toUpperCase()}`
+    : progClean;
+
+  // 4. TRDIRT program title + TSTC/TSTCT linked transaction codes
+  if (progClean && SAFE_TABLE_NAME_RE.test(progClean)) {
+    tasks.push(
+      (async () => {
+        try {
+          const safeProg = progClean.replace(/'/g, "''");
+          // If viewing an include like ZSDI005_F01, also check its base program name ZSDI005
+          const stripped = progClean.replace(/(?:_SEL|_S0\d|_SCR|_TOP|_F0\d|_FRM|_O0\d|_I0\d)$/i, '');
+          const progList = stripped && stripped !== progClean ? `'${safeProg}', '${stripped}'` : `'${safeProg}'`;
+          const titleSql = `SELECT name, sprsl, text FROM trdirt WHERE name IN (${progList}) AND sprsl IN ('1', 'E')`;
+          validateReadOnlySelectSql(titleSql, { maxRows: 10 });
+          const titleRes = await runSqlRows(ctx, serverName, titleSql, 10);
+          let enTitle: string | undefined;
+          for (const row of titleRes.rows) {
+            const lang = String(row.SPRSL ?? row.sprsl ?? '').trim().toUpperCase();
+            const txt = String(row.TEXT ?? row.text ?? '').trim();
+            if (!txt) continue;
+            if (lang === '1' || lang === 'ZH' || lang === 'ZH-CN') {
+              programTitle = txt;
+              break;
+            } else if (!enTitle) {
+              enTitle = txt;
+            }
+          }
+          if (!programTitle && enTitle) programTitle = enTitle;
+        } catch {
+          // Non-fatal
+        }
+      })(),
+      (async () => {
+        try {
+          const targetProg = progClean.replace(/(?:_SEL|_S0\d|_SCR|_TOP|_F0\d|_FRM|_O0\d|_I0\d)$/i, '') || progClean;
+          const safeP = targetProg.replace(/'/g, "''");
+          const tcSql = `SELECT a~tcode, b~sprsl, b~ttext FROM tstc AS a LEFT JOIN tstct AS b ON a~tcode = b~tcode AND b~sprsl IN ('1', 'E') WHERE a~pgmna = '${safeP}'`;
+          validateReadOnlySelectSql(tcSql, { maxRows: 16 });
+          const tcRes = await runSqlRows(ctx, serverName, tcSql, 16);
+          const tcMap = new Map<string, string | undefined>();
+          for (const row of tcRes.rows) {
+            const tc = String(row.TCODE ?? row.tcode ?? '').trim().toUpperCase();
+            if (!tc) continue;
+            const lang = String(row.SPRSL ?? row.sprsl ?? '').trim().toUpperCase();
+            const txt = String(row.TTEXT ?? row.ttext ?? '').trim() || undefined;
+            if (!tcMap.has(tc) || lang === '1' || lang === 'ZH' || (txt && /[\u4e00-\u9fff]/.test(txt))) {
+              tcMap.set(tc, txt);
+            }
+          }
+          for (const [tcode, text] of tcMap.entries()) {
+            tcodes.push({ tcode, ...(text ? { text } : {}) });
+          }
+        } catch {
+          // Non-fatal
+        }
+      })(),
+    );
+  }
+
+  // 5. TEXT-* symbols from SAP text pool
+  const wantedSyms = [...new Set((input.textSymbols ?? []).map((s) => String(s ?? '').trim().toUpperCase()))]
+    .filter((s) => /^[A-Z0-9]{1,3}$/.test(s))
+    .slice(0, 20);
+
+  if (wantedSyms.length > 0 && textPoolProg) {
+    tasks.push(
+      (async () => {
+        try {
+          const pool = await getSapProgramTexts(ctx, {
+            serverName,
+            programName: textPoolProg,
+          });
+          for (const sym of wantedSyms) {
+            const found = pool.symbols?.[sym];
+            if (found) textSymbols[sym] = found;
+          }
+        } catch {
+          // Non-fatal: keep symbolic TEXT-xxx
+        }
+      })(),
+    );
+  }
+
+  await Promise.all(tasks);
+  return {
+    serverName,
+    ...(programTitle ? { programTitle } : {}),
+    ...(tcodes.length > 0 ? { tcodes } : {}),
+    tableLabels,
+    ...(Object.keys(fmLabels).length > 0 ? { fmLabels } : {}),
+    ...(Object.keys(messageTexts).length > 0 ? { messageTexts } : {}),
+    textSymbols,
+  };
+}
+
+/**
+ * Live read-only Single-Field Value Replay against real SAP tables:
+ * Loads real document data (auto-resolving Z* primary keys from DD03L when omitted)
+ * and replays ABAP read/compute/branch/clear statements in memory with zero DB writes.
+ */
+export async function traceSapFieldValue(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  ctx: any,
+  input: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    targetField: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  },
+): Promise<AbapFieldValueTraceResult> {
+  const serverName = input.serverName.trim();
+  const sourceText = String(input.sourceText ?? '');
+  if (!sourceText.trim()) {
+    throw new Error('缺少 ABAP 源码，无法执行字段实值溯源');
+  }
+
+  let resolvedBaseTable = input.baseTable?.trim().toUpperCase();
+  let resolvedKeyField = input.keyField?.trim().toUpperCase();
+  if (!resolvedKeyField) {
+    const candidates = detectMissingDocTargets(sourceText);
+    const primary = resolvedBaseTable
+      ? candidates.find((c) => c.baseTable === resolvedBaseTable)
+      : candidates[0];
+    if (primary) {
+      resolvedBaseTable = primary.baseTable;
+      if (!primary.keyField || /^(Z|Y|\/)/i.test(primary.baseTable)) {
+        try {
+          const schema = await getSapTableSchema(ctx, { serverName, tableName: primary.baseTable });
+          const firstKey = schema.fields.find(
+            (f) => f.isKey && f.fieldName !== 'MANDT' && f.fieldName !== 'CLIENT',
+          );
+          if (firstKey) resolvedKeyField = firstKey.fieldName.toUpperCase();
+        } catch {
+          // fallback to inferred keyField from WHERE clause
+        }
+      }
+    }
+  }
+
+  return traceAbapFieldValue(sourceText, {
+    docValue: input.docValue,
+    targetField: input.targetField,
+    inputs: input.inputs ?? {},
+    objectName: input.objectName,
+    serverName,
+    ...(resolvedBaseTable ? { baseTable: resolvedBaseTable } : {}),
+    ...(resolvedKeyField ? { keyField: resolvedKeyField } : {}),
+    querySql: async (sql, maxRows) => {
+      try {
+        const cap = Math.min(50, Math.max(1, maxRows));
+        validateReadOnlySelectSql(sql, { maxRows: cap });
+        const res = await runSqlRows(ctx, serverName, sql, cap);
+        return { rows: res.rows };
+      } catch (err) {
+        return { rows: [], error: err instanceof Error ? err.message : String(err) };
+      }
     },
   });
 }

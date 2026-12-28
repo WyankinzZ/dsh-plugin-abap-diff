@@ -1,3 +1,43 @@
+import {
+  annotateTextWithConstants,
+  detectSoftErrorExit,
+  extractBusinessHardcodes,
+  extractConstantsMap,
+  extractInterfaceSignature,
+  extractReferencedTextSymbols,
+  IMPLICIT_READ_FM_HINTS,
+  parseCallFunctionDetail,
+  parseDbWriteDetail,
+  scanDeepAbapRisks,
+  traceAbapFieldLineage,
+  type AbapCallDetail,
+  type AbapCallParamBinding,
+  type AbapConstantDef,
+  type AbapDeepRiskFlag,
+  type AbapErrorExitDetail,
+  type AbapExternalPerform,
+  type AbapFieldLineageResult,
+  type AbapFieldLineageStep,
+  type AbapHardcodeItem,
+  type AbapInterfaceParam,
+  type AbapWriteDetail,
+} from './abap-flow-xray.ts';
+
+export {
+  traceAbapFieldLineage,
+  type AbapCallDetail,
+  type AbapCallParamBinding,
+  type AbapConstantDef,
+  type AbapDeepRiskFlag,
+  type AbapErrorExitDetail,
+  type AbapExternalPerform,
+  type AbapFieldLineageResult,
+  type AbapFieldLineageStep,
+  type AbapHardcodeItem,
+  type AbapInterfaceParam,
+  type AbapWriteDetail,
+};
+
 export type AbapFlowNodeKind =
   | 'input'
   | 'table_read'
@@ -17,6 +57,44 @@ export type AbapFlowNodeKind =
 
 export type AbapFlowLane = 'left' | 'center' | 'right';
 
+export type AbapQueryPurposeKind =
+  | 'existence_mode'
+  | 'validation'
+  | 'driver_loop'
+  | 'enrichment'
+  | 'interface_payload'
+  | 'config_rule'
+  | 'data_fetch';
+
+export interface AbapQueryUsageSite {
+  line: number;
+  kind: 'branch' | 'loop' | 'read_table' | 'call' | 'assign' | 'write' | 'error';
+  summary: string;
+}
+
+export interface AbapTableQueryDetail {
+  id: string;
+  table: string;
+  tableLabel: string;
+  joinedTables: string[];
+  unitId?: string;
+  unitName?: string;
+  startLine: number;
+  endLine: number;
+  mode: 'SINGLE' | 'TABLE' | 'SCALAR' | 'JOIN' | 'FAE';
+  fields: string[];
+  fieldsSummary: string;
+  intoTarget?: string;
+  whereClause?: string;
+  whereFields: string[];
+  forAllEntries?: string;
+  commentHint?: string;
+  purposeKind: AbapQueryPurposeKind;
+  purposeLabel: string;
+  purposeReason: string;
+  usages: AbapQueryUsageSite[];
+}
+
 export interface AbapFlowNode {
   id: string;
   lane: AbapFlowLane;
@@ -35,6 +113,12 @@ export interface AbapFlowNode {
   riskHint?: string;
   isNoise?: boolean;
   tags?: string[];
+  queryDetails?: AbapTableQueryDetail[];
+  callDetails?: AbapCallDetail[];
+  writeDetails?: AbapWriteDetail[];
+  errorDetails?: AbapErrorExitDetail[];
+  interfaceParams?: AbapInterfaceParam[];
+  externalPerforms?: AbapExternalPerform[];
 }
 
 export interface AbapFlowEdge {
@@ -83,6 +167,16 @@ export interface AbapFlowGraph {
   nodes: AbapFlowNode[];
   edges: AbapFlowEdge[];
   risks: AbapFlowRiskFlag[];
+  queries: AbapTableQueryDetail[];
+  calls: AbapCallDetail[];
+  writes: AbapWriteDetail[];
+  errors: AbapErrorExitDetail[];
+  constants: Record<string, AbapConstantDef>;
+  hardcodes: AbapHardcodeItem[];
+  textSymbols: string[];
+  interfaceSignature: AbapInterfaceParam[];
+  externalPerforms: AbapExternalPerform[];
+  suggestedLineageFields: string[];
   stats: {
     readTables: number;
     writeTables: number;
@@ -155,11 +249,58 @@ const SAP_TABLE_HINTS: Record<string, string> = {
   MARV: '物料账期控制',
   LFA1: '供应商通用主数据',
   LFB1: '供应商公司代码视图',
+  LFM1: '供应商采购组织视图',
+  LFBK: '供应商银行明细',
   KNA1: '客户通用主数据',
   KNB1: '客户公司代码视图',
+  KNVV: '客户销售视图',
+  KNVP: '客户伙伴职能',
+  KNBK: '客户银行明细',
+  BUT000: '业务伙伴通用数据',
+  BUT0ID: '业务伙伴标识号',
+  BUT020: '业务伙伴地址',
+  BUT050: '业务伙伴关系',
+  BUT0BK: '业务伙伴银行信息',
+  BUT100: '业务伙伴角色',
+  ADRC: '地址主数据',
+  ADR2: '电话号码主数据',
+  ADR6: '电子邮箱主数据',
+  CVI_VEND_LINK: 'BP-供应商映射',
+  CVI_CUST_LINK: 'BP-客户映射',
+  EINA: '采购信息记录通用',
+  EINE: '采购信息记录组织',
+  EORD: '采购货源清单',
+  MCHB: '批次库存',
+  MCHA: '物料批次主数据',
+  RESB: '生产/物料预留',
+  AFPO: '订单行项目',
+  AFVC: '订单工序',
+  PRPS: 'WBS 要素主数据',
+  PROJ: '项目定义',
+  ANLA: '固定资产主数据',
+  ANLC: '资产价值字段',
+  COBK: 'CO 凭证抬头',
+  COEP: 'CO 凭证行项目',
+  CSKS: '成本中心主数据',
+  CSKT: '成本中心文本',
+  SKA1: '总账科目主数据',
+  SKB1: '公司代码总账科目',
+  PA0001: '员工组织分配',
+  PA0002: '员工个人数据',
   T001: '公司代码',
   T001B: '财务过账期间',
   T001W: '工厂主数据',
+  T005: '国家主数据',
+  T005T: '国家名称文本',
+  T023: '物料组',
+  T023T: '物料组描述',
+  T024: '采购组',
+  T024E: '采购组织',
+  TVKO: '销售组织',
+  TVTW: '分销渠道',
+  TSPA: '产品组',
+  DD07T: '域固定值文本',
+  NRIV: '编号范围区间',
   T100: '系统消息表',
   WWWDATA: 'SMW0 模板对象',
 };
@@ -485,6 +626,406 @@ function tableDisplaySubtitle(tbl: string): string {
   return 'SAP 数据表';
 }
 
+const PURPOSE_META: Record<AbapQueryPurposeKind, { label: string; rank: number }> = {
+  existence_mode: { label: '判重/定增改', rank: 95 },
+  validation: { label: '校验拦截', rank: 90 },
+  driver_loop: { label: '主驱动取数', rank: 85 },
+  interface_payload: { label: '接口入参', rank: 80 },
+  enrichment: { label: '补全字段', rank: 70 },
+  config_rule: { label: '配置/规则', rank: 65 },
+  data_fetch: { label: '业务取数', rank: 40 },
+};
+
+function extractSelectFields(stmt: string): { fields: string[]; summary: string } {
+  // Modern ABAP 7.50+: SELECT FROM tab ... FIELDS f1, f2 ...
+  let rawList = '';
+  const mModern = /\bFIELDS\s+(.+?)(?:\bINTO\b|\bAPPENDING\b|\bWHERE\b|\bFOR\s+ALL\s+ENTRIES\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bUP\s+TO\b|$)/i.exec(
+    stmt,
+  );
+  if (mModern) {
+    rawList = mModern[1];
+  } else {
+    // Classic / 7.40: SELECT [SINGLE|DISTINCT] <fields> FROM ...
+    const mClassic = /^SELECT\s+(?:SINGLE\s+|DISTINCT\s+)*(.+?)\s+\bFROM\b/i.exec(stmt);
+    if (mClassic) rawList = mClassic[1];
+  }
+
+  const cleaned = rawList.replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned === '*' || /^[A-Za-z0-9_]+~\*$/.test(cleaned)) {
+    return { fields: ['*'], summary: '全字段 (*)' };
+  }
+  if (/^COUNT\s*\(/i.test(cleaned)) {
+    return { fields: ['COUNT(*)'], summary: '计数 COUNT(*)' };
+  }
+
+  // Split by comma if comma-separated (7.40+), else by whitespace (classic OpenSQL)
+  const rawTokens = cleaned.includes(',')
+    ? cleaned.split(',').map((s) => s.trim())
+    : cleaned
+        .replace(/\bAS\s+[A-Za-z0-9_\/]+/gi, '')
+        .split(/\s+/)
+        .map((s) => s.trim());
+
+  const fields: string[] = [];
+  for (const tok of rawTokens) {
+    if (!tok) continue;
+    // Strip "AS alias"
+    const noAlias = tok.replace(/\s+AS\s+[A-Za-z0-9_\/]+$/i, '').trim();
+    if (!noAlias) continue;
+    // Handle aggregate functions like MAX( erdat ) or SUM( netwr )
+    const mAgg = /^(MAX|MIN|SUM|AVG|COUNT)\s*\(\s*(?:DISTINCT\s+)?([A-Za-z0-9_~*\/]+)\s*\)/i.exec(noAlias);
+    if (mAgg) {
+      const inner = mAgg[2].includes('~') ? mAgg[2].split('~')[1] : mAgg[2];
+      const label = `${mAgg[1].toUpperCase()}(${inner.toUpperCase()})`;
+      if (!fields.includes(label)) fields.push(label);
+      continue;
+    }
+    const bare = (noAlias.includes('~') ? noAlias.split('~')[1] : noAlias).toUpperCase();
+    if (!bare || SKIP_SQL_KEYWORDS.has(bare) || bare === 'DISTINCT') continue;
+    if (bare === '*') {
+      if (!fields.includes('*')) fields.push('*');
+      continue;
+    }
+    if (/^[A-Z0-9_\/]+$/.test(bare) && !fields.includes(bare)) {
+      fields.push(bare);
+    }
+  }
+
+  if (fields.length === 0) return { fields: ['*'], summary: '全字段 (*)' };
+  if (fields.length === 1 && fields[0] === '*') return { fields: ['*'], summary: '全字段 (*)' };
+  const preview = fields.slice(0, 3).join(', ');
+  const summary = fields.length > 3 ? `${preview} +${fields.length - 3}` : preview;
+  return { fields, summary };
+}
+
+function extractSelectIntoTarget(stmt: string): { target?: string; isTable: boolean } {
+  const mTbl =
+    /\b(?:INTO|APPENDING)\s+(?:CORRESPONDING\s+FIELDS\s+OF\s+)?TABLE\s+@?(?:DATA\s*\(\s*([A-Za-z0-9_\/]+)\s*\)|([A-Za-z0-9_\->\/]+))/i.exec(
+      stmt,
+    );
+  if (mTbl) {
+    const t = (mTbl[1] || mTbl[2] || '').trim().toUpperCase();
+    return { ...(t ? { target: t } : {}), isTable: true };
+  }
+
+  const mTuple = /\bINTO\s*\(([^)]{1,100})\)/i.exec(stmt);
+  if (mTuple) {
+    const vars = mTuple[1]
+      .split(',')
+      .map((s) =>
+        s
+          .trim()
+          .replace(/^@/, '')
+          .replace(/^DATA\s*\(\s*|\s*\)$/gi, '')
+          .trim()
+          .toUpperCase(),
+      )
+      .filter(Boolean);
+    if (vars.length > 0) {
+      return {
+        target: vars.length > 2 ? `${vars.slice(0, 2).join(', ')} +${vars.length - 2}` : vars.join(', '),
+        isTable: false,
+      };
+    }
+  }
+
+  const mSingle =
+    /\bINTO\s+(?:CORRESPONDING\s+FIELDS\s+OF\s+)?@?(?:DATA\s*\(\s*([A-Za-z0-9_\/]+)\s*\)|([A-Za-z0-9_\->\/]+))/i.exec(
+      stmt,
+    );
+  if (mSingle) {
+    const t = (mSingle[1] || mSingle[2] || '').trim().toUpperCase();
+    return { ...(t ? { target: t } : {}), isTable: false };
+  }
+
+  return { isTable: false };
+}
+
+function extractFullWhere(stmt: string): { whereClause?: string; whereFields: string[] } {
+  const m = /\bWHERE\s+(.+?)(?:\bINTO\b|\bAPPENDING\b|\bGROUP\s+BY\b|\bORDER\s+BY\b|\bUP\s+TO\b|\bPACKAGE\s+SIZE\b|$)/i.exec(
+    stmt,
+  );
+  if (!m) return { whereFields: [] };
+  const cleaned = m[1].replace(/\s+/g, ' ').trim();
+  if (!cleaned) return { whereFields: [] };
+
+  const whereFields: string[] = [];
+  const lhsRe = /(?:^|\b(?:AND|OR|NOT)\s+|\(\s*)(?:[A-Za-z0-9_]+~)?([A-Za-z][A-Za-z0-9_\/]{1,29})\s*(?:=|<>|NE|EQ|GT|LT|GE|LE|>|<|\bIN\b|\bLIKE\b|\bBETWEEN\b|\bIS\b)/gi;
+  let fm: RegExpExecArray | null;
+  while ((fm = lhsRe.exec(cleaned)) !== null) {
+    const f = fm[1].toUpperCase();
+    if (!SKIP_SQL_KEYWORDS.has(f) && f !== 'AND' && f !== 'OR' && f !== 'NOT' && !whereFields.includes(f)) {
+      whereFields.push(f);
+    }
+  }
+
+  return {
+    whereClause: cleaned.length > 140 ? `${cleaned.slice(0, 138)}…` : cleaned,
+    whereFields: whereFields.slice(0, 5),
+  };
+}
+
+function extractForAllEntries(stmt: string): string | undefined {
+  const m = /\bFOR\s+ALL\s+ENTRIES\s+IN\s+@?([A-Za-z0-9_\->\/]+)/i.exec(stmt);
+  return m?.[1]?.toUpperCase();
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function inferSelectPurposeAndUsages(
+  stmts: ParsedStatement[],
+  stIdx: number,
+  detail: {
+    table: string;
+    mode: AbapTableQueryDetail['mode'];
+    intoTarget?: string;
+    commentHint?: string;
+  },
+): {
+  purposeKind: AbapQueryPurposeKind;
+  purposeLabel: string;
+  purposeReason: string;
+  usages: AbapQueryUsageSite[];
+} {
+  const usages: AbapQueryUsageSite[] = [];
+  const addUsage = (u: AbapQueryUsageSite) => {
+    if (usages.length >= 5) return;
+    if (usages.some((x) => x.line === u.line && x.kind === u.kind)) return;
+    usages.push(u);
+  };
+
+  const comment = detail.commentHint || '';
+  let hasValidationTrap = false;
+  let validationNote = '';
+  let hasExistenceModeSwitch = false;
+  let modeNote = '';
+  let hasDriverLoop = false;
+  let hasReadEnrich = false;
+  let hasInterfacePass = false;
+  let interfaceName = '';
+  let hasDbWriteFrom = false;
+  let assignNote = '';
+
+  // 1. Inspect immediate sy-subrc reaction (next 1..2 statements)
+  const next1 = stmts[stIdx + 1];
+  const next2 = stmts[stIdx + 2];
+  const subrcSt =
+    next1 && /^(?:IF|CHECK)\s+.*?\bsy-subrc\b/i.test(next1.text)
+      ? { idx: stIdx + 1, st: next1 }
+      : next2 && /^(?:IF|CHECK)\s+.*?\bsy-subrc\b/i.test(next2.text) && !/^SELECT\b/i.test(next1?.text ?? '')
+        ? { idx: stIdx + 2, st: next2 }
+        : null;
+
+  if (subrcSt) {
+    if (/^CHECK\s+sy-subrc\b/i.test(subrcSt.st.text)) {
+      hasValidationTrap = true;
+      validationNote = `L${subrcSt.st.startLine} CHECK sy-subrc 不满足则跳过/退出`;
+      addUsage({ line: subrcSt.st.startLine, kind: 'error', summary: subrcSt.st.text.slice(0, 60) });
+    } else {
+      // Walk statements inside IF sy-subrc ... [ELSE ...] ENDIF
+      let depth = 1;
+      let sawElse = false;
+      const modeActions: string[] = [];
+      for (let j = subrcSt.idx + 1; j < stmts.length && j <= subrcSt.idx + 24 && depth > 0; j++) {
+        const s = stmts[j];
+        const txt = s.text;
+        if (/^(?:IF|CASE)\b/i.test(txt)) {
+          depth++;
+          continue;
+        }
+        if (/^(?:ENDIF|ENDCASE)\b/i.test(txt)) {
+          depth--;
+          continue;
+        }
+        if (depth === 1 && /^ELSE\b/i.test(txt)) {
+          sawElse = true;
+          continue;
+        }
+        if (/^(?:ENDFORM|ENDMETHOD|ENDFUNCTION)\b/i.test(txt)) break;
+
+        // Blocking error / return / abort inside sy-subrc check
+        const errInfo = extractErrorThrowInfo(txt);
+        if (errInfo) {
+          hasValidationTrap = true;
+          validationNote = `未命中时报错 ${errInfo.code}`;
+          addUsage({ line: s.startLine, kind: 'error', summary: errInfo.detail });
+          continue;
+        }
+        if (
+          /^(?:RETURN|EXIT|CONTINUE)\b/i.test(txt) ||
+          /\b(?:ev_type|e_type|lv_type|gv_type|c_type|type)\s*=\s*'[EAX]'/i.test(txt)
+        ) {
+          hasValidationTrap = true;
+          validationNote = validationNote || `L${s.startLine} 校验不通过返回/终止`;
+          addUsage({ line: s.startLine, kind: 'error', summary: txt.slice(0, 60) });
+          continue;
+        }
+
+        // Mode / command switch (e.g. gv_command = cns_m / cns_i, lv_mode = 'U')
+        const mModeAssign =
+          /^([A-Za-z0-9_\->]+(?:command|cmd|mode|action|oper|opt|act|flag|exists|exist|status|maintype)[A-Za-z0-9_\->]*)\s*=\s*([^.]+)/i.exec(
+            txt,
+          );
+        if (mModeAssign) {
+          hasExistenceModeSwitch = true;
+          const expr = `${mModeAssign[1]} = ${mModeAssign[2].trim().slice(0, 24)}`;
+          modeActions.push(expr);
+          addUsage({ line: s.startLine, kind: 'assign', summary: expr });
+          continue;
+        }
+
+        const mPerf = /^PERFORM\s+([A-Za-z0-9_\/]+)/i.exec(txt);
+        if (mPerf && depth === 1) {
+          addUsage({ line: s.startLine, kind: 'call', summary: `PERFORM ${mPerf[1]}` });
+          continue;
+        }
+
+        const intoTargetVal = detail.intoTarget;
+        const mAssignFromTarget =
+          intoTargetVal &&
+          new RegExp(`^([A-Za-z0-9_\\->]+)\\s*=\\s*.*\\b${escapeRegExp(intoTargetVal)}\\b`, 'i').exec(txt);
+        if (mAssignFromTarget && intoTargetVal) {
+          const expr = `${mAssignFromTarget[1]} = ${intoTargetVal.toLowerCase()}`;
+          assignNote = assignNote || expr;
+          addUsage({ line: s.startLine, kind: 'assign', summary: expr });
+        }
+      }
+
+      if (sawElse && /sy-subrc\s*(=|EQ)\s*0/i.test(subrcSt.st.text) && !hasValidationTrap) {
+        hasExistenceModeSwitch = true;
+      }
+      if (hasExistenceModeSwitch && modeActions.length > 0) {
+        modeNote = `按查询结果切换 ${modeActions.slice(0, 2).join(' / ')}`;
+      }
+    }
+  }
+
+  // 2. Scan downstream consumption of intoTarget (primary identifier)
+  const rawTarget = detail.intoTarget?.split(',')[0]?.trim().replace(/\s+\+\d+$/, '');
+  const baseTarget = rawTarget && /^[A-Z0-9_\/]+$/i.test(rawTarget) ? rawTarget : '';
+  if (baseTarget) {
+    const targetRe = new RegExp(`\\b${escapeRegExp(baseTarget)}(?:-[A-Za-z0-9_]+)?\\b`, 'i');
+    const isGlobal = /^G[TSVW]_/i.test(baseTarget);
+    const maxScan = isGlobal ? Math.min(stmts.length, stIdx + 240) : Math.min(stmts.length, stIdx + 90);
+
+    for (let j = stIdx + 1; j < maxScan; j++) {
+      const s = stmts[j];
+      const txt = s.text;
+      if (!isGlobal && /^(?:ENDFORM|ENDMETHOD|ENDFUNCTION)\b/i.test(txt)) break;
+      if (!targetRe.test(txt)) continue;
+
+      if (new RegExp(`^LOOP\\s+AT\\s+${escapeRegExp(baseTarget)}\\b`, 'i').test(txt)) {
+        hasDriverLoop = true;
+        addUsage({ line: s.startLine, kind: 'loop', summary: `LOOP AT ${baseTarget}` });
+      } else if (
+        new RegExp(`^READ\\s+TABLE\\s+${escapeRegExp(baseTarget)}\\b`, 'i').test(txt) ||
+        new RegExp(`\\b${escapeRegExp(baseTarget)}\\s*\\[`, 'i').test(txt)
+      ) {
+        hasReadEnrich = true;
+        addUsage({ line: s.startLine, kind: 'read_table', summary: `READ TABLE ${baseTarget}` });
+      } else if (/^CALL\s+FUNCTION\s+'([^']+)'/i.test(txt)) {
+        const fm = /^CALL\s+FUNCTION\s+'([^']+)'/i.exec(txt)?.[1]?.toUpperCase() || 'FM';
+        hasInterfacePass = true;
+        interfaceName = interfaceName || fm;
+        addUsage({ line: s.startLine, kind: 'call', summary: `传参调用 ${fm}` });
+      } else if (/^(?:MODIFY|INSERT|UPDATE|DELETE)\b/i.test(txt)) {
+        const wr = extractWriteTable(txt);
+        if (wr) {
+          hasDbWriteFrom = true;
+          addUsage({ line: s.startLine, kind: 'write', summary: `${wr.op} ${wr.table}` });
+        }
+      } else if (/^SELECT\b/i.test(txt) && new RegExp(`FOR\\s+ALL\\s+ENTRIES\\s+IN\\s+@?${escapeRegExp(baseTarget)}\\b`, 'i').test(txt)) {
+        const nextTabs = extractSelectTables(txt);
+        addUsage({ line: s.startLine, kind: 'branch', summary: `驱动 FAE 查 ${nextTabs.join(', ') || '后续表'}` });
+      } else {
+        const mAss = /^([A-Za-z0-9_\->]+)\s*=\s*(.+)$/.exec(txt);
+        if (mAss && !mAss[1].toUpperCase().startsWith(baseTarget)) {
+          assignNote = assignNote || `${mAss[1]} = ${baseTarget.toLowerCase()}`;
+          addUsage({ line: s.startLine, kind: 'assign', summary: `赋值 ${mAss[1]}` });
+        }
+      }
+    }
+  }
+
+  // 3. Also recognize Chinese comment intent hints
+  const commentIsMode = /(?:新增|创建).*(?:修改|更新)|(?:修改|更新).*(?:新增|创建)|判重/i.test(comment);
+  const commentIsValid = /校验|检查|拦截|合法|冻结|删除标记|权限|是否存在/i.test(comment);
+  const commentIsRule = /规则|配置|映射|参数表|控制表/i.test(comment);
+  const isConfigTable =
+    /^(?:T\d{3}[A-Z0-9]*|MARV|DD07T|NRIV)$/i.test(detail.table) ||
+    /(?:RULE|CONF|CFG|PARAM|MAP|CTRL|DICT|LOG_CFG)/i.test(detail.table);
+
+  // 4. Determine primary purposeKind + crisp reason
+  let purposeKind: AbapQueryPurposeKind = 'data_fetch';
+  let purposeReason = '';
+
+  if (hasExistenceModeSwitch || (commentIsMode && !hasValidationTrap && detail.mode === 'SINGLE')) {
+    purposeKind = 'existence_mode';
+    purposeReason = [comment, modeNote || (assignNote ? `回填 ${assignNote}` : '按存在性决定后续分支')]
+      .filter(Boolean)
+      .join(' · ');
+  } else if (hasValidationTrap || (commentIsValid && detail.mode === 'SINGLE')) {
+    purposeKind = 'validation';
+    purposeReason = [comment, validationNote || '校验数据是否存在/合法'].filter(Boolean).join(' · ');
+  } else if (hasDriverLoop) {
+    purposeKind = 'driver_loop';
+    purposeReason = [comment, `提取主清单供 LOOP 遍历处理`].filter(Boolean).join(' · ');
+  } else if (hasInterfacePass) {
+    purposeKind = 'interface_payload';
+    purposeReason = [comment, `为 ${interfaceName} 组装接口/BAPI 数据`].filter(Boolean).join(' · ');
+  } else if (hasReadEnrich) {
+    purposeKind = 'enrichment';
+    purposeReason = [comment, `预取对照数据，供后续 READ TABLE 补全字段`].filter(Boolean).join(' · ');
+  } else if (isConfigTable || commentIsRule) {
+    purposeKind = 'config_rule';
+    purposeReason = [comment, `读取配置/规则参数${assignNote ? `（${assignNote}）` : ''}`].filter(Boolean).join(' · ');
+  } else if (hasDbWriteFrom) {
+    purposeKind = 'data_fetch';
+    purposeReason = [comment, '读取现有记录用于后续落库更新'].filter(Boolean).join(' · ');
+  } else {
+    purposeKind = 'data_fetch';
+    purposeReason =
+      comment ||
+      (assignNote ? `读取字段并赋值 ${assignNote}` : detail.mode === 'SINGLE' ? '按条件精确查询单条记录' : '按条件批量读取业务数据');
+  }
+
+  return {
+    purposeKind,
+    purposeLabel: PURPOSE_META[purposeKind].label,
+    purposeReason,
+    usages,
+  };
+}
+
+export function formatQueriesAsMarkdownTable(
+  objectName: string,
+  queries: AbapTableQueryDetail[],
+): string {
+  const rows = [
+    `### ${objectName} 核心取数逻辑清单（共 ${queries.length} 处）`,
+    '',
+    '| 行号 | 源表 | 表含义 | 取数字段 → 容器 | 过滤条件 (WHERE / FAE) | 取数目的 | 下游去向 |',
+    '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |',
+  ];
+  for (const q of queries) {
+    const tblText = q.joinedTables.length > 0 ? `${q.table} JOIN ${q.joinedTables.join(', ')}` : q.table;
+    const fetchText = `${q.fieldsSummary}${q.intoTarget ? ` → ${q.intoTarget}` : ''}`;
+    const condParts: string[] = [];
+    if (q.forAllEntries) condParts.push(`FAE ${q.forAllEntries}`);
+    if (q.whereClause) condParts.push(q.whereClause);
+    const condText = condParts.join(' ; ') || '无 WHERE';
+    const purposeText = `**${q.purposeLabel}**：${q.purposeReason}`;
+    const usageText = q.usages.map((u) => `L${u.line} ${u.summary}`).join(' ; ') || '-';
+    const esc = (s: string) => s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    rows.push(
+      `| L${q.startLine} | \`${esc(tblText)}\` | ${esc(q.tableLabel)} | \`${esc(fetchText)}\` | \`${esc(condText)}\` | ${esc(purposeText)} | ${esc(usageText)} |`,
+    );
+  }
+  return rows.join('\n');
+}
+
 function isUiConditionNoise(cond: string): boolean {
   const c = cond.trim();
   if (/\bscreen-/i.test(c)) return true;
@@ -519,6 +1060,19 @@ export function analyzeAbapLogicFlow(
   const writeTableNodes = new Map<string, AbapFlowNode>();
   const bapiOutNodes = new Map<string, AbapFlowNode>();
   const errorOutNodes = new Map<string, AbapFlowNode>();
+  const allQueries: AbapTableQueryDetail[] = [];
+  const allCalls: AbapCallDetail[] = [];
+  const allWrites: AbapWriteDetail[] = [];
+  const allErrors: AbapErrorExitDetail[] = [];
+  const externalPerforms: AbapExternalPerform[] = [];
+  const constantsMap = extractConstantsMap(stmts);
+  const textSymbols = extractReferencedTextSymbols(sourceText);
+  const interfaceSignature = extractInterfaceSignature(sourceText);
+  const hasProgramCommit = stmts.some(
+    (s) => /^COMMIT\s+WORK\b/i.test(s.text) || /CALL\s+FUNCTION\s+'BAPI_TRANSACTION_COMMIT'/i.test(s.text),
+  );
+  const stmtUnitIds: Array<string | undefined> = new Array(stmts.length);
+  const branchConditionStack: string[] = [];
   let alvOutNode: AbapFlowNode | null = null;
 
   const inputParams: Array<{ name: string; kind: 'PARAM' | 'SELOPT' | 'IMPORT'; line: number }> = [];
@@ -778,8 +1332,10 @@ export function analyzeAbapLogicFlow(
     utilityUnits: 0,
   };
 
-  for (const st of stmts) {
+  for (let stIdx = 0; stIdx < stmts.length; stIdx += 1) {
+    const st = stmts[stIdx];
     const t = st.text;
+    stmtUnitIds[stIdx] = activeUnitRef.current?.id;
 
     // 1. Parameters & Selection Screen Inputs
     const mParam = /^PARAMETERS?\s*:?\s*([A-Za-z0-9_\/]+)/i.exec(t);
@@ -819,6 +1375,7 @@ export function analyzeAbapLogicFlow(
       depth = 0;
       inLoopDepth = 0;
       lastBranchNodeId = null;
+      branchConditionStack.length = 0;
       continue;
     }
 
@@ -826,6 +1383,7 @@ export function analyzeAbapLogicFlow(
     if (/^(ENDIF|ENDCASE)\b/i.test(t)) {
       depth = Math.max(0, depth - 1);
       lastBranchNodeId = null;
+      if (branchConditionStack.length > 0) branchConditionStack.pop();
       continue;
     }
     if (/^ENDLOOP\b/i.test(t)) {
@@ -841,19 +1399,81 @@ export function analyzeAbapLogicFlow(
         const whereTxt = summarizeWhere(t);
         const isSingle = /^SELECT\s+SINGLE\b/i.test(t);
         const inLoopWarn = inLoopDepth > 0;
+        const { fields, summary: fieldsSummary } = extractSelectFields(t);
+        const { target: intoTarget, isTable } = extractSelectIntoTarget(t);
+        const { whereClause, whereFields } = extractFullWhere(t);
+        const forAllEntries = extractForAllEntries(t);
+        const mode: AbapTableQueryDetail['mode'] =
+          tables.length > 1
+            ? 'JOIN'
+            : forAllEntries
+              ? 'FAE'
+              : isSingle
+                ? 'SINGLE'
+                : isTable
+                  ? 'TABLE'
+                  : 'SCALAR';
+
+        const primaryTable = tables[0];
+        const inferred = inferSelectPurposeAndUsages(stmts, stIdx, {
+          table: primaryTable,
+          mode,
+          intoTarget,
+          commentHint: st.commentHint,
+        });
+
+        const annotatedWhere = annotateTextWithConstants(whereClause, constantsMap);
+        const queryDetail: AbapTableQueryDetail = {
+          id: nextId('qdet'),
+          table: primaryTable,
+          tableLabel: tableDisplaySubtitle(primaryTable),
+          joinedTables: tables.slice(1),
+          unitId: activeUnitRef.current?.id,
+          unitName: activeUnitRef.current?.name,
+          startLine: st.startLine,
+          endLine: st.endLine,
+          mode,
+          fields,
+          fieldsSummary,
+          ...(intoTarget ? { intoTarget } : {}),
+          ...(annotatedWhere ? { whereClause: annotatedWhere } : {}),
+          whereFields,
+          ...(forAllEntries ? { forAllEntries } : {}),
+          ...(st.commentHint ? { commentHint: st.commentHint } : {}),
+          purposeKind: inferred.purposeKind,
+          purposeLabel: inferred.purposeLabel,
+          purposeReason: inferred.purposeReason,
+          usages: inferred.usages,
+        };
+        allQueries.push(queryDetail);
+
+        const fetchBrief = `取 ${fieldsSummary}${intoTarget ? ` → ${intoTarget}` : ''}`;
         const qNode = addCenterNode({
           kind: 'query',
           title: st.commentHint || `查询 ${tables.join(' + ')}`,
-          subtitle: whereTxt ? `WHERE ${whereTxt}` : isSingle ? '单条精确查询' : '批量读取内表',
-          badge: isSingle ? 'SELECT 1' : 'SELECT',
+          subtitle: `${fetchBrief} · ${whereTxt ? `WHERE ${whereTxt}` : inferred.purposeLabel}`,
+          badge: inferred.purposeLabel,
           startLine: st.startLine,
           endLine: st.endLine,
           codePreview: t.slice(0, 120),
           tables,
+          queryDetails: [queryDetail],
           ...(inLoopWarn ? { riskHint: '循环内查库 (SELECT in LOOP)' } : {}),
         });
         for (const tbl of tables) {
           const leftTbl = ensureReadTable(tbl, st.startLine);
+          if (!leftTbl.queryDetails) leftTbl.queryDetails = [];
+          leftTbl.queryDetails.push(
+            tbl === primaryTable
+              ? queryDetail
+              : {
+                  ...queryDetail,
+                  id: `${queryDetail.id}-${tbl}`,
+                  table: tbl,
+                  tableLabel: tableDisplaySubtitle(tbl),
+                  joinedTables: tables.filter((x) => x !== tbl),
+                },
+          );
           if (activeUnitRef.current) addUnique(activeUnitRef.current.readTables, tbl);
           edges.push({
             id: nextId('edge'),
@@ -924,12 +1544,18 @@ export function analyzeAbapLogicFlow(
     if (mIf) {
       const isElseIf = mIf[1].toUpperCase() === 'ELSEIF';
       const noisy = isUiConditionNoise(mIf[2]);
+      const condAnnotated = annotateTextWithConstants(mIf[2], constantsMap) || mIf[2];
+      if (isElseIf && branchConditionStack.length > 0) {
+        branchConditionStack[branchConditionStack.length - 1] = condAnnotated;
+      } else {
+        branchConditionStack.push(condAnnotated);
+      }
       if (!noisy) stats.branches += 1;
       const bNode = addCenterNode(
         {
           kind: 'branch',
           title: st.commentHint || humanizeCondition(mIf[2]),
-          subtitle: mIf[2].length > 58 ? `${mIf[2].slice(0, 56)}…` : mIf[2],
+          subtitle: condAnnotated.length > 64 ? `${condAnnotated.slice(0, 62)}…` : condAnnotated,
           badge: mIf[1].toUpperCase(),
           startLine: st.startLine,
           endLine: st.endLine,
@@ -947,6 +1573,7 @@ export function analyzeAbapLogicFlow(
     const mCase = /^CASE\s+(.+)/i.exec(t);
     if (mCase) {
       const noisy = isUiConditionNoise(mCase[1]);
+      branchConditionStack.push(`CASE ${mCase[1]}`);
       if (!noisy) stats.branches += 1;
       const bNode = addCenterNode({
         kind: 'branch',
@@ -987,6 +1614,20 @@ export function analyzeAbapLogicFlow(
       if (msg) {
         stats.throws += 1;
         if (activeUnitRef.current) addUnique(activeUnitRef.current.throws, msg.code);
+        const enclosingCond = branchConditionStack[branchConditionStack.length - 1];
+        const errDetail: AbapErrorExitDetail = {
+          id: nextId('edet'),
+          code: msg.code,
+          kind: /^RAISE\s+EXCEPTION/i.test(t) ? 'EXCEPTION' : 'MESSAGE',
+          unitId: activeUnitRef.current?.id,
+          unitName: activeUnitRef.current?.name,
+          startLine: st.startLine,
+          endLine: st.endLine,
+          ...(enclosingCond ? { triggerCondition: enclosingCond } : {}),
+          exitsImmediately: true,
+          detail: st.commentHint || msg.detail,
+        };
+        allErrors.push(errDetail);
         const fromId = lastBranchNodeId || lastCenterNodeId;
         const throwNode = addCenterNode(
           {
@@ -998,12 +1639,15 @@ export function analyzeAbapLogicFlow(
             startLine: st.startLine,
             endLine: st.endLine,
             codePreview: t.slice(0, 120),
+            errorDetails: [errDetail],
           },
           'error',
           lastBranchNodeId ? '触发异常' : undefined,
           fromId,
         );
         const errOut = ensureErrorOut(msg.code, st.commentHint || msg.detail, st.startLine);
+        if (!errOut.errorDetails) errOut.errorDetails = [];
+        errOut.errorDetails.push(errDetail);
         edges.push({
           id: nextId('edge'),
           from: throwNode.id,
@@ -1012,6 +1656,59 @@ export function analyzeAbapLogicFlow(
         });
       }
       continue;
+    }
+
+    // 7b. Soft Interface Error Exits (ev_type = 'E' / es_return-type = 'E' + RETURN)
+    {
+      const enclosingCond = branchConditionStack[branchConditionStack.length - 1];
+      const softErr = detectSoftErrorExit(stmts, stIdx, enclosingCond);
+      if (softErr) {
+        stats.throws += 1;
+        if (activeUnitRef.current) addUnique(activeUnitRef.current.throws, softErr.code);
+        const errDetail: AbapErrorExitDetail = {
+          id: nextId('edet'),
+          code: softErr.code,
+          kind: 'SOFT_RETURN',
+          unitId: activeUnitRef.current?.id,
+          unitName: activeUnitRef.current?.name,
+          startLine: st.startLine,
+          endLine: st.endLine,
+          ...(softErr.triggerCondition ? { triggerCondition: softErr.triggerCondition } : {}),
+          ...(softErr.messageExpr ? { messageExpr: softErr.messageExpr } : {}),
+          ...(softErr.textSymbolId ? { textSymbolId: softErr.textSymbolId } : {}),
+          exitsImmediately: softErr.exitsImmediately,
+          detail: st.commentHint || softErr.detail,
+        };
+        allErrors.push(errDetail);
+        const fromId = lastBranchNodeId || lastCenterNodeId;
+        const throwNode = addCenterNode(
+          {
+            kind: 'throw',
+            title: st.commentHint || `接口软报错 ${softErr.code}`,
+            subtitle: softErr.detail,
+            badge: '软报错',
+            messageCode: softErr.code,
+            startLine: st.startLine,
+            endLine: st.endLine,
+            codePreview: t.slice(0, 120),
+            errorDetails: [errDetail],
+          },
+          'error',
+          lastBranchNodeId ? '失败退出' : undefined,
+          fromId,
+        );
+        const errOut = ensureErrorOut(softErr.code, st.commentHint || softErr.detail, st.startLine);
+        errOut.badge = '软报错';
+        if (!errOut.errorDetails) errOut.errorDetails = [];
+        errOut.errorDetails.push(errDetail);
+        edges.push({
+          id: nextId('edge'),
+          from: throwNode.id,
+          to: errOut.id,
+          kind: 'error',
+        });
+        continue;
+      }
     }
 
     // 8. CALL FUNCTION / BAPI / RFC
@@ -1024,21 +1721,74 @@ export function analyzeAbapLogicFlow(
       const isBapi = fnName.startsWith('BAPI_');
       const isAlv = fnName.includes('ALV_GRID') || fnName.includes('ALV_LIST');
       const isCustom = /^(Z|Y)/.test(fnName);
-      const isUiHelperFm = !isBapi && !isAlv && !isCustom && UI_HELPER_FM_RE.test(fnName);
-      const badge = isAlv ? 'ALV' : isBapi ? 'BAPI' : isCustom ? 'Z函数' : 'FM';
+      const implicitInfo = IMPLICIT_READ_FM_HINTS[fnName];
+      const isUiHelperFm = !isBapi && !isAlv && !isCustom && !implicitInfo && UI_HELPER_FM_RE.test(fnName);
+      const callDetail = !isAlv
+        ? parseCallFunctionDetail(stmts, stIdx, {
+            id: nextId('cdet'),
+            unitId: activeUnitRef.current?.id,
+            unitName: activeUnitRef.current?.name,
+          })
+        : null;
+      if (callDetail && !isUiHelperFm) {
+        allCalls.push(callDetail);
+      }
+      const badge = isAlv
+        ? 'ALV'
+        : implicitInfo
+          ? '取数FM'
+          : callDetail?.execMode === 'RFC_DEST'
+            ? 'RFC'
+            : callDetail?.execMode === 'ASYNC_TASK' || callDetail?.execMode === 'BACKGROUND'
+              ? '异步'
+              : isBapi
+                ? 'BAPI'
+                : isCustom
+                  ? 'Z接口'
+                  : 'FM';
 
       if (!isUiHelperFm) stats.calls += 1;
 
       const cNode = addCenterNode({
         kind: isAlv ? 'output' : 'call',
-        title: st.commentHint || `调用 ${fnName}`,
-        subtitle: isBapi ? '标准业务 BAPI' : isAlv ? '展示 ALV 报表' : `CALL FUNCTION '${fnName}'`,
+        title: st.commentHint || (implicitInfo ? `${implicitInfo.label} (${fnName})` : `调用 ${fnName}`),
+        subtitle: callDetail?.purposeSummary || (isBapi ? '标准业务 BAPI' : isAlv ? '展示 ALV 报表' : `CALL FUNCTION '${fnName}'`),
         badge,
         startLine: st.startLine,
         endLine: st.endLine,
         codePreview: t.slice(0, 120),
+        ...(callDetail ? { callDetails: [callDetail] } : {}),
         ...(isUiHelperFm ? { isNoise: true } : {}),
       });
+
+      // Surface implicit-read FM tables on left lane too (e.g. READ_TEXT -> STXH/STXL)
+      if (implicitInfo) {
+        const primaryImplTbl = implicitInfo.tables[0];
+        if (primaryImplTbl) {
+          const leftTbl = ensureReadTable(primaryImplTbl, st.startLine);
+          if (!leftTbl.queryDetails) leftTbl.queryDetails = [];
+          leftTbl.queryDetails.push({
+            id: nextId('qdet'),
+            table: primaryImplTbl,
+            tableLabel: `${implicitInfo.label} (${fnName})`,
+            joinedTables: implicitInfo.tables.slice(1),
+            unitId: activeUnitRef.current?.id,
+            unitName: activeUnitRef.current?.name,
+            startLine: st.startLine,
+            endLine: st.endLine,
+            mode: 'SINGLE',
+            fields: ['*'],
+            fieldsSummary: `通过 ${fnName}`,
+            whereFields: [],
+            purposeKind: 'data_fetch',
+            purposeLabel: '封装取数',
+            purposeReason: st.commentHint || `${implicitInfo.label}（封装读取 ${implicitInfo.tables.join('/')}）`,
+            usages: [],
+          });
+          if (activeUnitRef.current) addUnique(activeUnitRef.current.readTables, primaryImplTbl);
+          edges.push({ id: nextId('edge'), from: leftTbl.id, to: cNode.id, kind: 'read' });
+        }
+      }
 
       if (isAlv) {
         if (activeUnitRef.current) activeUnitRef.current.hasAlv = true;
@@ -1061,6 +1811,10 @@ export function analyzeAbapLogicFlow(
           addUnique(activeUnitRef.current.bapiCalls, fnName);
         }
         const outNode = ensureBapiOut(fnName, st.startLine, badge, isUiHelperFm);
+        if (callDetail) {
+          if (!outNode.callDetails) outNode.callDetails = [];
+          outNode.callDetails.push(callDetail);
+        }
         edges.push({ id: nextId('edge'), from: cNode.id, to: outNode.id, kind: 'call' });
       }
       continue;
@@ -1076,11 +1830,21 @@ export function analyzeAbapLogicFlow(
       if (activeUnitRef.current && targetUnitId && targetUnitId !== activeUnitRef.current.id) {
         addUnique(activeUnitRef.current.callsUnits, targetUnitId);
       }
+      if (!targetUnitId && !noisy) {
+        if (!externalPerforms.some((ep) => ep.formName === formName)) {
+          externalPerforms.push({
+            formName,
+            line: st.startLine,
+            unitId: activeUnitRef.current?.id,
+            unitName: activeUnitRef.current?.name,
+          });
+        }
+      }
       addCenterNode({
         kind: 'call',
         title: st.commentHint || `子例程 ${formName}`,
-        subtitle: targetUnitId ? '点击进入该 FORM 流程' : `PERFORM ${formName}`,
-        badge: 'PERFORM',
+        subtitle: targetUnitId ? '点击进入该 FORM 流程' : `外部子例程 PERFORM ${formName}（未在当前文件展开）`,
+        badge: targetUnitId ? 'PERFORM' : '外部FORM',
         startLine: st.startLine,
         endLine: st.endLine,
         codePreview: t.slice(0, 120),
@@ -1144,18 +1908,37 @@ export function analyzeAbapLogicFlow(
     if (/^(INSERT|UPDATE|MODIFY|DELETE)\b/i.test(t)) {
       const w = extractWriteTable(t);
       if (w) {
+        const wDetail = parseDbWriteDetail(
+          stmts,
+          stIdx,
+          w.table,
+          tableDisplaySubtitle(w.table),
+          w.op as AbapWriteDetail['op'],
+          {
+            id: nextId('wdet'),
+            unitId: activeUnitRef.current?.id,
+            unitName: activeUnitRef.current?.name,
+            hasProgramCommit,
+          },
+        );
+        allWrites.push(wDetail);
         if (activeUnitRef.current) addUnique(activeUnitRef.current.writeTables, w.table);
         const wNode = addCenterNode({
           kind: 'write',
           title: st.commentHint || `${w.op} 写入 ${w.table}`,
-          subtitle: `落库更新表 ${w.table}`,
+          subtitle: wDetail.sourceVar
+            ? `FROM ${wDetail.sourceVar} · ${wDetail.hasCommitAfter ? '含 COMMIT' : '未见 COMMIT'}`
+            : `落库更新表 ${w.table}`,
           badge: w.op,
           startLine: st.startLine,
           endLine: st.endLine,
           codePreview: t.slice(0, 120),
           tables: [w.table],
+          writeDetails: [wDetail],
         });
         const rightTbl = ensureWriteTable(w.table, w.op, st.startLine);
+        if (!rightTbl.writeDetails) rightTbl.writeDetails = [];
+        rightTbl.writeDetails.push(wDetail);
         edges.push({
           id: nextId('edge'),
           from: wNode.id,
@@ -1213,7 +1996,7 @@ export function analyzeAbapLogicFlow(
     }
   }
 
-  // Add aggregated Input Parameters node on left lane if any selection parameters were found
+  // Add aggregated Input Parameters node on left lane (Selection Screen OR Function/Method Interface Contract)
   if (inputParams.length > 0) {
     const paramNames = inputParams.slice(0, 6).map((p) => p.name).join(', ');
     const inpNode: AbapFlowNode = {
@@ -1236,7 +2019,158 @@ export function analyzeAbapLogicFlow(
         kind: 'read',
       });
     }
+  } else if (interfaceSignature.length > 0) {
+    const ins = interfaceSignature.filter((p) => p.direction === 'IMPORTING' || p.direction === 'TABLES' || p.direction === 'CHANGING');
+    const outs = interfaceSignature.filter((p) => p.direction === 'EXPORTING');
+    const inTxt = ins.slice(0, 3).map((p) => p.name).join(', ');
+    const outTxt = outs.slice(0, 2).map((p) => p.name).join(', ');
+    const sigNode: AbapFlowNode = {
+      id: nextId('input'),
+      lane: 'left',
+      kind: 'input',
+      title: `接口入出参 (${interfaceSignature.length})`,
+      subtitle: [inTxt ? `入 ${inTxt}` : '', outTxt ? `出 ${outTxt}` : ''].filter(Boolean).join(' · ') || '接口参数签名',
+      badge: '接口契约',
+      startLine: interfaceSignature[0].line,
+      endLine: interfaceSignature[interfaceSignature.length - 1].line,
+      interfaceParams: interfaceSignature,
+      tags: [
+        ...(ins.length > 0 ? [`入参 ${ins.length}`] : []),
+        ...(outs.length > 0 ? [`出参 ${outs.length}`] : []),
+      ],
+    };
+    nodes.unshift(sigNode);
+    const firstEntry = nodes.find((n) => n.lane === 'center' && n.kind === 'entry');
+    if (firstEntry) {
+      edges.push({
+        id: nextId('edge'),
+        from: sigNode.id,
+        to: firstEntry.id,
+        kind: 'read',
+      });
+    }
   }
+
+  // Enrich each left-lane table_read card directly with what fields it fetches & WHY it reads the table
+  for (const leftNode of readTableNodes.values()) {
+    const details = leftNode.queryDetails ?? [];
+    if (details.length === 0) continue;
+
+    // Pick highest-priority purpose across all SELECTs touching this table
+    const sortedByPurpose = [...details].sort(
+      (a, b) => PURPOSE_META[b.purposeKind].rank - PURPOSE_META[a.purposeKind].rank,
+    );
+    const primary = sortedByPurpose[0];
+    const tblDesc = tableDisplaySubtitle(leftNode.title);
+
+    // Aggregate unique fields fetched from this table
+    const mergedFields: string[] = [];
+    for (const d of details) {
+      for (const f of d.fields) {
+        if (!mergedFields.includes(f)) mergedFields.push(f);
+      }
+    }
+    const fetchText =
+      mergedFields.length === 0 || (mergedFields.length === 1 && mergedFields[0] === '*')
+        ? '全字段 (*)'
+        : mergedFields.length > 3
+          ? `${mergedFields.slice(0, 3).join(', ')} +${mergedFields.length - 3}`
+          : mergedFields.join(', ');
+    const targetText = primary.intoTarget ? ` → ${primary.intoTarget}` : '';
+
+    leftNode.badge = primary.purposeLabel;
+    leftNode.subtitle = `${tblDesc} · 取 ${fetchText}${targetText}`;
+
+    const tags: string[] = [];
+    if (details.length > 1) tags.push(`${details.length} 处取数`);
+    const extraPurposes = [...new Set(details.map((d) => d.purposeLabel))].filter(
+      (lbl) => lbl !== primary.purposeLabel,
+    );
+    if (extraPurposes.length > 0) tags.push(extraPurposes[0]);
+    if (primary.joinedTables.length > 0) {
+      tags.push(`JOIN ${primary.joinedTables[0]}`);
+    } else if (primary.whereFields.length > 0) {
+      tags.push(`按 ${primary.whereFields.slice(0, 2).join('/')}`);
+    }
+    if (tags.length > 0) leftNode.tags = tags.slice(0, 3);
+  }
+
+  // Enrich right-lane BAPI / Interface cards with parameter counts, RFC/async mode, and error-check badges
+  for (const bNode of bapiOutNodes.values()) {
+    const cList = bNode.callDetails ?? [];
+    if (cList.length === 0) continue;
+    const first = cList[0];
+    bNode.subtitle = first.purposeSummary;
+    const totalIn = first.exporting.length + first.tables.length + first.changing.length;
+    const totalOut = first.importing.length;
+    const tags: string[] = [];
+    if (totalIn > 0 || totalOut > 0) {
+      tags.push(`入 ${totalIn} · 出 ${totalOut}`);
+    }
+    if (cList.length > 1) tags.push(`${cList.length} 处调用`);
+    if (first.destination) tags.push(`RFC:${first.destination}`);
+    else if (first.execMode === 'ASYNC_TASK') tags.push('异步任务');
+    else if (first.execMode === 'BACKGROUND') tags.push('后台任务');
+    if (!first.hasErrorCheck && (first.callKind === 'BAPI' || first.callKind === 'CUSTOM_FM')) {
+      tags.push('未检返回');
+    }
+    if (tags.length > 0) bNode.tags = tags.slice(0, 3);
+  }
+
+  // Enrich right-lane DB write cards with source container & COMMIT status
+  for (const wNode of writeTableNodes.values()) {
+    const wList = wNode.writeDetails ?? [];
+    if (wList.length === 0) continue;
+    const first = wList[0];
+    wNode.subtitle = `${first.tableLabel}${first.sourceVar ? ` · FROM ${first.sourceVar}` : ''}`;
+    const tags: string[] = [first.op];
+    if (wList.length > 1) tags.push(`${wList.length} 处写库`);
+    tags.push(first.hasCommitAfter ? '含 COMMIT' : '未见 COMMIT');
+    wNode.tags = tags.slice(0, 3);
+  }
+
+  // Enrich right-lane Error cards with trigger condition & soft/hard badge
+  for (const eNode of errorOutNodes.values()) {
+    const eList = eNode.errorDetails ?? [];
+    if (eList.length === 0) continue;
+    const first = eList[0];
+    if (first.triggerCondition) {
+      eNode.subtitle = `条件：${first.triggerCondition.slice(0, 56)}`;
+    }
+    const tags: string[] = [first.kind === 'SOFT_RETURN' ? '接口软报错' : first.kind === 'EXCEPTION' ? '类异常' : '阻断消息'];
+    if (eList.length > 1) tags.push(`${eList.length} 处触发`);
+    if (first.exitsImmediately) tags.push('退出');
+    eNode.tags = tags.slice(0, 3);
+  }
+
+  // Extract hardcoded business values & scan deep ABAP production risks
+  const hardcodes = extractBusinessHardcodes(stmts, constantsMap);
+  const deepRisks = scanDeepAbapRisks(stmts, stmtUnitIds, allCalls, allWrites, hardcodes);
+  for (const dr of deepRisks) {
+    risks.push({
+      id: dr.id,
+      severity: dr.severity,
+      title: dr.title,
+      detail: dr.detail,
+      line: dr.line,
+      unitId: dr.unitId,
+    });
+  }
+
+  // Build top suggested fields/variables for 1-click single-field lineage tracing
+  const lineageCandidates: string[] = [];
+  const pushCand = (raw?: string) => {
+    const f = raw?.trim().toUpperCase();
+    if (!f || f === '*' || f.length < 3 || f.includes(' ') || f.includes('(')) return;
+    if (!lineageCandidates.includes(f)) lineageCandidates.push(f);
+  };
+  for (const q of allQueries) {
+    for (const f of q.fields.slice(0, 2)) pushCand(f);
+    pushCand(q.intoTarget);
+    for (const wf of q.whereFields.slice(0, 2)) pushCand(wf);
+  }
+  for (const p of interfaceSignature.slice(0, 4)) pushCand(p.name);
+  for (const c of Object.values(constantsMap).slice(0, 3)) pushCand(c.name);
 
   stats.readTables = readTableNodes.size;
   stats.writeTables = writeTableNodes.size;
@@ -1253,6 +2187,16 @@ export function analyzeAbapLogicFlow(
     nodes,
     edges,
     risks,
+    queries: allQueries,
+    calls: allCalls,
+    writes: allWrites,
+    errors: allErrors,
+    constants: constantsMap,
+    hardcodes,
+    textSymbols,
+    interfaceSignature,
+    externalPerforms,
+    suggestedLineageFields: lineageCandidates.slice(0, 12),
     stats,
   };
 }
@@ -1277,11 +2221,11 @@ export function computeAbapMacroLayout(
   const unitCardId = (uid: string) => `macro-${uid}`;
 
   const LEFT_X = 24;
-  const LEFT_W = 224;
-  const CENTER_X = 304;
+  const LEFT_W = 268;
+  const CENTER_X = 348;
   const CENTER_W = 368;
-  const RIGHT_X = 736;
-  const RIGHT_W = 236;
+  const RIGHT_X = 776;
+  const RIGHT_W = 268;
   const TOP_PAD = 56;
   const BOTTOM_PAD = 36;
 
@@ -1315,7 +2259,8 @@ export function computeAbapMacroLayout(
   const readTableNodeByName = new Map<string, AbapFlowLayoutNode>();
   let inputLayoutNode: AbapFlowLayoutNode | null = null;
   for (const n of leftSourceNodes) {
-    const h = n.subtitle ? 56 : 44;
+    const hasTags = Boolean(n.tags && n.tags.length > 0);
+    const h = n.kind === 'table_read' || n.kind === 'input' ? (hasTags ? 84 : 66) : n.subtitle ? 56 : 44;
     const ln: AbapFlowLayoutNode = { ...n, x: LEFT_X, y: leftY, width: LEFT_W, height: h };
     layoutNodes.push(ln);
     nodeMap.set(ln.id, ln);
@@ -1355,7 +2300,13 @@ export function computeAbapMacroLayout(
     }
 
     const rk = unitRisks.get(u.id);
-    const h = rk ? 84 : 74;
+    const unitQueries = (graph.queries ?? []).filter((q) => q.unitId === u.id);
+    const unitCalls = (graph.calls ?? []).filter((c) => c.unitId === u.id);
+    const unitWrites = (graph.writes ?? []).filter((w) => w.unitId === u.id);
+    const unitErrors = (graph.errors ?? []).filter((e) => e.unitId === u.id);
+    const unitExtPerforms = (graph.externalPerforms ?? []).filter((ep) => ep.unitId === u.id);
+    if (unitExtPerforms.length > 0) tags.push(`外部FORM ${unitExtPerforms.length}`);
+    const h = rk ? 88 : 78;
     const ln: AbapFlowLayoutNode = {
       id: unitCardId(u.id),
       lane: 'center',
@@ -1369,6 +2320,11 @@ export function computeAbapMacroLayout(
       endLine: u.endLine,
       tables: [...u.readTables, ...u.writeTables],
       tags,
+      ...(unitQueries.length > 0 ? { queryDetails: unitQueries } : {}),
+      ...(unitCalls.length > 0 ? { callDetails: unitCalls } : {}),
+      ...(unitWrites.length > 0 ? { writeDetails: unitWrites } : {}),
+      ...(unitErrors.length > 0 ? { errorDetails: unitErrors } : {}),
+      ...(unitExtPerforms.length > 0 ? { externalPerforms: unitExtPerforms } : {}),
       ...(rk ? { riskHint: rk.title } : {}),
       x: CENTER_X,
       y: centerY,
@@ -1397,7 +2353,8 @@ export function computeAbapMacroLayout(
   let alvLayoutNode: AbapFlowLayoutNode | null = null;
 
   for (const n of rightSourceNodes) {
-    const h = n.subtitle ? 58 : 46;
+    const hasTags = Boolean(n.tags && n.tags.length > 0);
+    const h = hasTags ? 82 : n.subtitle ? 62 : 48;
     const ln: AbapFlowLayoutNode = { ...n, x: RIGHT_X, y: rightY, width: RIGHT_W, height: h };
     layoutNodes.push(ln);
     nodeMap.set(ln.id, ln);
@@ -1619,11 +2576,11 @@ export function computeAbapFlowLayout(
   );
 
   const LEFT_X = 24;
-  const LEFT_W = 224;
-  const CENTER_X = 304;
+  const LEFT_W = 268;
+  const CENTER_X = 348;
   const CENTER_W = 356;
-  const RIGHT_X = 724;
-  const RIGHT_W = 236;
+  const RIGHT_X = 768;
+  const RIGHT_W = 268;
   const TOP_PAD = 56;
   const BOTTOM_PAD = 36;
 
@@ -1632,7 +2589,8 @@ export function computeAbapFlowLayout(
 
   let leftY = TOP_PAD;
   for (const n of leftNodes) {
-    const h = n.subtitle ? 58 : 44;
+    const hasTags = Boolean(n.tags && n.tags.length > 0);
+    const h = n.kind === 'table_read' || n.kind === 'input' ? (hasTags ? 84 : 66) : n.subtitle ? 58 : 44;
     const ln: AbapFlowLayoutNode = { ...n, x: LEFT_X, y: leftY, width: LEFT_W, height: h };
     layoutNodes.push(ln);
     nodeMap.set(ln.id, ln);
@@ -1658,7 +2616,8 @@ export function computeAbapFlowLayout(
 
   let rightY = TOP_PAD;
   for (const n of rightNodes) {
-    const h = n.subtitle ? 60 : 46;
+    const hasTags = Boolean(n.tags && n.tags.length > 0);
+    const h = hasTags ? 82 : n.subtitle ? 62 : 48;
     const ln: AbapFlowLayoutNode = { ...n, x: RIGHT_X, y: rightY, width: RIGHT_W, height: h };
     layoutNodes.push(ln);
     nodeMap.set(ln.id, ln);
@@ -1846,6 +2805,18 @@ export function buildAbapFlowAiSpecPrompt(graph: AbapFlowGraph, sourceText: stri
     `- 关键 BAPI/接口 (${bapis.length})：${bapis.join(', ') || '无'}`,
     `- 阻断报错点 (${errs.length})：${errs.join(' ; ') || '无'}`,
   ];
+
+  if (graph.queries && graph.queries.length > 0) {
+    lines.push(
+      `- 核心取数清单 (${graph.queries.length} 处)：\n${graph.queries
+        .slice(0, 20)
+        .map(
+          (q) =>
+            `  * L${q.startLine} ${q.table}(${q.tableLabel}) [${q.purposeLabel}] 取 ${q.fieldsSummary}${q.intoTarget ? ` -> ${q.intoTarget}` : ''}${q.whereClause ? ` WHERE ${q.whereClause}` : ''} | 目的：${q.purposeReason}`,
+        )
+        .join('\n')}`,
+    );
+  }
 
   if (graph.risks.length > 0) {
     lines.push(`- 静态风险预警：${graph.risks.map((r) => `L${r.line} ${r.title}`).join(' ; ')}`);

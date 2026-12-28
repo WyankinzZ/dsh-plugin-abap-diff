@@ -498,6 +498,116 @@ START-OF-SELECTION.
   ENDLOOP.
 `,
   },
+  {
+    id: 'zmm-open-po-calc',
+    label: 'ZMM_OPEN_PO_CALC 未清核算',
+    objectType: 'PROG',
+    objectName: 'ZMM_OPEN_PO_CALC',
+    description: '演示单字段实值溯源：EKPO 取数 -> EKBE 收货累加扣减 -> 交货完成清零 / 缺科目改状态 E',
+    sourceText: `*&---------------------------------------------------------------------*
+*& Report ZMM_OPEN_PO_CALC
+*& 采购订单未清数量、未清金额与审批状态核算
+*&---------------------------------------------------------------------*
+REPORT zmm_open_po_calc.
+
+TYPES: BEGIN OF ty_out,
+         ebeln    TYPE ekko-ebeln,    " 采购订单号
+         ebelp    TYPE ekpo-ebelp,    " 行项目
+         lifnr    TYPE ekko-lifnr,    " 供应商
+         bukrs    TYPE ekko-bukrs,    " 公司代码
+         werks    TYPE ekpo-werks,    " 工厂
+         menge    TYPE ekpo-menge,    " 订单数量
+         netwr    TYPE ekpo-netwr,    " 净价值
+         elikz    TYPE ekpo-elikz,    " 交货已完成标记
+         gr_qty   TYPE ekbe-menge,    " 已收货数量
+         open_qty TYPE ekpo-menge,    " 未清数量
+         open_amt TYPE ekpo-netwr,    " 未清金额
+         status   TYPE char1,         " 核算状态
+         msg      TYPE char80,        " 状态说明
+       END OF ty_out.
+
+CONSTANTS: c_ok  TYPE char1 VALUE 'S',
+           c_err TYPE char1 VALUE 'E'.
+
+SELECT-OPTIONS: s_ebeln FOR ekko-ebeln. " 采购订单号
+PARAMETERS:     p_bukrs TYPE ekko-bukrs DEFAULT 'CN01'. " 公司代码
+
+DATA: gt_out TYPE STANDARD TABLE OF ty_out,
+      gs_out TYPE ty_out.
+
+START-OF-SELECTION.
+  PERFORM frm_fetch_po_and_gr.
+  PERFORM frm_calc_open_values.
+  PERFORM frm_display_result.
+
+FORM frm_fetch_po_and_gr.
+  " 1. 读取采购订单抬头与行项目
+  SELECT a~ebeln, a~bukrs, a~lifnr, b~ebelp, b~werks, b~menge, b~netwr, b~elikz
+    FROM ekko AS a
+    INNER JOIN ekpo AS b ON a~ebeln = b~ebeln
+    INTO CORRESPONDING FIELDS OF TABLE @gt_out
+    WHERE a~ebeln IN @s_ebeln
+      AND a~bukrs = @p_bukrs.
+
+  " 2. 批量拉取订单收货历史 EKBE
+  IF gt_out IS NOT INITIAL.
+    SELECT ebeln, ebelp, vgabe, menge, dmbtr
+      FROM ekbe
+      INTO TABLE @DATA(lt_ekbe)
+      FOR ALL ENTRIES IN @gt_out
+      WHERE ebeln = @gt_out-ebeln
+        AND vgabe = '1'.
+  ENDIF.
+ENDFORM.
+
+FORM frm_calc_open_values.
+  DATA: lv_gr_qty TYPE ekbe-menge, " 累计收货数量
+        lv_gr_amt TYPE ekbe-dmbtr. " 累计收货金额
+
+  LOOP AT gt_out ASSIGNING FIELD-SYMBOL(<fs_out>).
+    CLEAR: lv_gr_qty, lv_gr_amt.
+    <fs_out>-status = c_ok.
+
+    " 累加该行历史收货数量与金额
+    LOOP AT lt_ekbe INTO DATA(ls_ekbe) WHERE ebeln = <fs_out>-ebeln AND ebelp = <fs_out>-ebelp.
+      lv_gr_qty = lv_gr_qty + ls_ekbe-menge.
+      lv_gr_amt = lv_gr_amt + ls_ekbe-dmbtr.
+    ENDLOOP.
+
+    <fs_out>-gr_qty   = lv_gr_qty.
+    <fs_out>-open_qty = <fs_out>-menge - lv_gr_qty.
+    <fs_out>-open_amt = <fs_out>-netwr - lv_gr_amt.
+
+    " 交货已完成标记置位时，强制将未清数量与未清金额清零
+    IF <fs_out>-elikz = 'X'.
+      <fs_out>-open_qty = 0.
+      <fs_out>-open_amt = 0.
+      <fs_out>-msg = '交货已完成，未清项已清零'.
+    ENDIF.
+
+    " 核对供应商公司代码统驭科目
+    SELECT SINGLE lifnr, akont
+      FROM lfb1
+      INTO @DATA(ls_lfb1)
+      WHERE lifnr = @<fs_out>-lifnr
+        AND bukrs = @<fs_out>-bukrs.
+
+    IF sy-subrc <> 0 OR ls_lfb1-akont IS INITIAL.
+      <fs_out>-status = c_err.
+      <fs_out>-msg = '供应商缺少财务统驭科目'.
+      CLEAR <fs_out>-open_amt.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+FORM frm_display_result.
+  cl_salv_table=>factory(
+    IMPORTING r_salv_table = DATA(lo_alv)
+    CHANGING  t_table      = gt_out ).
+  lo_alv->display( ).
+ENDFORM.
+`,
+  },
 ];
 
 export interface AbapFlowTraceDemoScenario {
@@ -570,20 +680,33 @@ export const ABAP_MISSING_DOC_DEMO_CASES: AbapMissingDocDemoCase[] = [
   { docValue: '4500155753', tag: '正常通过' },
 ];
 
+export interface AbapFieldValueDemoCase {
+  docValue: string;
+  targetField: string;
+  tag: string;
+}
+
+export const ABAP_FIELD_VALUE_DEMO_CASES: AbapFieldValueDemoCase[] = [
+  { docValue: '4500155753', targetField: 'OPEN_QTY', tag: '收货累加扣减' },
+  { docValue: '4500155754', targetField: 'OPEN_AMT', tag: '交货完成清零' },
+  { docValue: '4500155755', targetField: 'STATUS', tag: '缺科目改 E' },
+  { docValue: '4500155755', targetField: 'OPEN_AMT', tag: 'CLEAR 清空' },
+];
+
 /**
- * In-memory SAP demo tables powering offline live path tracing & missing-doc funnel diagnostics.
+ * In-memory SAP demo tables powering offline live path tracing, missing-doc funnel, and field value replay.
  */
 export function createDemoFlowSqlExecutor(): TraceSqlExecutor {
   const poRows = [
-    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '2000.00' },
-    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH01', NETWR: '4800.00' },
-    { EBELN: '4500155754', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', NETWR: '1500.00' },
-    { EBELN: '4500155755', BUKRS: 'CN01', LIFNR: '0000810099', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '3200.00' },
-    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', NETWR: '1800.00' },
-    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', NETWR: '2400.00' },
-    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00030', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH02', NETWR: '3100.00' },
+    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', MENGE: '100', NETWR: '2000.00', ELIKZ: '' },
+    { EBELN: '4500155753', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH01', MENGE: '200', NETWR: '4800.00', ELIKZ: '' },
+    { EBELN: '4500155754', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', MENGE: '50', NETWR: '1500.00', ELIKZ: 'X' },
+    { EBELN: '4500155755', BUKRS: 'CN01', LIFNR: '0000810099', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', MENGE: '80', NETWR: '3200.00', ELIKZ: '' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047010903', WERKS: 'A050', MATKL: 'CH01', MENGE: '60', NETWR: '1800.00', ELIKZ: '' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00020', MATNR: '000000000047012500', WERKS: 'A050', MATKL: 'CH99', MENGE: '90', NETWR: '2400.00', ELIKZ: '' },
+    { EBELN: '4500155756', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00030', MATNR: '000000000047011208', WERKS: 'A050', MATKL: 'CH02', MENGE: '120', NETWR: '3100.00', ELIKZ: '' },
     // 4500155757: Plant is B020 (fails WHERE b~werks = 'A050') AND MATKL is CH99 (also triggers post-filter preview!)
-    { EBELN: '4500155757', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'B020', MATKL: 'CH99', NETWR: '1950.00' },
+    { EBELN: '4500155757', BUKRS: 'CN01', LIFNR: '0000810082', EBELP: '00010', MATNR: '000000000047012500', WERKS: 'B020', MATKL: 'CH99', MENGE: '65', NETWR: '1950.00', ELIKZ: '' },
   ];
 
   // Standalone EKKO headers (includes 4500155758 which has header in EKKO but 0 items in EKPO!)
@@ -602,9 +725,18 @@ export function createDemoFlowSqlExecutor(): TraceSqlExecutor {
     MATNR: r.MATNR,
     WERKS: r.WERKS,
     MATKL: r.MATKL,
+    MENGE: r.MENGE,
     NETWR: r.NETWR,
+    ELIKZ: r.ELIKZ,
     LOEKZ: '',
   }));
+  const ekbeRows = [
+    { EBELN: '4500155753', EBELP: '00010', BELNR: '5000011001', VGABE: '1', MENGE: '35', DMBTR: '700.00' },
+    { EBELN: '4500155753', EBELP: '00010', BELNR: '5000011008', VGABE: '1', MENGE: '25', DMBTR: '500.00' },
+    { EBELN: '4500155753', EBELP: '00020', BELNR: '5000011009', VGABE: '1', MENGE: '80', DMBTR: '1920.00' },
+    { EBELN: '4500155754', EBELP: '00010', BELNR: '5000011015', VGABE: '1', MENGE: '20', DMBTR: '600.00' },
+    { EBELN: '4500155755', EBELP: '00010', BELNR: '5000011022', VGABE: '1', MENGE: '30', DMBTR: '1200.00' },
+  ];
   const ruleRows = [
     { WERKS: 'A050', MATKL: 'CH01', REL_CODE: '01', ACTIVE: 'X', REMARK: '化工原料自动审批' },
     { WERKS: 'A050', MATKL: 'CH02', REL_CODE: '02', ACTIVE: 'X', REMARK: '辅材二级审批' },
@@ -644,6 +776,7 @@ export function createDemoFlowSqlExecutor(): TraceSqlExecutor {
     if (up.includes('FROM EKKO') && up.includes('JOIN EKPO')) src = poRows;
     else if (up.includes('FROM EKKO')) src = ekkoHeaders;
     else if (up.includes('FROM EKPO')) src = ekpoItems;
+    else if (up.includes('FROM EKBE')) src = ekbeRows;
     else if (up.includes('FROM ZMM_VERIFY_RULE')) src = ruleRows;
     else if (up.includes('FROM LFA1') || up.includes('FROM LFB1')) src = vendorRows;
     else if (up.includes('FROM MARV')) src = marvRows;

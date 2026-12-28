@@ -1,0 +1,23 @@
+{
+  "name": "sap-lens",
+  "version": "0.5.0",
+  "displayName": "SAP Lens",
+  "description": "面向 SAP 开发与业务场景的一体化工作台插件：内置本地 Web 可视化工作台（ABAP 逻辑画布、模拟运行、漏单排查、BAPI 真落库验证、SE16N 中文查数与 ER 关系图、影子 Git 红绿 Diff、只读保护锁）及开箱即用的 SAP 诊断 MCP 工具与技能。",
+  "author": {
+    "name": "WyankinzZ",
+    "email": "1505228414@qq.com"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/WyankinzZ/dsh-plugin-abap-diff",
+  "repository": "https://github.com/WyankinzZ/dsh-plugin-abap-diff",
+  "keywords": [
+    "sap",
+    "abap",
+    "adt",
+    "bapi",
+    "se16n",
+    "se80",
+    "mcp",
+    "diff"
+  ]
+}

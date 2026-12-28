@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.4.4",
-  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、ABAP 逻辑画布（模拟运行/漏单排查/选择屏幕仿真/数据血缘）、BAPI 真落库验证（含参照单据与 EXTENSIONIN）、SE16N 中文查数、异常一键诊断与跨系统对数。",
+  "version": "0.4.5",
+  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、ABAP 逻辑画布（取数透视/单字段实值溯源/模拟运行/漏单排查/DSH直连AI省Token解读/选择屏幕仿真/数据模型）、BAPI 真落库验证（含参照单据与 EXTENSIONIN）、SE16N 中文查数、异常一键诊断与跨系统对数。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
   "license": "MIT",
@@ -30,6 +30,9 @@
   },
   "type": "module",
   "main": "./lib/index.js",
+  "bin": {
+    "sap-lens": "./lib/standalone-cli.js"
+  },
   "exports": {
     ".": {
       "default": "./lib/index.js"
@@ -52,6 +55,11 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:vsix": "node scripts/build.mjs && node scripts/build-vsix.mjs",
+    "build:qoder": "node scripts/build.mjs && node scripts/build-qoder-zip.mjs",
+    "build:all": "node scripts/build.mjs && node scripts/build-vsix.mjs && node scripts/build-qoder-zip.mjs",
+    "start:standalone": "node lib/standalone-cli.js",
+    "proxy": "node lib/standalone-cli.js proxy",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/**/*.test.ts"
   },

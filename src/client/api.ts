@@ -1,10 +1,15 @@
 import type {
+  AbapAiExplainRequest,
+  AbapAiExplainResult,
   AbapDiffSettings,
+  AbapFieldValueTraceResult,
   AbapFlowTraceResult,
   AbapMissingDocDiagnosisResult,
   DiffDetailResponse,
+  DshLlmModelsResponse,
   FileCommitHistoryItem,
   McpBehaviorEvent,
+  McpConnectionsImportResult,
   McpConnectionsListResult,
   McpConnectionTestResult,
   McpServerUpsertInput,
@@ -24,12 +29,14 @@ import type {
   SapDumpDetail,
   SapDumpSummary,
   SapErrorDetectiveResult,
+  SapFlowEnrichResult,
   SapFunctionDescribeResult,
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
   SapJobItem,
   SapJoinClauseInput,
+  SapLensPlatformInfo,
   SapObjectRef,
   SapPackageInventory,
   SapProgramTextPool,
@@ -52,15 +59,45 @@ import type {
   TrackingSessionSummary,
 } from '../shared/types.ts';
 
-const API_BASE = '/dsh-abap-diff';
+function getApiBase(): string {
+  if (typeof window !== 'undefined') {
+    const custom = (window as unknown as { __SAP_LENS_API_BASE__?: string }).__SAP_LENS_API_BASE__;
+    if (typeof custom === 'string' && custom.trim()) {
+      return custom.trim().replace(/\/+$/, '');
+    }
+  }
+  return '/dsh-abap-diff';
+}
+
+function getAuthToken(): string {
+  if (typeof window !== 'undefined') {
+    const tok = (window as unknown as { __SAP_LENS_TOKEN__?: string }).__SAP_LENS_TOKEN__;
+    if (typeof tok === 'string' && tok.trim()) return tok.trim();
+  }
+  return '';
+}
+
+function apiUrl(subPath: string): string {
+  const base = getApiBase();
+  const normalized = subPath.startsWith('/') ? subPath : `/${subPath}`;
+  return `${base}${normalized}`;
+}
+
+const API_BASE = getApiBase();
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const resolvedUrl =
+    url.startsWith('/dsh-abap-diff') && getApiBase() !== '/dsh-abap-diff'
+      ? `${getApiBase()}${url.slice('/dsh-abap-diff'.length)}`
+      : url;
+  const token = getAuthToken();
+  const res = await fetch(resolvedUrl, {
     ...init,
-    credentials: 'same-origin',
+    credentials: token ? 'omit' : 'same-origin',
     cache: 'no-store',
     headers: {
       ...(init?.body ? { 'content-type': 'application/json' } : {}),
+      ...(token ? { 'x-sap-lens-token': token } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -312,6 +349,40 @@ export const abapDiffApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  traceSapFieldValue: (payload: {
+    serverName: string;
+    objectName?: string;
+    sourceText: string;
+    docValue: string;
+    targetField: string;
+    inputs?: Record<string, string>;
+    baseTable?: string;
+    keyField?: string;
+  }) =>
+    fetchJson<AbapFieldValueTraceResult>(`${API_BASE}/sap/biz/field-value-trace`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  enrichSapFlowMetadata: (payload: {
+    serverName: string;
+    tables?: string[];
+    functions?: string[];
+    messages?: Array<{ msgClass: string; msgNo: string }>;
+    programName?: string;
+    functionGroup?: string;
+    textSymbols?: string[];
+  }) =>
+    fetchJson<SapFlowEnrichResult>(`${API_BASE}/sap/biz/flow-enrich`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listDshLlmModels: () =>
+    fetchJson<DshLlmModelsResponse>(`${API_BASE}/sap/biz/llm-models`),
+  explainAbapWithAi: (payload: AbapAiExplainRequest) =>
+    fetchJson<AbapAiExplainResult>(`${API_BASE}/sap/biz/ai-explain`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getSapDocumentPanorama: (
     serverName: string,
     opts: { docType: SapDocPanoramaType; docNumber: string; companyCode?: string; fiscalYear?: string },
@@ -492,6 +563,12 @@ export const abapDiffApi = {
       method: 'POST',
       body: '{}',
     }),
+  getPlatformInfo: () => fetchJson<SapLensPlatformInfo>(`${API_BASE}/platform/info`),
+  importDetectedMcpConnections: () =>
+    fetchJson<McpConnectionsImportResult>(`${API_BASE}/mcp/connections/import-detected`, {
+      method: 'POST',
+      body: '{}',
+    }),
 };
 
 // Shared reactive store powered by SSE + slow fallback polling
@@ -530,7 +607,11 @@ export async function refreshTrackerState(): Promise<TrackerStateSummary | null>
 function connectEventStream(): void {
   if (typeof EventSource === 'undefined' || eventSource) return;
   try {
-    const es = new EventSource(`${API_BASE}/events`, { withCredentials: true });
+    const token = getAuthToken();
+    const eventsUrl = token
+      ? `${apiUrl('/events')}?token=${encodeURIComponent(token)}`
+      : apiUrl('/events');
+    const es = new EventSource(eventsUrl, { withCredentials: !token });
     es.addEventListener('open', () => {
       sseConnected = true;
     });
