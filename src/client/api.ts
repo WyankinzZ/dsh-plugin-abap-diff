@@ -34,6 +34,8 @@ import type {
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
+  SapInterfaceLogPullResult,
+  SapInterfaceXrayResult,
   SapJobItem,
   SapJoinClauseInput,
   SapLensPlatformInfo,
@@ -52,12 +54,34 @@ import type {
   SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
+  SapTrRadarResult,
   SapValueProbeResult,
   StorageStats,
   TrackerStateSummary,
   TrackingSession,
   TrackingSessionSummary,
 } from '../shared/types.ts';
+
+export interface SapLensRpcRequest {
+  method: string;
+  path: string;
+  body?: string;
+}
+
+export interface SapLensRpcResponse {
+  status: number;
+  data: unknown;
+}
+
+export type SapLensRpcTransport = (req: SapLensRpcRequest) => Promise<SapLensRpcResponse>;
+
+function getRpcTransport(): SapLensRpcTransport | null {
+  if (typeof window !== 'undefined') {
+    const fn = (window as unknown as { __SAP_LENS_RPC__?: unknown }).__SAP_LENS_RPC__;
+    if (typeof fn === 'function') return fn as SapLensRpcTransport;
+  }
+  return null;
+}
 
 function getApiBase(): string {
   if (typeof window !== 'undefined') {
@@ -86,6 +110,17 @@ function apiUrl(subPath: string): string {
 const API_BASE = getApiBase();
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const rpc = getRpcTransport();
+  if (rpc) {
+    const method = (init?.method || 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    const res = await rpc({ method, path: url, ...(body !== undefined ? { body } : {}) });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error((res.data as { error?: string })?.error || `HTTP ${res.status}`);
+    }
+    return res.data as T;
+  }
+
   const resolvedUrl =
     url.startsWith('/dsh-abap-diff') && getApiBase() !== '/dsh-abap-diff'
       ? `${getApiBase()}${url.slice('/dsh-abap-diff'.length)}`
@@ -467,6 +502,34 @@ export const abapDiffApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  analyzeInterfaceXray: (payload: {
+    serverName: string;
+    functionName: string;
+    payloadText: string;
+  }) =>
+    fetchJson<SapInterfaceXrayResult>(`${API_BASE}/sap/biz/interface-xray`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pullInterfaceLogs: (payload: {
+    serverName: string;
+    logTableName: string;
+    whereClause?: string;
+    maxRows?: number;
+  }) =>
+    fetchJson<SapInterfaceLogPullResult>(`${API_BASE}/sap/biz/interface-log-pull`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  scanTrRadar: (payload: {
+    sourceServer: string;
+    targetServer?: string;
+    trkorr: string;
+  }) =>
+    fetchJson<SapTrRadarResult>(`${API_BASE}/sap/tr-radar`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listMcpConnections: () => fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections`),
   upsertMcpConnection: (payload: McpServerUpsertInput) =>
     fetchJson<McpConnectionsListResult>(`${API_BASE}/mcp/connections/upsert`, {
@@ -605,6 +668,7 @@ export async function refreshTrackerState(): Promise<TrackerStateSummary | null>
 }
 
 function connectEventStream(): void {
+  if (getRpcTransport()) return;
   if (typeof EventSource === 'undefined' || eventSource) return;
   try {
     const token = getAuthToken();
@@ -653,11 +717,16 @@ function scheduleNextPoll(): void {
     timer = null;
     return;
   }
-  const interval = sseConnected
-    ? 15000
-    : currentState?.recording || (currentState?.runningMcpCount ?? 0) > 0
-      ? 1500
-      : 4000;
+  const isRpcMode = Boolean(getRpcTransport());
+  const interval = isRpcMode
+    ? (currentState?.runningMcpCount ?? 0) > 0
+      ? 5000
+      : 15000
+    : sseConnected
+      ? 15000
+      : currentState?.recording || (currentState?.runningMcpCount ?? 0) > 0
+        ? 1500
+        : 4000;
   timer = setTimeout(async () => {
     if (typeof document === 'undefined' || !document.hidden) {
       await refreshTrackerState();

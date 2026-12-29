@@ -16,7 +16,9 @@ import type {
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
 import { CodeOutlineBar } from './CodeOutlineBar.tsx';
+import { syncCopilotModelContext } from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
+import { SapTrRadarPanel } from './SapTrRadarPanel.tsx';
 import {
   extractCodeOutline,
   tokenizeCodeLine,
@@ -29,7 +31,7 @@ import {
   parseSe11Fields,
 } from './se80-helpers.ts';
 
-type ExplorerSubView = 'objects' | 'transports' | 'dumps' | 'inactive';
+export type ExplorerSubView = 'objects' | 'transports' | 'tr_radar' | 'dumps' | 'inactive';
 
 interface RecentExplorerItem {
   serverName: string;
@@ -91,13 +93,23 @@ function getTrReleaseBadge(status?: string, statusText?: string, bucket?: string
   return { label: statusText || status || '未知状态', cls: 'muted' };
 }
 
+export interface ExplorerRadarNavTarget {
+  subView?: ExplorerSubView;
+  serverName?: string;
+  targetServerName?: string;
+  trkorr?: string;
+  demoId?: string;
+}
+
 interface SapExplorerPanelProps {
   servers: string[];
   serverProfiles?: Record<string, ServerProfile>;
   serverInfos?: Record<string, SapSystemInfoSnapshot>;
   touchedObjects?: TouchedObjectRecord[];
-  initialTarget?: (SapObjectRef & { serverName?: string }) | null;
+  initialTarget?: (SapObjectRef & { serverName?: string; jumpLine?: number }) | null;
   onConsumeInitialTarget?: () => void;
+  externalRadarNav?: ExplorerRadarNavTarget | null;
+  onConsumeExternalRadarNav?: () => void;
   defaultTransport?: string;
   onSetDefaultTransport?: (tr: string) => void;
   onCopyPrompt?: (text: string, label: string) => void;
@@ -229,6 +241,8 @@ export function SapExplorerPanel({
   touchedObjects = [],
   initialTarget,
   onConsumeInitialTarget,
+  externalRadarNav,
+  onConsumeExternalRadarNav,
   defaultTransport = '',
   onSetDefaultTransport,
   onCopyPrompt,
@@ -236,6 +250,9 @@ export function SapExplorerPanel({
 }: SapExplorerPanelProps) {
   const [subView, setSubView] = useState<ExplorerSubView>('objects');
   const [selectedServer, setSelectedServer] = useState<string>(servers[0] ?? 'abap-adt');
+  const [radarTrkorr, setRadarTrkorr] = useState<string | undefined>(undefined);
+  const [radarTargetSrv, setRadarTargetSrv] = useState<string | undefined>(undefined);
+  const [radarDemoId, setRadarDemoId] = useState<string | undefined>(undefined);
 
   // SE80 Navigator Search & Tree state
   const [searchType, setSearchType] = useState<string>('ALL');
@@ -568,16 +585,45 @@ export function SapExplorerPanel({
     if (!initialTarget) return;
     const srv = initialTarget.serverName || selectedServer || servers[0] || 'abap-adt';
     setTablePreviewOn(false);
-    void loadObjectSource({
-      serverName: srv,
-      objectType: initialTarget.objectType,
-      objectName: initialTarget.objectName,
-      parent: initialTarget.parent,
-      objectUrl: initialTarget.objectUrl,
-      packageName: initialTarget.packageName,
-    });
+    void loadObjectSource(
+      {
+        serverName: srv,
+        objectType: initialTarget.objectType,
+        objectName: initialTarget.objectName,
+        parent: initialTarget.parent,
+        objectUrl: initialTarget.objectUrl,
+        packageName: initialTarget.packageName,
+      },
+      { jumpLine: initialTarget.jumpLine },
+    );
     onConsumeInitialTarget?.();
   }, [initialTarget, loadObjectSource, onConsumeInitialTarget, selectedServer, servers]);
+
+  useEffect(() => {
+    if (!externalRadarNav) return;
+    if (externalRadarNav.serverName) setSelectedServer(externalRadarNav.serverName);
+    if (externalRadarNav.targetServerName) setRadarTargetSrv(externalRadarNav.targetServerName);
+    if (externalRadarNav.trkorr) setRadarTrkorr(externalRadarNav.trkorr);
+    if (externalRadarNav.demoId) setRadarDemoId(externalRadarNav.demoId);
+    if (externalRadarNav.subView) {
+      setSubView(externalRadarNav.subView);
+    } else if (externalRadarNav.trkorr || externalRadarNav.demoId) {
+      setSubView('tr_radar');
+    }
+    onConsumeExternalRadarNav?.();
+  }, [externalRadarNav, onConsumeExternalRadarNav]);
+
+  useEffect(() => {
+    if (subView === 'objects' && activeTarget) {
+      syncCopilotModelContext({
+        view: 'explorer/object',
+        serverName: activeTarget.serverName,
+        objectType: activeTarget.objectType,
+        objectName: activeTarget.objectName,
+        ...(highlightedLineNo ? { line: highlightedLineNo } : {}),
+      });
+    }
+  }, [activeTarget, highlightedLineNo, subView]);
 
   useEffect(() => {
     return () => {
@@ -808,7 +854,7 @@ export function SapExplorerPanel({
 
   const handleSubViewChange = (next: ExplorerSubView) => {
     setSubView(next);
-    if (next === 'transports' && trServer !== selectedServer) void loadTransports(selectedServer);
+    if ((next === 'transports' || next === 'tr_radar') && trServer !== selectedServer) void loadTransports(selectedServer);
     if (next === 'dumps' && dumpsServer !== selectedServer) void loadDumps(selectedServer);
     if (next === 'inactive' && inactiveServer !== selectedServer) void loadInactive(selectedServer);
   };
@@ -1298,7 +1344,7 @@ export function SapExplorerPanel({
               className={`abap-explorer-tab ${subView === 'objects' ? 'active' : ''}`}
               onClick={() => handleSubViewChange('objects')}
             >
-              <span>SE80 对象浏览</span>
+              <span>对象浏览</span>
               <span className="abap-diff-count-pill">{recentItems.length}</span>
             </button>
             <button
@@ -1310,6 +1356,13 @@ export function SapExplorerPanel({
               {transports.length > 0 && (
                 <span className="abap-diff-count-pill">{transports.length}</span>
               )}
+            </button>
+            <button
+              type="button"
+              className={`abap-explorer-tab ${subView === 'tr_radar' ? 'active' : ''}`}
+              onClick={() => handleSubViewChange('tr_radar')}
+            >
+              <span>传输检查</span>
             </button>
             <button
               type="button"
@@ -2096,6 +2149,16 @@ export function SapExplorerPanel({
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                           <button
                             type="button"
+                            className="abap-diff-btn sm primary"
+                            onClick={() => {
+                              setRadarTrkorr(tr.trkorr);
+                              setSubView('tr_radar');
+                            }}
+                          >
+                            传输检查
+                          </button>
+                          <button
+                            type="button"
                             className={`abap-diff-btn sm ${isExpanded ? 'active' : ''}`}
                             onClick={() => void toggleTransportDetail(tr.trkorr)}
                           >
@@ -2363,6 +2426,30 @@ export function SapExplorerPanel({
                 </div>
               )}
             </div>
+          )}
+
+          {subView === 'tr_radar' && (
+            <SapTrRadarPanel
+              sourceServer={selectedServer}
+              servers={servers}
+              serverProfiles={serverProfiles}
+              serverInfos={serverInfos}
+              transports={transports}
+              initialTrkorr={radarTrkorr}
+              initialTargetServer={radarTargetSrv}
+              initialDemoId={radarDemoId}
+              onOpenObjectSource={(srv, objType, objName, line) => {
+                setTablePreviewOn(false);
+                void loadObjectSource(
+                  {
+                    serverName: srv,
+                    objectType: objType,
+                    objectName: objName,
+                  },
+                  { jumpLine: line },
+                );
+              }}
+            />
           )}
         </div>
       </div>

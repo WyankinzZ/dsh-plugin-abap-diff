@@ -6,12 +6,18 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachAbapInterceptor } from '../host/interceptor.ts';
-import { createAbapDiffHttpHandler, ROUTE_PREFIX } from '../host/routes.ts';
+import { createAbapDiffHttpHandler, ROUTE_PREFIX, type AdmissionGate } from '../host/routes.ts';
+import {
+  pullSapInterfaceLogs,
+  runSapInterfaceXray,
+  runSapTrPreFlightRadar,
+} from '../host/sap-advanced-diagnostics.ts';
 import {
   cloneSapDocForSandbox,
   compareSapTableData,
   describeSapFunction,
   diagnoseSapMissingDoc,
+  enrichSapAbapFlowMetadata,
   executeSapFunction,
   getSapBapiTeStructure,
   getSapDiagContextOptions,
@@ -30,6 +36,7 @@ import {
   readSapSpool,
   searchSapTablesByFieldText,
   traceSapAbapFlow,
+  traceSapFieldValue,
   verifySapBapi,
 } from '../host/sap-business.ts';
 import {
@@ -78,7 +85,7 @@ import {
   type UniversalConfigOptions,
 } from './universal-config.ts';
 
-export const SAP_LENS_VERSION = '0.5.0';
+export const SAP_LENS_VERSION = '0.4.6';
 
 export interface StandaloneCoreOptions {
   homeDir?: string;
@@ -197,6 +204,7 @@ export async function createStandaloneCore(
     homeDir,
     configPath: opts.configPath,
     cliEntryPath: opts.cliEntryPath || defaultCliPath(),
+    ...(opts.mode === 'antigravity' ? { preferSource: 'antigravity' as const } : {}),
   };
 
   await fs.mkdir(dataDir, { recursive: true });
@@ -366,54 +374,35 @@ function isAllowedOrigin(origin: string | undefined, port: number): boolean {
   return false;
 }
 
-/**
- * Starts the local loopback SAP Lens HTTP server (serves full React UI + all 35 SAP APIs +
- * Universal MCP Proxy bridge). Binds strictly to 127.0.0.1 with per-process bearer token auth.
- */
-export async function startStandaloneServer(
-  opts: StandaloneServerOptions = {},
-): Promise<StandaloneServerHandle> {
-  const mode: SapLensRuntimeMode = opts.mode ?? 'standalone';
-  const host = opts.host ?? '127.0.0.1';
-  const requestedPort = opts.port ?? 4390;
-  const token = opts.token?.trim() || randomBytes(24).toString('hex');
-  const core = await createStandaloneCore({ ...opts, mode });
-  const { clientBundlePath, assetsDir } = resolveStaticDirs(opts.staticAssetsDir);
+export interface StandaloneApiHandlerOptions {
+  admitRequest: AdmissionGate;
+  mode?: SapLensRuntimeMode;
+  getDaemonUrl?: () => string;
+  warmUpOnMutation?: boolean;
+}
 
-  let boundPort = requestedPort;
+/**
+ * Creates the full SAP Lens HTTP route handler wired against a `StandaloneCoreInstance`.
+ * Reused by both the local loopback HTTP server and the in-memory Antigravity MCP App bridge.
+ */
+export function createStandaloneApiHandler(
+  core: StandaloneCoreInstance,
+  opts: StandaloneApiHandlerOptions,
+) {
+  const mode: SapLensRuntimeMode = opts.mode ?? 'standalone';
+  const warmUpOnMutation = opts.warmUpOnMutation !== false;
   const ctx = core.runtime.ctx;
   const { git, store, runtime, configOpts } = core;
 
-  const admitRequest = (req: IncomingMessage): number | undefined => {
-    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-    if (!isAllowedOrigin(origin, boundPort)) return 403;
-
-    const headerTok = typeof req.headers['x-sap-lens-token'] === 'string' ? req.headers['x-sap-lens-token'].trim() : '';
-    const url = new URL(req.url ?? '/', `http://${host}:${boundPort}`);
-    const queryTok = url.searchParams.get('token')?.trim() || '';
-    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
-    const cookieMatch = /(?:^|;\s*)sap_lens_token=([^;]+)/.exec(cookieHeader);
-    const cookieTok = cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
-
-    if (
-      safeTokenMatch(headerTok, token) ||
-      safeTokenMatch(queryTok, token) ||
-      safeTokenMatch(cookieTok, token)
-    ) {
-      return undefined;
-    }
-    return 401;
-  };
-
   const getPlatformInfo = async (): Promise<SapLensPlatformInfo> => {
     const rawServers = await readUniversalServersRaw(configOpts);
-    const scan = await scanLocalAgentSapServers();
+    const scan = await scanLocalAgentSapServers({ preferSource: configOpts.preferSource });
     const cliEntry = configOpts.cliEntryPath || defaultCliPath();
     return {
       runtimeMode: mode,
       version: SAP_LENS_VERSION,
       hotReloadSupported: true,
-      daemonUrl: `http://${host}:${boundPort}`,
+      daemonUrl: opts.getDaemonUrl ? opts.getDaemonUrl() : '',
       dataDir: core.dataDir,
       configPath: resolveUniversalServersPath(configOpts),
       detectedSources: scan.sources,
@@ -421,8 +410,8 @@ export async function startStandaloneServer(
     };
   };
 
-  const apiHandler = createAbapDiffHttpHandler(store, {
-    admitRequest,
+  return createAbapDiffHttpHandler(store, {
+    admitRequest: opts.admitRequest,
     reconcileSession: (sessionId, o) => reconcileSession(ctx, git, store, sessionId, o),
     getLiveDriftDiff: (sessionId, filePath) => getLiveDriftDiff(ctx, git, store, sessionId, filePath),
     runQualityCheck: (sessionId, o) => runSessionQualityChecks(ctx, git, store, sessionId, o),
@@ -452,6 +441,11 @@ export async function startStandaloneServer(
     verifySapBapi: (i) => verifySapBapi(ctx, store, i),
     traceSapAbapFlow: (i) => traceSapAbapFlow(ctx, i),
     diagnoseSapMissingDoc: (i) => diagnoseSapMissingDoc(ctx, i),
+    traceSapFieldValue: (i) => traceSapFieldValue(ctx, i),
+    enrichSapAbapFlowMetadata: (i) => enrichSapAbapFlowMetadata(ctx, i),
+    runSapInterfaceXray: (i) => runSapInterfaceXray(ctx, i),
+    pullSapInterfaceLogs: (i) => pullSapInterfaceLogs(ctx, i),
+    runSapTrPreFlightRadar: (i) => runSapTrPreFlightRadar(ctx, i),
     getSapDocumentPanorama: (q) => getSapDocumentPanorama(ctx, q),
     querySapTableData: (q) => querySapTableData(ctx, q),
     compareSapTableData: (q) => compareSapTableData(ctx, q),
@@ -469,7 +463,7 @@ export async function startStandaloneServer(
         configOpts,
         runtime.getConnectedServerNames(),
       );
-      runtime.reloadServers(rawServers, { warmUp: true });
+      runtime.reloadServers(rawServers, { warmUp: warmUpOnMutation });
       store.registerDetectedServers(rawServers.filter((s) => !s.disabled).map((s) => s.serverName));
       return list;
     },
@@ -481,7 +475,7 @@ export async function startStandaloneServer(
         configOpts,
         runtime.getConnectedServerNames(),
       );
-      runtime.reloadServers(rawServers, { warmUp: true });
+      runtime.reloadServers(rawServers, { warmUp: warmUpOnMutation });
       return list;
     },
     deleteMcpConnection: async (id) => {
@@ -491,7 +485,7 @@ export async function startStandaloneServer(
         configOpts,
         runtime.getConnectedServerNames(),
       );
-      runtime.reloadServers(rawServers, { warmUp: true });
+      runtime.reloadServers(rawServers, { warmUp: warmUpOnMutation });
       return list;
     },
     testMcpConnection: (input) => testUniversalConnectionReachability(input, configOpts),
@@ -503,13 +497,58 @@ export async function startStandaloneServer(
         runtime.getConnectedServerNames(),
       );
       if (result.imported > 0) {
-        runtime.reloadServers(rawServers, { warmUp: true });
+        runtime.reloadServers(rawServers, { warmUp: warmUpOnMutation });
         store.registerDetectedServers(rawServers.filter((s) => !s.disabled).map((s) => s.serverName));
       }
       return result;
     },
     listProxyTools: core.listProxyTools,
     callProxyTool: core.callProxyTool,
+  });
+}
+
+/**
+ * Starts the local loopback SAP Lens HTTP server (serves full React UI + all SAP APIs +
+ * Universal MCP Proxy bridge). Binds strictly to 127.0.0.1 with per-process bearer token auth.
+ */
+export async function startStandaloneServer(
+  opts: StandaloneServerOptions = {},
+): Promise<StandaloneServerHandle> {
+  const mode: SapLensRuntimeMode = opts.mode ?? 'standalone';
+  const host = opts.host ?? '127.0.0.1';
+  const requestedPort = opts.port ?? 4390;
+  const token = opts.token?.trim() || randomBytes(24).toString('hex');
+  const core = await createStandaloneCore({ ...opts, mode });
+  const { clientBundlePath, assetsDir } = resolveStaticDirs(opts.staticAssetsDir);
+
+  let boundPort = requestedPort;
+
+  const admitRequest = (req: IncomingMessage): number | undefined => {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    if (!isAllowedOrigin(origin, boundPort)) return 403;
+
+    const headerTok = typeof req.headers['x-sap-lens-token'] === 'string' ? req.headers['x-sap-lens-token'].trim() : '';
+    const url = new URL(req.url ?? '/', `http://${host}:${boundPort}`);
+    const queryTok = url.searchParams.get('token')?.trim() || '';
+    const cookieHeader = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
+    const cookieMatch = /(?:^|;\s*)sap_lens_token=([^;]+)/.exec(cookieHeader);
+    const cookieTok = cookieMatch ? decodeURIComponent(cookieMatch[1]) : '';
+
+    if (
+      safeTokenMatch(headerTok, token) ||
+      safeTokenMatch(queryTok, token) ||
+      safeTokenMatch(cookieTok, token)
+    ) {
+      return undefined;
+    }
+    return 401;
+  };
+
+  const apiHandler = createStandaloneApiHandler(core, {
+    admitRequest,
+    mode,
+    getDaemonUrl: () => `http://${host}:${boundPort}`,
+    warmUpOnMutation: true,
   });
 
   const server = http.createServer(async (req: IncomingMessage, res: ServerResponse) => {

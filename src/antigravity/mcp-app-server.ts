@@ -1,0 +1,896 @@
+import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  executeSapLensSuperTool,
+  SAP_LENS_SUPER_TOOLS,
+} from '../standalone/lens-mcp-tools.ts';
+import { JsonRpcFrameParser } from '../standalone/mcp-stdio-pool.ts';
+import {
+  createStandaloneApiHandler,
+  createStandaloneCore,
+  SAP_LENS_VERSION,
+  type StandaloneCoreInstance,
+} from '../standalone/server.ts';
+import type { SapLensUiCommand } from '../shared/types.ts';
+
+export const SAP_LENS_UI_RESOURCE_URI = 'ui://sap-lens/app.html';
+export const SAP_LENS_UI_MIME_TYPE = 'text/html;profile=mcp-app';
+
+const MAX_KV_BYTES = 512 * 1024;
+const ALLOWED_NAV_TABS = new Set(['diff', 'explorer', 'flow', 'business', 'mcp', 'connections']);
+const ALLOWED_BIZ_VIEWS = new Set(['data', 'payload', 'bapi', 'panorama', 'detective', 'compare', 'logs', 'sandbox']);
+const ALLOWED_EXPLORER_VIEWS = new Set(['objects', 'transports', 'tr_radar', 'dumps', 'inactive']);
+const ALLOWED_FLOW_MODES = new Set(['macro', 'micro', 'missing', 'field_trace']);
+
+export interface AntigravityMcpAppOptions {
+  dataDir?: string;
+  htmlPath?: string;
+  configPath?: string;
+}
+
+interface IncomingRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface InMemoryHttpResponse {
+  status: number;
+  data: unknown;
+}
+
+const ANTIGRAVITY_MODEL_TOOLS = SAP_LENS_SUPER_TOOLS.filter(
+  (tool) => tool.name !== 'sap_lens_open_workbench',
+);
+
+const ANTIGRAVITY_MODEL_TOOL_NAMES = new Set(ANTIGRAVITY_MODEL_TOOLS.map((t) => t.name));
+
+function logStderr(level: 'info' | 'warn' | 'error', msg: string): void {
+  try {
+    process.stderr.write(`[sap-lens-mcp-app] [${level}] ${msg}\n`);
+  } catch {
+    // ignore broken stderr
+  }
+}
+
+function defaultHtmlPath(): string {
+  if (process.env.SAP_LENS_APP_HTML && process.env.SAP_LENS_APP_HTML.trim()) {
+    return path.resolve(process.env.SAP_LENS_APP_HTML.trim());
+  }
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const candidatePlugin = path.resolve(here, '..', 'ui', 'sap-lens-app.html');
+    if (existsSync(candidatePlugin)) return candidatePlugin;
+    const candidateDist = path.resolve(here, '..', '..', 'dist-antigravity', 'ui', 'sap-lens-app.html');
+    if (existsSync(candidateDist)) return candidateDist;
+  } catch {
+    // ignore
+  }
+  return path.resolve(process.cwd(), 'ui', 'sap-lens-app.html');
+}
+
+/**
+ * Dispatches a virtual HTTP request directly into `createAbapDiffHttpHandler` strictly in-memory
+ * without opening any TCP socket or local port.
+ */
+export async function invokeApiHandlerInMemory(
+  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+  input: { method: string; path: string; body?: string },
+): Promise<InMemoryHttpResponse> {
+  const method = (input.method || 'GET').toUpperCase();
+  const normalizedPath = input.path.startsWith('/') ? input.path : `/${input.path}`;
+
+  const reqStream = new PassThrough();
+  if (typeof input.body === 'string' && input.body.length > 0) {
+    reqStream.end(Buffer.from(input.body, 'utf8'));
+  } else {
+    reqStream.end();
+  }
+
+  const fakeReq = Object.assign(reqStream, {
+    method,
+    url: normalizedPath,
+    headers: {
+      host: 'localhost',
+      ...(input.body ? { 'content-type': 'application/json' } : {}),
+    } as Record<string, string>,
+    socket: { encrypted: false },
+  }) as unknown as IncomingMessage;
+
+  let statusCode = 200;
+  const responseHeaders = new Map<string, string | number | readonly string[]>();
+  const chunks: Buffer[] = [];
+  let ended = false;
+  let resolveEnd: (() => void) | null = null;
+  const endPromise = new Promise<void>((resolve) => {
+    resolveEnd = resolve;
+  });
+
+  const resEmitter = new EventEmitter();
+  const fakeRes = Object.assign(resEmitter, {
+    get statusCode() {
+      return statusCode;
+    },
+    set statusCode(code: number) {
+      statusCode = code;
+    },
+    destroyed: false,
+    get writableEnded() {
+      return ended;
+    },
+    setHeader(name: string, value: string | number | readonly string[]) {
+      responseHeaders.set(name.toLowerCase(), value);
+      return fakeRes;
+    },
+    getHeader(name: string) {
+      return responseHeaders.get(name.toLowerCase());
+    },
+    removeHeader(name: string) {
+      responseHeaders.delete(name.toLowerCase());
+    },
+    writeHead(code: number, headers?: Record<string, string | number | readonly string[]>) {
+      statusCode = code;
+      if (headers && typeof headers === 'object') {
+        for (const [k, v] of Object.entries(headers)) {
+          responseHeaders.set(k.toLowerCase(), v);
+        }
+      }
+      return fakeRes;
+    },
+    write(chunk: string | Buffer | Uint8Array) {
+      if (chunk !== undefined && chunk !== null) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      return true;
+    },
+    end(chunk?: string | Buffer | Uint8Array) {
+      if (chunk !== undefined && chunk !== null) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      if (!ended) {
+        ended = true;
+        resEmitter.emit('finish');
+        resolveEnd?.();
+      }
+      return fakeRes;
+    },
+  }) as unknown as ServerResponse;
+
+  await handler(fakeReq, fakeRes);
+  if (!ended) {
+    await Promise.race([
+      endPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 100)),
+    ]);
+  }
+
+  const rawText = Buffer.concat(chunks).toString('utf8');
+  if (!rawText) {
+    return { status: statusCode, data: {} };
+  }
+  try {
+    return { status: statusCode, data: JSON.parse(rawText) };
+  } catch {
+    return { status: statusCode, data: { text: rawText } };
+  }
+}
+
+async function readKvStore(kvFilePath: string): Promise<Record<string, string>> {
+  if (!existsSync(kvFilePath)) return {};
+  try {
+    const raw = await fs.readFile(kvFilePath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string') out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function writeKvStore(kvFilePath: string, entries: Record<string, string>): Promise<void> {
+  const sanitized: Record<string, string> = {};
+  for (const [k, v] of Object.entries(entries)) {
+    if (typeof k === 'string' && typeof v === 'string') {
+      sanitized[k] = v;
+    }
+  }
+  const serialized = `${JSON.stringify(sanitized, null, 2)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_KV_BYTES) {
+    throw new Error('UI state payload exceeds 512 KB limit');
+  }
+  await fs.mkdir(path.dirname(kvFilePath), { recursive: true });
+  const tmpPath = `${kvFilePath}.tmp-${process.pid}-${Date.now()}`;
+  await fs.writeFile(tmpPath, serialized, 'utf8');
+  await fs.rename(tmpPath, kvFilePath);
+}
+
+/**
+ * Creates the Antigravity MCP App JSON-RPC handler implementing SEP-1865 + `com.google.antigravity/ui`
+ * (`aux_pane` + `global` entrypoints, zero-port in-memory RPC bridge, persistent UI KV store,
+ * and read-only SAP Lens tools).
+ */
+export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = {}) {
+  const htmlPath = opts.htmlPath ? path.resolve(opts.htmlPath) : defaultHtmlPath();
+  const dataRoot = opts.dataDir ? path.resolve(opts.dataDir) : undefined;
+  const kvFilePath = path.join(dataRoot || path.resolve(process.cwd(), '.sap-lens-data'), 'ui-state.json');
+
+  let core: StandaloneCoreInstance | null = null;
+  let coreBootPromise: Promise<StandaloneCoreInstance> | null = null;
+  let apiHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | null = null;
+
+  let uiCmdSeq = 0;
+  let latestUiCommand: SapLensUiCommand | null = null;
+
+  const enqueueUiCommand = (args: Record<string, unknown>): SapLensUiCommand | null => {
+    const rawTab = typeof args.tab === 'string' ? args.tab.trim().toLowerCase() : '';
+    const tab = ALLOWED_NAV_TABS.has(rawTab) ? (rawTab as SapLensUiCommand['tab']) : undefined;
+    const rawBiz = typeof args.bizSubView === 'string' ? args.bizSubView.trim().toLowerCase() : '';
+    const bizSubView = ALLOWED_BIZ_VIEWS.has(rawBiz) ? (rawBiz as SapLensUiCommand['bizSubView']) : undefined;
+    const rawExp = typeof args.explorerSubView === 'string' ? args.explorerSubView.trim().toLowerCase() : '';
+    const explorerSubView = ALLOWED_EXPLORER_VIEWS.has(rawExp)
+      ? (rawExp as SapLensUiCommand['explorerSubView'])
+      : undefined;
+    const rawFlow = typeof args.flowMode === 'string' ? args.flowMode.trim().toLowerCase() : '';
+    const flowMode = ALLOWED_FLOW_MODES.has(rawFlow) ? (rawFlow as SapLensUiCommand['flowMode']) : undefined;
+    const serverName = typeof args.serverName === 'string' && args.serverName.trim() ? args.serverName.trim() : undefined;
+    const targetServerName =
+      typeof args.targetServerName === 'string' && args.targetServerName.trim()
+        ? args.targetServerName.trim()
+        : undefined;
+    const objectType =
+      typeof args.objectType === 'string' && args.objectType.trim()
+        ? args.objectType.trim().toUpperCase()
+        : undefined;
+    const objectName =
+      typeof args.objectName === 'string' && args.objectName.trim()
+        ? args.objectName.trim().toUpperCase()
+        : undefined;
+    const highlightLine =
+      typeof args.highlightLine === 'number' && Number.isFinite(args.highlightLine) && args.highlightLine > 0
+        ? Math.floor(args.highlightLine)
+        : undefined;
+    const tableName =
+      typeof args.tableName === 'string' && args.tableName.trim() ? args.tableName.trim().toUpperCase() : undefined;
+    const functionName =
+      typeof args.functionName === 'string' && args.functionName.trim()
+        ? args.functionName.trim().toUpperCase()
+        : undefined;
+    const trkorr =
+      typeof args.trkorr === 'string' && args.trkorr.trim() ? args.trkorr.trim().toUpperCase() : undefined;
+    const demoId = typeof args.demoId === 'string' && args.demoId.trim() ? args.demoId.trim() : undefined;
+
+    if (
+      !tab &&
+      !bizSubView &&
+      !explorerSubView &&
+      !flowMode &&
+      !serverName &&
+      !objectName &&
+      !highlightLine &&
+      !tableName &&
+      !functionName &&
+      !trkorr &&
+      !demoId
+    ) {
+      return null;
+    }
+
+    const cmd: SapLensUiCommand = {
+      seq: ++uiCmdSeq,
+      issuedAt: new Date().toISOString(),
+      ...(tab ? { tab } : {}),
+      ...(bizSubView ? { bizSubView } : {}),
+      ...(explorerSubView ? { explorerSubView } : {}),
+      ...(flowMode ? { flowMode } : {}),
+      ...(serverName ? { serverName } : {}),
+      ...(targetServerName ? { targetServerName } : {}),
+      ...(objectType ? { objectType } : {}),
+      ...(objectName ? { objectName } : {}),
+      ...(highlightLine ? { highlightLine } : {}),
+      ...(tableName ? { tableName } : {}),
+      ...(functionName ? { functionName } : {}),
+      ...(trkorr ? { trkorr } : {}),
+      ...(demoId ? { demoId } : {}),
+    };
+    latestUiCommand = cmd;
+    return cmd;
+  };
+
+  const ensureCoreAndHandler = async () => {
+    if (core && apiHandler) return { core, apiHandler };
+    if (!coreBootPromise) {
+      coreBootPromise = createStandaloneCore({
+        homeDir: dataRoot,
+        configPath: opts.configPath,
+        mode: 'antigravity',
+        warmUpMcp: false,
+      })
+        .then((instance) => {
+          core = instance;
+          apiHandler = createStandaloneApiHandler(instance, {
+            admitRequest: () => undefined,
+            mode: 'antigravity',
+            warmUpOnMutation: false,
+          });
+          return instance;
+        })
+        .catch((err) => {
+          coreBootPromise = null;
+          throw err;
+        });
+    }
+    const instance = await coreBootPromise;
+    return { core: instance, apiHandler: apiHandler! };
+  };
+
+  const navSchemaProperties = {
+    tab: {
+      type: 'string',
+      enum: ['flow', 'business', 'explorer', 'diff', 'mcp', 'connections'],
+      description: 'Optional workbench tab',
+    },
+    bizSubView: {
+      type: 'string',
+      enum: ['data', 'payload', 'bapi', 'panorama', 'detective', 'compare', 'logs', 'sandbox'],
+      description: 'Optional sub-view inside Business tab (e.g. payload for Interface X-Ray, bapi for BAPI Verifier)',
+    },
+    explorerSubView: {
+      type: 'string',
+      enum: ['objects', 'transports', 'tr_radar', 'dumps', 'inactive'],
+      description: 'Optional sub-view inside Explorer tab (e.g. tr_radar for TR Go-Live Radar)',
+    },
+    flowMode: {
+      type: 'string',
+      enum: ['macro', 'micro', 'missing', 'field_trace'],
+      description: 'Optional sub-mode inside Flow tab',
+    },
+    serverName: {
+      type: 'string',
+      description: 'Optional SAP system identifier (e.g. abap-adt-cspc)',
+    },
+    targetServerName: {
+      type: 'string',
+      description: 'Optional target SAP system for TR Radar or Compare (e.g. abap-adt-cspc-qas)',
+    },
+    objectType: {
+      type: 'string',
+      description: 'Optional ABAP object type (PROG, FUNC, CLAS, INCL, TABL)',
+    },
+    objectName: {
+      type: 'string',
+      description: 'Optional ABAP object name (e.g. ZMMC0019)',
+    },
+    highlightLine: {
+      type: 'number',
+      description: 'Optional 1-based source line number to jump to and highlight on the canvas',
+    },
+    tableName: {
+      type: 'string',
+      description: 'Optional SAP table name to open in Web SE16N (e.g. EKKO)',
+    },
+    functionName: {
+      type: 'string',
+      description: 'Optional RFC / BAPI function name to focus in Interface X-Ray or BAPI Verifier',
+    },
+    trkorr: {
+      type: 'string',
+      description: 'Optional Transport Request number to scan in TR Go-Live Radar (e.g. DEVK904812)',
+    },
+    demoId: {
+      type: 'string',
+      description: 'Optional built-in demo scenario ID to load',
+    },
+  };
+
+  const listTools = () => [
+    {
+      name: 'open_sap_lens',
+      description:
+        'Open the interactive SAP Lens workbench in Antigravity (Logic Canvas, Interface Payload X-Ray, TR Go-Live Radar, Missing-Doc Funnel, Field Value Replay, BAPI Verifier, Web SE16N, SE80 Explorer, Shadow Git Diff, Connections). All arguments are optional.',
+      inputSchema: {
+        type: 'object',
+        properties: navSchemaProperties,
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: SAP_LENS_UI_RESOURCE_URI,
+        },
+        'com.google.antigravity/ui': {
+          entrypoints: [
+            { type: 'aux_pane', title: 'SAP Lens' },
+            { type: 'global', title: 'SAP Lens' },
+          ],
+        },
+      },
+    },
+    {
+      name: 'focus_sap_lens',
+      description:
+        'Drive an already-open SAP Lens workbench pane in real time: switch tabs/sub-views, load an ABAP object/TR/RFC/table, or jump to and highlight a specific source line.',
+      inputSchema: {
+        type: 'object',
+        properties: navSchemaProperties,
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['model', 'app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_poll_cmd',
+      description: 'Internal app-only reverse-control command poller.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          afterSeq: { type: 'number' },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_rpc',
+      description: 'Internal app-only in-memory API transport for SAP Lens UI.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          method: { type: 'string', description: 'HTTP method (GET, POST, PUT, PATCH, DELETE)' },
+          path: { type: 'string', description: 'API route path starting with /dsh-abap-diff/' },
+          body: { type: 'string', description: 'Optional JSON request body string' },
+          afterSeq: { type: 'number', description: 'Last applied UI command sequence' },
+        },
+        required: ['method', 'path'],
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_kv_load',
+      description: 'Internal app-only persistent UI preference loader.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_kv_save',
+      description: 'Internal app-only persistent UI preference writer.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          entries: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Full UI key-value dictionary to persist',
+          },
+        },
+        required: ['entries'],
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    ...ANTIGRAVITY_MODEL_TOOLS.map((tool) => ({
+      name: tool.name,
+      description: tool.description || tool.name,
+      inputSchema: tool.inputSchema ?? { type: 'object', additionalProperties: true },
+      annotations: {
+        readOnlyHint: true,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['model', 'app'],
+        },
+      },
+    })),
+  ];
+
+  const handleRequest = async (req: IncomingRpcRequest): Promise<Record<string, unknown> | null> => {
+    const method = String(req.method ?? '');
+    const id = req.id;
+
+    // Notifications carry no id and expect no response.
+    if (id === undefined || id === null) {
+      return null;
+    }
+
+    try {
+      if (method === 'initialize') {
+        const requestedProtocol =
+          typeof req.params?.protocolVersion === 'string' && req.params.protocolVersion.trim()
+            ? req.params.protocolVersion.trim()
+            : '2025-03-26';
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: requestedProtocol,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { listChanged: false },
+            },
+            serverInfo: {
+              name: 'sap-lens',
+              version: SAP_LENS_VERSION,
+            },
+          },
+        };
+      }
+
+      if (method === 'ping') {
+        return { jsonrpc: '2.0', id, result: {} };
+      }
+
+      if (method === 'resources/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resources: [
+              {
+                uri: SAP_LENS_UI_RESOURCE_URI,
+                name: 'SAP Lens Workbench',
+                description:
+                  'Interactive SAP ABAP & Business Workbench (Logic Canvas, Missing-Doc Funnel, Field Value Replay, BAPI Verifier, Web SE16N, SE80 Explorer, Shadow Git Diff, Connections)',
+                mimeType: SAP_LENS_UI_MIME_TYPE,
+                _meta: {
+                  ui: {
+                    prefersBorder: false,
+                  },
+                },
+              },
+            ],
+          },
+        };
+      }
+
+      if (method === 'resources/read') {
+        const uri = typeof req.params?.uri === 'string' ? req.params.uri.trim() : '';
+        if (uri !== SAP_LENS_UI_RESOURCE_URI) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+          };
+        }
+        if (!existsSync(htmlPath)) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32603, message: `SAP Lens UI bundle not found at ${htmlPath}` },
+          };
+        }
+        const html = await fs.readFile(htmlPath, 'utf8');
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri: SAP_LENS_UI_RESOURCE_URI,
+                mimeType: SAP_LENS_UI_MIME_TYPE,
+                text: html,
+                _meta: {
+                  ui: {
+                    prefersBorder: false,
+                  },
+                },
+              },
+            ],
+          },
+        };
+      }
+
+      if (method === 'tools/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            tools: listTools(),
+          },
+        };
+      }
+
+      if (method === 'tools/call') {
+        const toolName = typeof req.params?.name === 'string' ? req.params.name.trim() : '';
+        const args =
+          req.params?.arguments && typeof req.params.arguments === 'object' && !Array.isArray(req.params.arguments)
+            ? (req.params.arguments as Record<string, unknown>)
+            : {};
+
+        if (!toolName) {
+          return {
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32602, message: 'Missing required params.name' },
+          };
+        }
+
+        if (toolName === 'open_sap_lens' || toolName === 'focus_sap_lens') {
+          const cmd = enqueueUiCommand(args);
+          const structuredContent = {
+            version: SAP_LENS_VERSION,
+            ...(cmd ?? {}),
+          };
+
+          const focusParts = [
+            cmd?.tab ? `tab=${cmd.tab}` : null,
+            cmd?.bizSubView ? `biz=${cmd.bizSubView}` : null,
+            cmd?.explorerSubView ? `explorer=${cmd.explorerSubView}` : null,
+            cmd?.flowMode ? `flow=${cmd.flowMode}` : null,
+            cmd?.serverName ? `server=${cmd.serverName}` : null,
+            cmd?.objectName ? `object=${cmd.objectName}` : null,
+            cmd?.highlightLine ? `L${cmd.highlightLine}` : null,
+            cmd?.tableName ? `table=${cmd.tableName}` : null,
+            cmd?.functionName ? `fm=${cmd.functionName}` : null,
+            cmd?.trkorr ? `tr=${cmd.trkorr}` : null,
+          ].filter(Boolean);
+
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    focusParts.length > 0
+                      ? `SAP Lens workbench focused (${focusParts.join(', ')}).`
+                      : 'SAP Lens workbench opened.',
+                },
+              ],
+              structuredContent,
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_poll_cmd') {
+          const afterSeq = typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq) ? args.afterSeq : 0;
+          const cmd = latestUiCommand && latestUiCommand.seq > afterSeq ? latestUiCommand : null;
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: cmd ? 'cmd' : 'idle' }],
+              structuredContent: { cmd },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_kv_load') {
+          const entries = await readKvStore(kvFilePath);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: 'ok' }],
+              structuredContent: { entries, latestCmdSeq: uiCmdSeq },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_kv_save') {
+          const entries =
+            args.entries && typeof args.entries === 'object' && !Array.isArray(args.entries)
+              ? (args.entries as Record<string, string>)
+              : {};
+          await writeKvStore(kvFilePath, entries);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: 'ok' }],
+              structuredContent: { ok: true },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_rpc') {
+          const httpMethod = typeof args.method === 'string' ? args.method.trim().toUpperCase() : 'GET';
+          const reqPath = typeof args.path === 'string' ? args.path.trim() : '';
+          const body = typeof args.body === 'string' ? args.body : undefined;
+          if (!reqPath || !reqPath.startsWith('/dsh-abap-diff')) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: `Invalid RPC path: ${reqPath}` }],
+                structuredContent: { status: 400, data: { error: `Invalid RPC path: ${reqPath}` } },
+              },
+            };
+          }
+
+          const { apiHandler: handler } = await ensureCoreAndHandler();
+          const rpcRes = await invokeApiHandlerInMemory(handler, {
+            method: httpMethod,
+            path: reqPath,
+            ...(body !== undefined ? { body } : {}),
+          });
+          const afterSeq = typeof args.afterSeq === 'number' && Number.isFinite(args.afterSeq) ? args.afterSeq : 0;
+          const pendingCmd = latestUiCommand && latestUiCommand.seq > afterSeq ? latestUiCommand : undefined;
+
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [
+                {
+                  type: 'text',
+                  text:
+                    rpcRes.status >= 200 && rpcRes.status < 300
+                      ? 'ok'
+                      : String((rpcRes.data as { error?: string })?.error || `HTTP ${rpcRes.status}`),
+                },
+              ],
+              structuredContent: pendingCmd ? { ...rpcRes, _uiCommand: pendingCmd } : rpcRes,
+            },
+          };
+        }
+
+        if (ANTIGRAVITY_MODEL_TOOL_NAMES.has(toolName)) {
+          const { core: activeCore } = await ensureCoreAndHandler();
+          const targetSrv = typeof args.serverName === 'string' ? args.serverName.trim() : '';
+          if (targetSrv) {
+            await activeCore.runtime.ensureServerConnected(targetSrv).catch(() => {});
+          }
+          const result = await executeSapLensSuperTool(activeCore.runtime.ctx, toolName, args, {
+            homeDir: activeCore.homeDir,
+            cliEntryPath: activeCore.configOpts.cliEntryPath,
+          });
+          return {
+            jsonrpc: '2.0',
+            id,
+            result,
+          };
+        }
+
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown tool: ${toolName}` },
+        };
+      }
+
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${method}` },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32603,
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  };
+
+  const dispose = async () => {
+    if (core) {
+      await core.dispose();
+      core = null;
+      apiHandler = null;
+      coreBootPromise = null;
+    }
+  };
+
+  return { handleRequest, dispose };
+}
+
+function parseCliArgs(argv: string[]): AntigravityMcpAppOptions {
+  const opts: AntigravityMcpAppOptions = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? '';
+    if (arg.startsWith('--data-dir=')) {
+      opts.dataDir = arg.slice('--data-dir='.length).trim();
+    } else if (arg === '--data-dir' && argv[i + 1]) {
+      opts.dataDir = argv[++i].trim();
+    } else if (arg.startsWith('--html=')) {
+      opts.htmlPath = arg.slice('--html='.length).trim();
+    } else if (arg === '--html' && argv[i + 1]) {
+      opts.htmlPath = argv[++i].trim();
+    } else if (arg.startsWith('--config=')) {
+      opts.configPath = arg.slice('--config='.length).trim();
+    } else if (arg === '--config' && argv[i + 1]) {
+      opts.configPath = argv[++i].trim();
+    }
+  }
+  return opts;
+}
+
+export async function runAntigravityMcpAppServer(opts: AntigravityMcpAppOptions = {}): Promise<void> {
+  const server = createAntigravityMcpAppHandler(opts);
+  const parser = new JsonRpcFrameParser();
+
+  const writeResponse = (msg: Record<string, unknown>) => {
+    try {
+      process.stdout.write(`${JSON.stringify(msg)}\n`);
+    } catch {
+      // ignore broken stdout pipe
+    }
+  };
+
+  process.stdin.on('data', (chunk: Buffer) => {
+    parser.feed(chunk, (rawMsg) => {
+      void server
+        .handleRequest(rawMsg as IncomingRpcRequest)
+        .then((resp) => {
+          if (resp) writeResponse(resp);
+        })
+        .catch((err) => {
+          logStderr('error', err instanceof Error ? err.message : String(err));
+        });
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const shutdown = () => {
+      if (settled) return;
+      settled = true;
+      void server.dispose().finally(() => resolve());
+    };
+    process.stdin.once('end', shutdown);
+    process.stdin.once('close', shutdown);
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  });
+}
+
+function isDirectCliRun(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectCliRun()) {
+  const cliOpts = parseCliArgs(process.argv.slice(2));
+  void runAntigravityMcpAppServer(cliOpts);
+}

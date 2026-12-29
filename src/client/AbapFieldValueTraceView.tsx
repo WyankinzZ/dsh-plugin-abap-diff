@@ -17,6 +17,11 @@ import {
   createDemoFlowSqlExecutor,
 } from './abap-flow-samples.ts';
 import { abapDiffApi } from './api.ts';
+import {
+  getCopilotSendButtonLabel,
+  sendToCopilotChat,
+  syncCopilotModelContext,
+} from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 
 interface AbapFieldValueTraceViewProps {
@@ -104,6 +109,19 @@ export const AbapFieldValueTraceView: React.FC<AbapFieldValueTraceViewProps> = (
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AbapFieldValueTraceResult | null>(null);
   const [schemaCache, setSchemaCache] = useState<Record<string, SapTableSchema>>({});
+  const [sentToast, setSentToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!result) return;
+    syncCopilotModelContext({
+      view: 'flow/field-value-trace',
+      serverName: result.isDemo ? `${serverName} (demo)` : serverName,
+      objectName: result.objectName || objectName,
+      ...(result.lastMutatedLine ? { line: result.lastMutatedLine } : {}),
+      headline: `${result.targetField} (${result.docValue}): ${result.initialValue ?? "''"} -> ${result.finalValue ?? "''"} (${result.headline})`,
+      facts: [result.explanation],
+    });
+  }, [objectName, result, serverName]);
 
   useEffect(() => {
     if (tableCandidates.length > 0) {
@@ -594,6 +612,31 @@ export const AbapFieldValueTraceView: React.FC<AbapFieldValueTraceViewProps> = (
                       查表 {result.baseTable}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm"
+                    onClick={() => {
+                      const stepLines = result.events
+                        .filter((e) => e.changed || e.kind === 'db_read')
+                        .slice(0, 6)
+                        .map(
+                          (e) =>
+                            `- L${e.line} [${e.title}] ${e.targetExpr}: ${e.beforeValue ?? ''} -> ${e.afterValue ?? ''} (${e.summary})`,
+                        );
+                      const prompt = [
+                        `请协助核查 ${objectName}（系统: ${serverName}，单号: ${result.docValue}）中字段 ${result.targetField} 的实值溯源结果：`,
+                        `结论：${result.headline}（初值 ${result.initialValue ?? "''"} -> 终值 ${result.finalValue ?? "''"}）`,
+                        ...stepLines,
+                      ].join('\n');
+                      void sendToCopilotChat(prompt).then((outcome) => {
+                        const msg = outcome === 'sent' ? '已发到对话' : '已复制';
+                        setSentToast(msg);
+                        setTimeout(() => setSentToast(null), 1800);
+                      });
+                    }}
+                  >
+                    {sentToast || getCopilotSendButtonLabel(true)}
+                  </button>
                 </div>
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)', lineHeight: 1.5 }}>

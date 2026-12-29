@@ -27,7 +27,12 @@ import {
   subscribeTrackerState,
 } from './api.ts';
 import { AbapFlowStudio, type AbapFlowExternalTarget } from './AbapFlowStudio.tsx';
-import { BusinessWorkbenchPanel } from './BusinessWorkbenchPanel.tsx';
+import {
+  BusinessWorkbenchPanel,
+  type BizSubView,
+  type BusinessExternalNavTarget,
+} from './BusinessWorkbenchPanel.tsx';
+import { sendToCopilotChat } from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { DiffViewer } from './DiffViewer.tsx';
 import { McpMonitorPanel } from './McpMonitorPanel.tsx';
@@ -41,7 +46,11 @@ import {
   writeDefaultTransportPref,
 } from './prompt-templates.ts';
 import { SapConnectionsPanel } from './SapConnectionsPanel.tsx';
-import { SapExplorerPanel } from './SapExplorerPanel.tsx';
+import {
+  SapExplorerPanel,
+  type ExplorerRadarNavTarget,
+  type ExplorerSubView,
+} from './SapExplorerPanel.tsx';
 import { ensureAbapDiffStyles } from './styles.ts';
 
 interface SelectionKey {
@@ -51,6 +60,44 @@ interface SelectionKey {
 
 type GroupMode = 'turns' | 'server' | 'transport' | 'type';
 type WorkbenchTab = 'diff' | 'explorer' | 'flow' | 'business' | 'mcp' | 'connections';
+
+interface SapLensExternalNavPayload {
+  tab?: WorkbenchTab;
+  bizSubView?: BizSubView;
+  explorerSubView?: ExplorerSubView;
+  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace';
+  serverName?: string;
+  targetServerName?: string;
+  objectType?: string;
+  objectName?: string;
+  highlightLine?: number;
+  tableName?: string;
+  functionName?: string;
+  trkorr?: string;
+  demoId?: string;
+}
+
+const VALID_WORKBENCH_TABS = new Set<WorkbenchTab>([
+  'diff',
+  'explorer',
+  'flow',
+  'business',
+  'mcp',
+  'connections',
+]);
+
+function readInitialWorkbenchTab(): WorkbenchTab {
+  if (typeof window !== 'undefined') {
+    const win = window as unknown as {
+      __SAP_LENS_MODE__?: string;
+      __SAP_LENS_INITIAL_NAV__?: SapLensExternalNavPayload;
+    };
+    const navTab = win.__SAP_LENS_INITIAL_NAV__?.tab;
+    if (navTab && VALID_WORKBENCH_TABS.has(navTab)) return navTab;
+    if (win.__SAP_LENS_MODE__ === 'antigravity') return 'flow';
+  }
+  return 'diff';
+}
 
 const ONLY_CHANGED_STORAGE_KEY = 'abap-diff:only-changed-sessions';
 
@@ -139,15 +186,17 @@ export function AbapDiffWorkbench() {
   ensureAbapDiffStyles();
 
   const [snapshot, setSnapshot] = useState(getTrackerSnapshot);
-  const [activeTab, setActiveTab] = useState<WorkbenchTab>('diff');
+  const [activeTab, setActiveTab] = useState<WorkbenchTab>(readInitialWorkbenchTab);
   const [sessions, setSessions] = useState<TrackingSessionSummary[]>([]);
   const [onlyChangedSessions, setOnlyChangedSessions] = useState<boolean>(readInitialOnlyChanged);
   const [onlyInactive, setOnlyInactive] = useState(false);
   const [onlyQualityIssue, setOnlyQualityIssue] = useState(false);
   const [focusMcpEventId, setFocusMcpEventId] = useState<string | null>(null);
-  const [explorerTarget, setExplorerTarget] = useState<(SapObjectRef & { serverName?: string }) | null>(null);
+  const [explorerTarget, setExplorerTarget] = useState<(SapObjectRef & { serverName?: string; jumpLine?: number }) | null>(null);
+  const [explorerRadarNav, setExplorerRadarNav] = useState<ExplorerRadarNavTarget | null>(null);
   const [flowTarget, setFlowTarget] = useState<AbapFlowExternalTarget | null>(null);
   const [bizTableTarget, setBizTableTarget] = useState<{ serverName?: string; tableName: string } | null>(null);
+  const [bizExternalNav, setBizExternalNav] = useState<BusinessExternalNavTarget | null>(null);
   const [defaultTransport, setDefaultTransport] = useState<string>(readDefaultTransportPref);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<TrackingSession | null>(null);
@@ -202,6 +251,86 @@ export function AbapDiffWorkbench() {
     return subscribeTrackerState(() => {
       setSnapshot(getTrackerSnapshot());
     });
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const applyNav = (payload?: SapLensExternalNavPayload | null) => {
+      if (!payload || typeof payload !== 'object') return;
+      const srv = typeof payload.serverName === 'string' && payload.serverName.trim() ? payload.serverName.trim() : undefined;
+      const tgtSrv =
+        typeof payload.targetServerName === 'string' && payload.targetServerName.trim()
+          ? payload.targetServerName.trim()
+          : undefined;
+      const tbl = typeof payload.tableName === 'string' && payload.tableName.trim() ? payload.tableName.trim().toUpperCase() : undefined;
+      const obj = typeof payload.objectName === 'string' && payload.objectName.trim() ? payload.objectName.trim().toUpperCase() : undefined;
+      const objType = typeof payload.objectType === 'string' && payload.objectType.trim() ? payload.objectType.trim().toUpperCase() : 'PROG';
+      const fn = typeof payload.functionName === 'string' && payload.functionName.trim() ? payload.functionName.trim().toUpperCase() : undefined;
+      const tr = typeof payload.trkorr === 'string' && payload.trkorr.trim() ? payload.trkorr.trim().toUpperCase() : undefined;
+      const line = typeof payload.highlightLine === 'number' && payload.highlightLine > 0 ? payload.highlightLine : undefined;
+
+      if (tbl) {
+        setBizTableTarget({ tableName: tbl, ...(srv ? { serverName: srv } : {}) });
+      }
+      if (payload.bizSubView || fn || (payload.tab === 'business' && payload.demoId)) {
+        setBizExternalNav({
+          ...(payload.bizSubView ? { subView: payload.bizSubView } : fn ? { subView: 'payload' } : {}),
+          ...(srv ? { serverName: srv } : {}),
+          ...(fn ? { functionName: fn } : {}),
+          ...(payload.demoId ? { demoId: payload.demoId } : {}),
+        });
+      }
+      if (payload.explorerSubView || tr || (payload.tab === 'explorer' && payload.demoId)) {
+        setExplorerRadarNav({
+          ...(payload.explorerSubView ? { subView: payload.explorerSubView } : tr ? { subView: 'tr_radar' } : {}),
+          ...(srv ? { serverName: srv } : {}),
+          ...(tgtSrv ? { targetServerName: tgtSrv } : {}),
+          ...(tr ? { trkorr: tr } : {}),
+          ...(payload.demoId ? { demoId: payload.demoId } : {}),
+        });
+      }
+      if (obj && (payload.tab === 'flow' || payload.flowMode)) {
+        setFlowTarget({
+          objectType: objType,
+          objectName: obj,
+          ...(srv ? { serverName: srv } : {}),
+          ...(line ? { highlightLine: line } : {}),
+          ...(payload.flowMode ? { flowMode: payload.flowMode } : {}),
+        });
+      } else if (obj && (payload.tab === 'explorer' || (!payload.tab && !tbl && !tr && !fn))) {
+        setExplorerTarget({
+          objectType: objType,
+          objectName: obj,
+          ...(srv ? { serverName: srv } : {}),
+          ...(line ? { jumpLine: line } : {}),
+        });
+      }
+
+      if (payload.tab && VALID_WORKBENCH_TABS.has(payload.tab)) {
+        setActiveTab(payload.tab);
+      } else if (payload.bizSubView || tbl || fn) {
+        setActiveTab('business');
+      } else if (payload.explorerSubView || tr) {
+        setActiveTab('explorer');
+      } else if (payload.flowMode) {
+        setActiveTab('flow');
+      } else if (obj) {
+        setActiveTab('explorer');
+      }
+    };
+
+    const win = window as unknown as { __SAP_LENS_INITIAL_NAV__?: SapLensExternalNavPayload | null };
+    if (win.__SAP_LENS_INITIAL_NAV__) {
+      const initial = win.__SAP_LENS_INITIAL_NAV__;
+      win.__SAP_LENS_INITIAL_NAV__ = null;
+      applyNav(initial);
+    }
+
+    const onNav = (ev: Event) => {
+      applyNav((ev as CustomEvent<SapLensExternalNavPayload>).detail);
+    };
+    window.addEventListener('sap-lens:navigate', onNav);
+    return () => window.removeEventListener('sap-lens:navigate', onNav);
   }, []);
 
   const state = snapshot.state;
@@ -636,8 +765,12 @@ export function AbapDiffWorkbench() {
 
   const copyPromptTemplate = (label: string, text: string) => {
     setPromptMenuOpen(false);
-    void navigator.clipboard?.writeText(text).then(() => {
-      setExportNotice(`✓ 已复制：${label}`);
+    void sendToCopilotChat(text).then((outcome) => {
+      if (outcome === 'sent') {
+        setExportNotice(`已发送到左侧对话：${label}`);
+      } else {
+        setExportNotice(`已复制：${label}`);
+      }
       setTimeout(() => setExportNotice(null), 2200);
     });
   };
@@ -1574,6 +1707,8 @@ export function AbapDiffWorkbench() {
           touchedObjects={effectiveSessionFiles}
           initialTarget={explorerTarget}
           onConsumeInitialTarget={handleConsumeExplorerTarget}
+          externalRadarNav={explorerRadarNav}
+          onConsumeExternalRadarNav={() => setExplorerRadarNav(null)}
           defaultTransport={defaultTransport}
           onSetDefaultTransport={handleSetDefaultTransport}
           onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
@@ -1605,6 +1740,17 @@ export function AbapDiffWorkbench() {
           defaultTransport={defaultTransport}
           initialTableTarget={bizTableTarget}
           onConsumeInitialTableTarget={() => setBizTableTarget(null)}
+          externalNav={bizExternalNav}
+          onConsumeExternalNav={() => setBizExternalNav(null)}
+          onOpenObjectInExplorer={(srv, objType, objName, line) => {
+            setExplorerTarget({
+              serverName: srv,
+              objectType: objType,
+              objectName: objName,
+              ...(line ? { jumpLine: line } : {}),
+            });
+            setActiveTab('explorer');
+          }}
           onCopyPrompt={(text, label) => copyPromptTemplate(label, text)}
         />
       ) : activeTab === 'connections' ? (

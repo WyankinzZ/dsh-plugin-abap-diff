@@ -19,6 +19,7 @@ export interface UniversalConfigOptions {
   homeDir?: string;
   configPath?: string;
   cliEntryPath?: string;
+  preferSource?: 'antigravity' | 'dsh';
 }
 
 export interface DetectedSourceSummary {
@@ -58,6 +59,7 @@ function isSelfProxyCommand(command: string, args: string[]): boolean {
   const joined = `${command} ${args.join(' ')}`.toLowerCase();
   return (
     joined.includes('standalone-cli') ||
+    joined.includes('sap-lens-mcp-app') ||
     /(?:^|[\s\\/])sap-lens(?:\.m?js|\.cmd|\.exe)?(?:\s|$)/i.test(joined)
   );
 }
@@ -164,16 +166,28 @@ function parseJsonMcpServers(rawText: string): McpServerConfigEntry[] {
   return out;
 }
 
-function getKnownAgentConfigLocations(): Array<{ source: string; path: string; kind: 'cordis' | 'json' }> {
+function getKnownAgentConfigLocations(
+  preferSource?: 'antigravity' | 'dsh',
+): Array<{ source: string; path: string; kind: 'cordis' | 'json' }> {
   const home = os.homedir();
   const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
   const macAppSupport = path.join(home, 'Library', 'Application Support');
   const dshHome = process.env.DSH_HOME || path.join(home, '.dsh');
 
+  const antigravityLoc = {
+    source: 'Antigravity',
+    path: path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
+    kind: 'json' as const,
+  };
+  const dshLocs = [
+    { source: 'DSH NEXT (desktop)', path: path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), kind: 'cordis' as const },
+    { source: 'DSH NEXT (web)', path: path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml'), kind: 'cordis' as const },
+  ];
+
+  const primary = preferSource === 'antigravity' ? [antigravityLoc, ...dshLocs] : [...dshLocs, antigravityLoc];
+
   return [
-    { source: 'DSH NEXT (desktop)', path: path.join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), kind: 'cordis' },
-    { source: 'DSH NEXT (web)', path: path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml'), kind: 'cordis' },
-    { source: 'Antigravity', path: path.join(home, '.gemini', 'antigravity', 'mcp_config.json'), kind: 'json' },
+    ...primary,
     { source: 'Qoder', path: path.join(home, '.qoder', 'mcp.json'), kind: 'json' },
     { source: 'Qoder (User)', path: path.join(appData, 'Qoder', 'User', 'mcp.json'), kind: 'json' },
     { source: 'Qoder (macOS)', path: path.join(macAppSupport, 'Qoder', 'User', 'mcp.json'), kind: 'json' },
@@ -191,7 +205,9 @@ function getKnownAgentConfigLocations(): Array<{ source: string; path: string; k
  * Scans known local AI client configurations (DSH, Qoder, Cursor, Antigravity, Claude, VS Code, Windsurf)
  * in strictly read-only mode to discover existing SAP ADT MCP server definitions.
  */
-export async function scanLocalAgentSapServers(): Promise<{
+export async function scanLocalAgentSapServers(opts?: {
+  preferSource?: 'antigravity' | 'dsh';
+}): Promise<{
   entries: McpServerConfigEntry[];
   sources: DetectedSourceSummary[];
 }> {
@@ -199,7 +215,7 @@ export async function scanLocalAgentSapServers(): Promise<{
   const entries: McpServerConfigEntry[] = [];
   const sources: DetectedSourceSummary[] = [];
 
-  for (const loc of getKnownAgentConfigLocations()) {
+  for (const loc of getKnownAgentConfigLocations(opts?.preferSource)) {
     if (!existsSync(loc.path)) continue;
     try {
       const raw = await fs.readFile(loc.path, 'utf8');
@@ -274,7 +290,7 @@ export async function ensureUniversalServersInitialized(
   opts: UniversalConfigOptions = {},
 ): Promise<{ servers: McpServerConfigEntry[]; autoImported: number; sources: DetectedSourceSummary[] }> {
   const cfgPath = resolveUniversalServersPath(opts);
-  const scan = await scanLocalAgentSapServers();
+  const scan = await scanLocalAgentSapServers({ preferSource: opts.preferSource });
   if (existsSync(cfgPath)) {
     const existing = await readUniversalServersRaw(opts);
     return { servers: existing, autoImported: 0, sources: scan.sources };

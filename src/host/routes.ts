@@ -34,6 +34,8 @@ import type {
   SapFunctionExecuteResult,
   SapFunctionGroupMembers,
   SapInactiveItem,
+  SapInterfaceLogPullResult,
+  SapInterfaceXrayResult,
   SapJobItem,
   SapJoinClauseInput,
   SapLensPlatformInfo,
@@ -51,6 +53,7 @@ import type {
   SapTableSchema,
   SapTransportDetail,
   SapTransportItem,
+  SapTrRadarResult,
   SapValueProbeResult,
   ServerProfile,
   TrackingSession,
@@ -187,6 +190,22 @@ export interface AbapDiffHttpHandlerOptions {
   }) => Promise<SapFlowEnrichResult>;
   listDshLlmModels?: () => Promise<DshLlmModelsResponse>;
   runDshAbapAiExplain?: (req: AbapAiExplainRequest) => Promise<AbapAiExplainResult>;
+  runSapInterfaceXray?: (input: {
+    serverName: string;
+    functionName: string;
+    payloadText: string;
+  }) => Promise<SapInterfaceXrayResult>;
+  pullSapInterfaceLogs?: (input: {
+    serverName: string;
+    logTableName: string;
+    whereClause?: string;
+    maxRows?: number;
+  }) => Promise<SapInterfaceLogPullResult>;
+  runSapTrPreFlightRadar?: (input: {
+    sourceServer: string;
+    targetServer?: string;
+    trkorr: string;
+  }) => Promise<SapTrRadarResult>;
   getSapDocumentPanorama?: (query: {
     serverName: string;
     docType: SapDocPanoramaType;
@@ -1968,6 +1987,111 @@ export function createAbapDiffHttpHandler(
           sendJson(res, 200, { ok: true });
           return;
         }
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/interface-xray') {
+        if (typeof options.runSapInterfaceXray !== 'function') {
+          sendJson(res, 501, { error: 'Interface payload X-Ray is not configured' });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: Record<string, unknown>;
+        try {
+          body = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const functionName = typeof body.functionName === 'string' ? body.functionName.trim().toUpperCase() : '';
+        const payloadText = typeof body.payloadText === 'string' ? body.payloadText : '';
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!functionName) {
+          sendJson(res, 400, { error: 'Missing required field: functionName' });
+          return;
+        }
+        if (!payloadText.trim()) {
+          sendJson(res, 400, { error: 'Missing required field: payloadText' });
+          return;
+        }
+        const result = await options.runSapInterfaceXray({ serverName, functionName, payloadText });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/interface-log-pull') {
+        if (typeof options.pullSapInterfaceLogs !== 'function') {
+          sendJson(res, 501, { error: 'Interface log pull is not configured' });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: Record<string, unknown>;
+        try {
+          body = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : '';
+        const logTableName = typeof body.logTableName === 'string' ? body.logTableName.trim().toUpperCase() : '';
+        const whereClause = typeof body.whereClause === 'string' ? body.whereClause : undefined;
+        const maxRows = typeof body.maxRows === 'number' && Number.isFinite(body.maxRows) ? body.maxRows : undefined;
+        if (!serverName || !SAFE_SERVER_RE.test(serverName)) {
+          sendJson(res, 400, { error: 'Invalid or missing serverName' });
+          return;
+        }
+        if (!logTableName) {
+          sendJson(res, 400, { error: 'Missing required field: logTableName' });
+          return;
+        }
+        const result = await options.pullSapInterfaceLogs({
+          serverName,
+          logTableName,
+          ...(whereClause ? { whereClause } : {}),
+          ...(maxRows !== undefined ? { maxRows } : {}),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/tr-radar') {
+        if (typeof options.runSapTrPreFlightRadar !== 'function') {
+          sendJson(res, 501, { error: 'TR pre-flight radar is not configured' });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: Record<string, unknown>;
+        try {
+          body = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const sourceServer = typeof body.sourceServer === 'string' ? body.sourceServer.trim() : '';
+        const targetServer = typeof body.targetServer === 'string' ? body.targetServer.trim() : undefined;
+        const trkorr = typeof body.trkorr === 'string' ? body.trkorr.trim().toUpperCase() : '';
+        if (!sourceServer || !SAFE_SERVER_RE.test(sourceServer)) {
+          sendJson(res, 400, { error: 'Invalid or missing sourceServer' });
+          return;
+        }
+        if (targetServer && !SAFE_SERVER_RE.test(targetServer)) {
+          sendJson(res, 400, { error: 'Invalid targetServer' });
+          return;
+        }
+        if (!trkorr) {
+          sendJson(res, 400, { error: 'Missing required field: trkorr' });
+          return;
+        }
+        const result = await options.runSapTrPreFlightRadar({
+          sourceServer,
+          ...(targetServer ? { targetServer } : {}),
+          trkorr,
+        });
+        sendJson(res, 200, result);
+        return;
       }
 
       sendJson(res, 404, { error: `Unknown route: ${method} ${url.pathname}` });

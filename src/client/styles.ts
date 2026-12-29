@@ -7118,6 +7118,38 @@ html[data-sap-lens-host="vscode"] .abap-diff-root {
   font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
 }
 
+html[data-sap-lens-host="antigravity"] .abap-diff-root {
+  --abap-bg: var(--color-background-primary, #ffffff);
+  --abap-surface: var(--color-background-primary, #ffffff);
+  --abap-surface-subtle: var(--color-background-secondary, rgba(128, 128, 128, 0.05));
+  --abap-surface-hover: var(--color-background-tertiary, rgba(128, 128, 128, 0.09));
+  --abap-popover-bg: var(--color-background-primary, #ffffff);
+  --abap-border: var(--color-border-primary, rgba(128, 128, 128, 0.18));
+  --abap-border-strong: var(--color-border-secondary, rgba(128, 128, 128, 0.3));
+  --abap-text: var(--color-text-primary, #111827);
+  --abap-text-2: var(--color-text-secondary, #6b7280);
+  --abap-text-3: var(--color-text-tertiary, #8b949e);
+  --abap-accent: var(--color-text-info, #2563eb);
+  --abap-accent-soft: var(--color-background-info, rgba(37, 99, 235, 0.12));
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  --abap-mono: var(--font-mono, "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+}
+
+html[data-sap-lens-host="antigravity"][data-theme="dark"] .abap-diff-root {
+  --abap-bg: var(--color-background-primary, #14171c);
+  --abap-surface: var(--color-background-secondary, #1b1f27);
+  --abap-surface-subtle: rgba(255, 255, 255, 0.05);
+  --abap-surface-hover: rgba(255, 255, 255, 0.09);
+  --abap-popover-bg: var(--color-background-secondary, #222731);
+  --abap-border: var(--color-border-primary, rgba(255, 255, 255, 0.13));
+  --abap-border-strong: var(--color-border-secondary, rgba(255, 255, 255, 0.24));
+  --abap-text: var(--color-text-primary, #e6edf3);
+  --abap-text-2: var(--color-text-secondary, #9ca3af);
+  --abap-text-3: var(--color-text-tertiary, #6e7681);
+  --abap-accent: var(--color-text-info, #3b82f6);
+  --abap-accent-soft: var(--color-background-info, rgba(59, 130, 246, 0.18));
+}
+
 .abap-agent-code {
   margin: 0;
   padding: 10px 12px;

@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-abap-diff",
-  "version": "0.4.5",
-  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的 DSH 一体化工作台，提供 ABAP 代码 Diff 追踪、SE80 速查、ABAP 逻辑画布（取数透视/单字段实值溯源/模拟运行/漏单排查/DSH直连AI省Token解读/选择屏幕仿真/数据模型）、BAPI 真落库验证（含参照单据与 EXTENSIONIN）、SE16N 中文查数、异常一键诊断与跨系统对数。",
+  "version": "0.4.6",
+  "description": "SAP Lens（原 ABAP Diff）：面向 SAP 开发与业务场景的一体化工作台（支持 DSH 与 Antigravity 原生插件），提供 ABAP 代码 Diff 追踪、对象浏览、传输检查（依赖与覆盖冲突）、ABAP 逻辑分析（程序概览/模块流程/漏单排查/字段追踪/模拟运行/DSH直连AI解读）、接口报文映射与校验、BAPI 落库验证、Web SE16N 数据查询、报错排查及跨库对比。",
   "icon": "assets/icon.png",
   "author": "WyankinzZ <1505228414@qq.com>",
   "license": "MIT",
@@ -57,6 +57,7 @@
     "build": "node scripts/build.mjs",
     "build:vsix": "node scripts/build.mjs && node scripts/build-vsix.mjs",
     "build:qoder": "node scripts/build.mjs && node scripts/build-qoder-zip.mjs",
+    "install:antigravity": "node scripts/build-antigravity.mjs",
     "build:all": "node scripts/build.mjs && node scripts/build-vsix.mjs && node scripts/build-qoder-zip.mjs",
     "start:standalone": "node lib/standalone-cli.js",
     "proxy": "node lib/standalone-cli.js proxy",
@@ -97,6 +98,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/schemastery": "^3.19.0",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "@types/diff": "^7.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^18.2.0",

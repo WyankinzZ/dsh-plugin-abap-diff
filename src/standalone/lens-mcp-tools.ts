@@ -9,6 +9,10 @@ import {
   investigateSapError,
   querySapTableData,
 } from '../host/sap-business.ts';
+import {
+  runSapInterfaceXray,
+  runSapTrPreFlightRadar,
+} from '../host/sap-advanced-diagnostics.ts';
 import { readSapObjectSource } from '../host/sap-explorer.ts';
 import { analyzeAbapLogicFlow, generateAbapFlowMermaid } from '../shared/abap-flow-analyzer.ts';
 import type { ProxyToolCallResult, ProxyToolDefinition } from '../shared/types.ts';
@@ -111,6 +115,34 @@ export const SAP_LENS_SUPER_TOOLS: ProxyToolDefinition[] = [
         objectName: { type: 'string', description: 'ABAP object name' },
       },
       required: ['serverName', 'objectName'],
+    },
+  },
+  {
+    name: 'sap_lens_interface_xray',
+    description:
+      'SAP Lens: 4-Stage External Interface Payload X-Ray — aligns JSON/XML payload fields to SAP RFC parameters, traces ABAP transformations/ALPHA/truncation, checks live SAP DB landing values, and compiles ready-to-run RFC arguments.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        serverName: { type: 'string', description: 'SAP MCP server identifier' },
+        functionName: { type: 'string', description: 'Target RFC function module name (e.g. ZFN_BP_MAINTAIN)' },
+        payloadText: { type: 'string', description: 'External JSON or XML interface payload' },
+      },
+      required: ['serverName', 'functionName', 'payloadText'],
+    },
+  },
+  {
+    name: 'sap_lens_tr_radar',
+    description:
+      'SAP Lens: Pre-flight Transport Request (TR) go-live collision & missing-dependency radar — detects $TMP bombs, custom DDIC/FM/Class/T100 dependencies missing in QAS (with DEV locking TR owner), inactive edits, and DEV vs QAS source overwrite diffs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        serverName: { type: 'string', description: 'Source SAP MCP server identifier (e.g. abap-adt-cspc DEV)' },
+        targetServer: { type: 'string', description: 'Optional target SAP MCP server identifier (e.g. abap-adt-cspc-qas)' },
+        trkorr: { type: 'string', description: 'Transport request number (e.g. DEVK904812)' },
+      },
+      required: ['serverName', 'trkorr'],
     },
   },
 ];
@@ -321,6 +353,24 @@ export async function executeSapLensSuperTool(
           },
         ],
       };
+    }
+
+    if (toolName === 'sap_lens_interface_xray') {
+      const res = await runSapInterfaceXray(ctx, {
+        serverName,
+        functionName: String(args.functionName ?? '').trim().toUpperCase(),
+        payloadText: String(args.payloadText ?? ''),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
+    }
+
+    if (toolName === 'sap_lens_tr_radar') {
+      const res = await runSapTrPreFlightRadar(ctx, {
+        sourceServer: serverName,
+        targetServer: typeof args.targetServer === 'string' ? args.targetServer : undefined,
+        trkorr: String(args.trkorr ?? '').trim().toUpperCase(),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] };
     }
 
     return {

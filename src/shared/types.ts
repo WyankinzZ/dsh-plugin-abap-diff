@@ -736,7 +736,7 @@ export interface McpConnectionTestResult {
   message: string;
 }
 
-export type SapLensRuntimeMode = 'dsh' | 'standalone' | 'vscode';
+export type SapLensRuntimeMode = 'dsh' | 'standalone' | 'vscode' | 'antigravity';
 
 export interface AgentMcpSnippet {
   agentId: 'qoder' | 'cursor' | 'claude' | 'vscode' | 'antigravity' | 'windsurf';
@@ -1426,4 +1426,213 @@ export interface AbapFieldValueTraceResult {
   queriesExecuted: number;
   durationMs: number;
   tracedAt: string;
+}
+
+// ── Feature #4: Antigravity Live Co-Pilot Bidirectional Bridge ──────────────
+export interface SapLensUiCommand {
+  seq: number;
+  issuedAt: string;
+  tab?: 'diff' | 'explorer' | 'flow' | 'business' | 'mcp' | 'connections';
+  bizSubView?: 'data' | 'payload' | 'bapi' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox';
+  explorerSubView?: 'objects' | 'transports' | 'tr_radar' | 'dumps' | 'inactive';
+  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace';
+  serverName?: string;
+  targetServerName?: string;
+  objectType?: string;
+  objectName?: string;
+  highlightLine?: number;
+  tableName?: string;
+  functionName?: string;
+  trkorr?: string;
+  demoId?: string;
+}
+
+export interface SapLensCopilotContext {
+  view: string;
+  serverName?: string;
+  objectName?: string;
+  objectType?: string;
+  line?: number;
+  headline?: string;
+  facts?: string[];
+}
+
+// ── Feature #1: Interface Payload 4-Stage X-Ray & Replay ────────────────────
+export type SapInterfaceFieldStatus =
+  | 'landed_match'
+  | 'value_transformed'
+  | 'unmapped_drop'
+  | 'truncated_risk'
+  | 'missing_alpha'
+  | 'validation_blocked'
+  | 'db_mismatch'
+  | 'mapped_ready';
+
+export interface SapInterfaceFieldTraceItem {
+  id: string;
+  /** Stage 1: External JSON / XML leaf path (e.g. "partner.creditCode" or "ITEMS[0].MATNR") */
+  externalPath: string;
+  externalKey: string;
+  rawValue: string;
+  rowIndex?: number;
+  /** Stage 2: Matched RFC parameter & DDIC field */
+  rfcParam?: string;
+  rfcParamKind?: 'I' | 'T' | 'C' | 'E';
+  rfcStruct?: string;
+  rfcField?: string;
+  rfcFieldLabel?: string;
+  ddicType?: string;
+  ddicLength?: number;
+  matchConfidence: 'exact' | 'synonym' | 'fuzzy' | 'unmapped';
+  /** Stage 3: ABAP code transformation / check inside the RFC */
+  transformKind?: 'direct' | 'alpha_pad' | 'value_map' | 'truncate' | 'validation' | 'unreferenced';
+  transformSummary?: string;
+  codeLine?: number;
+  codeSnippet?: string;
+  transformedValue?: string;
+  /** Stage 4: Downstream BAPI or physical SAP table landing + live DB value */
+  targetKind?: 'table' | 'bapi' | 'outbound_fm';
+  targetTable?: string;
+  targetField?: string;
+  targetFieldLabel?: string;
+  viaBapi?: string;
+  liveDbValue?: string;
+  status: SapInterfaceFieldStatus;
+  issueHint?: string;
+}
+
+export interface SapInterfaceMissingRequiredItem {
+  rfcParam: string;
+  rfcField?: string;
+  label?: string;
+  checkedAtLine?: number;
+  reason: string;
+}
+
+export interface SapInterfaceXrayResult {
+  serverName: string;
+  functionName: string;
+  functionTitle?: string;
+  isDemo?: boolean;
+  payloadFormat: 'json' | 'xml';
+  verdict: 'clean' | 'has_warnings' | 'has_drops_or_blocks';
+  headline: string;
+  summary: string;
+  items: SapInterfaceFieldTraceItem[];
+  missingRequired: SapInterfaceMissingRequiredItem[];
+  compiledRfcArgs: {
+    params: Record<string, unknown>;
+    tables: Record<string, Array<Record<string, unknown>>>;
+  };
+  detectedKeySummary?: string;
+  targetTablesProbed: string[];
+  stats: {
+    totalExternalFields: number;
+    mappedCount: number;
+    unmappedDropCount: number;
+    transformOrRiskCount: number;
+    dbVerifiedCount: number;
+  };
+  analyzedAt: string;
+}
+
+export interface SapInterfaceLogRowItem {
+  id: string;
+  timestamp?: string;
+  bizType?: string;
+  docKey?: string;
+  status?: string;
+  message?: string;
+  functionName?: string;
+  payloadText: string;
+  rawRow: Record<string, unknown>;
+}
+
+export interface SapInterfaceLogPullResult {
+  serverName: string;
+  logTableName: string;
+  payloadColumn: string;
+  rows: SapInterfaceLogRowItem[];
+  fetchedAt: string;
+}
+
+// ── Feature #3: Transport Request (TR) Go-Live Collision & Dependency Radar ─
+export type SapTrRadarFindingKind =
+  | 'tmp_bomb'
+  | 'missing_in_target'
+  | 'inactive_in_dev'
+  | 'concurrent_tr_lock'
+  | 'target_drift';
+
+export type SapTrRadarSeverity = 'blocker' | 'warning' | 'info';
+
+export interface SapTrDependencyRef {
+  refType: 'TABL' | 'TABL_FIELD' | 'FUNC' | 'CLAS' | 'INTF' | 'INCL' | 'PROG' | 'MSAG_MSG';
+  refName: string;
+  subName?: string;
+  usedByObject: string;
+  usedByType: string;
+  line: number;
+  codeSnippet: string;
+}
+
+export interface SapTrRadarFinding {
+  id: string;
+  kind: SapTrRadarFindingKind;
+  severity: SapTrRadarSeverity;
+  title: string;
+  detail: string;
+  refType: string;
+  refName: string;
+  usedByObject?: string;
+  usedByType?: string;
+  line?: number;
+  codeSnippet?: string;
+  devPackage?: string;
+  lockedInTr?: string;
+  lockedByOwner?: string;
+  remediation: string;
+}
+
+export interface SapTrRadarObjectDiff {
+  objectType: string;
+  objectName: string;
+  statusInTarget: 'identical' | 'modified' | 'new_in_target' | 'hotfix_overwrite_risk' | 'not_code';
+  additions: number;
+  deletions: number;
+  hasInactiveInDev?: boolean;
+  otherOpenTrs?: Array<{ trkorr: string; owner?: string }>;
+  riskNote?: string;
+  devExcerpt?: string;
+  targetExcerpt?: string;
+}
+
+export interface SapTrRadarResult {
+  trkorr: string;
+  description?: string;
+  owner?: string;
+  statusText?: string;
+  sourceServer: string;
+  targetServer?: string;
+  isDemo?: boolean;
+  verdict: 'safe' | 'warning' | 'blocked';
+  headline: string;
+  summary: string;
+  objectCount: number;
+  dependenciesChecked: number;
+  blockerCount: number;
+  warningCount: number;
+  findings: SapTrRadarFinding[];
+  objectDiffs: SapTrRadarObjectDiff[];
+  checkedRefs: Array<{
+    refType: string;
+    refName: string;
+    inCurrentTr: boolean;
+    existsInTarget: boolean;
+    devPackage?: string;
+    lockedInTr?: string;
+    lockedByOwner?: string;
+  }>;
+  scannedAt: string;
+  durationMs: number;
 }

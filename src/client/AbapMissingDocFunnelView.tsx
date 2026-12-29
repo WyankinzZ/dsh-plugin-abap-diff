@@ -16,6 +16,11 @@ import {
   createDemoFlowSqlExecutor,
 } from './abap-flow-samples.ts';
 import { abapDiffApi } from './api.ts';
+import {
+  getCopilotSendButtonLabel,
+  sendToCopilotChat,
+  syncCopilotModelContext,
+} from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 
 interface AbapMissingDocFunnelViewProps {
@@ -78,6 +83,19 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AbapMissingDocDiagnosisResult | null>(null);
   const [schemaCache, setSchemaCache] = useState<Record<string, SapTableSchema>>({});
+  const [sentToast, setSentToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!result) return;
+    syncCopilotModelContext({
+      view: 'flow/missing-doc',
+      serverName: result.isDemo ? `${serverName} (demo)` : serverName,
+      objectName: result.objectName || objectName,
+      ...(result.eliminatedLine ? { line: result.eliminatedLine } : {}),
+      headline: `${result.docValue}: ${result.headline}`,
+      facts: [result.explanation],
+    });
+  }, [objectName, result, serverName]);
 
   useEffect(() => {
     if (candidates.length > 0) {
@@ -479,6 +497,25 @@ export const AbapMissingDocFunnelView: React.FC<AbapMissingDocFunnelViewProps> =
                       查表 {result.baseTable}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm"
+                    onClick={() => {
+                      const prompt = [
+                        `请协助分析或调整 ${objectName}（系统: ${serverName}）中单据 ${result.docValue} 被过滤的问题：`,
+                        `定位结论：${result.headline}`,
+                        `实库核对说明：${result.explanation}`,
+                        ...(result.eliminatedLine ? [`过滤代码行：L${result.eliminatedLine}`] : []),
+                      ].join('\n');
+                      void sendToCopilotChat(prompt).then((outcome) => {
+                        const msg = outcome === 'sent' ? '已发到对话' : '已复制';
+                        setSentToast(msg);
+                        setTimeout(() => setSentToast(null), 1800);
+                      });
+                    }}
+                  >
+                    {sentToast || getCopilotSendButtonLabel(true)}
+                  </button>
                 </div>
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--abap-text-2)', lineHeight: 1.5 }}>

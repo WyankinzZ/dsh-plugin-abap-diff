@@ -6,6 +6,11 @@ import type { AbapDiffSettings } from '../shared/types.ts';
 import { attachAbapInterceptor } from './interceptor.ts';
 import { listDshLlmModels, runDshAbapAiExplain } from './dsh-llm-bridge.ts';
 import {
+  pullSapInterfaceLogs,
+  runSapInterfaceXray,
+  runSapTrPreFlightRadar,
+} from './sap-advanced-diagnostics.ts';
+import {
   deleteMcpConnection,
   listMcpConnections,
   testSapConnectionReachability,
@@ -260,6 +265,9 @@ export function apply(ctx: any, config: AbapDiffPluginConfig = {}): void {
           enrichSapAbapFlowMetadata: (input) => enrichSapAbapFlowMetadata(ctx, input),
           listDshLlmModels: () => listDshLlmModels(ctx, mcpOpts),
           runDshAbapAiExplain: (req) => runDshAbapAiExplain(ctx, req, mcpOpts),
+          runSapInterfaceXray: (input) => runSapInterfaceXray(ctx, input),
+          pullSapInterfaceLogs: (input) => pullSapInterfaceLogs(ctx, input),
+          runSapTrPreFlightRadar: (input) => runSapTrPreFlightRadar(ctx, input),
           getSapDocumentPanorama: (query) => getSapDocumentPanorama(ctx, query),
           querySapTableData: (query) => querySapTableData(ctx, query),
           compareSapTableData: (query) => compareSapTableData(ctx, query),

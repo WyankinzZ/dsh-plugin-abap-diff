@@ -433,7 +433,7 @@ export const BizErrorDetectivePanel: React.FC<BizErrorDetectivePanelProps> = ({
             options={docOptions}
             value={docNumber}
             onChange={handleSelectDoc}
-            title="关联单据（联动单据全景收藏夹）"
+            title="关联单据（联动单据流收藏夹）"
           />
         )}
 
@@ -527,7 +527,7 @@ export const BizErrorDetectivePanel: React.FC<BizErrorDetectivePanelProps> = ({
                       )
                     }
                   >
-                    单据全景 {result.verdict.actionDocNumber}
+                    单据流 {result.verdict.actionDocNumber}
                   </button>
                 )}
                 {onCopyPrompt && (

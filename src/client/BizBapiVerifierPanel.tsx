@@ -19,11 +19,20 @@ import {
   buildDemoHydratedDoc,
   COMMON_BAPI_CATALOG,
 } from './biz-bapi-samples.ts';
+import { syncCopilotModelContext } from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
+
+export interface BapiVerifierExternalSeed {
+  functionName: string;
+  params: Record<string, unknown>;
+  tables: Record<string, Array<Record<string, unknown>>>;
+}
 
 interface BizBapiVerifierPanelProps {
   serverName: string;
   writeGuard: { blocked: boolean; reason?: string };
+  externalSeed?: BapiVerifierExternalSeed | null;
+  onConsumeExternalSeed?: () => void;
   onOpenTable: (tableName: string, whereClause?: string) => void;
   onOpenPanorama: (docType: SapDocPanoramaType, docNumber: string, companyCode?: string) => void;
   onDiagnoseError?: (messageText: string) => void;
@@ -41,6 +50,8 @@ const VERDICT_BADGE: Record<SapBapiVerifyResult['verdict']['status'], { label: s
 export const BizBapiVerifierPanel: React.FC<BizBapiVerifierPanelProps> = ({
   serverName,
   writeGuard,
+  externalSeed,
+  onConsumeExternalSeed,
   onOpenTable,
   onOpenPanorama,
   onDiagnoseError,
@@ -87,6 +98,47 @@ export const BizBapiVerifierPanel: React.FC<BizBapiVerifierPanelProps> = ({
     setCopiedNotice(msg);
     window.setTimeout(() => setCopiedNotice((cur) => (cur === msg ? null : cur)), 2000);
   };
+
+  React.useEffect(() => {
+    if (!externalSeed) return;
+    const fn = externalSeed.functionName.trim().toUpperCase();
+    setActiveDemoId('');
+    setBapiName(fn);
+    setInputMode('json');
+    setParamsObj(externalSeed.params);
+    setTablesObj(externalSeed.tables);
+    setRawParamsJson(JSON.stringify(externalSeed.params, null, 2));
+    setRawTablesJson(JSON.stringify(externalSeed.tables, null, 2));
+    setRunPolicy('testrun');
+    setVerifyResult(null);
+    onConsumeExternalSeed?.();
+    if (fn && serverName) {
+      setInspectLoading(true);
+      setInspectError(null);
+      void abapDiffApi
+        .inspectSapBapi(serverName, fn)
+        .then((res) => {
+          setInspectData(res);
+          if (res.suggestedVerify?.tableName) setVerifyTable(res.suggestedVerify.tableName);
+        })
+        .catch(() => {
+          // keep JSON mode active even if live inspect isn't reachable
+        })
+        .finally(() => setInspectLoading(false));
+    }
+  }, [externalSeed, onConsumeExternalSeed, serverName]);
+
+  React.useEffect(() => {
+    if (!verifyResult) return;
+    syncCopilotModelContext({
+      view: 'business/bapi-verifier',
+      serverName,
+      objectType: 'FUNC',
+      objectName: verifyResult.functionName,
+      headline: `${verifyResult.verdict.status}: ${verifyResult.verdict.headline}`,
+      facts: [verifyResult.verdict.explanation],
+    });
+  }, [serverName, verifyResult]);
 
   const catalogOptions = useMemo<CustomSelectOption[]>(
     () => [
@@ -1473,7 +1525,7 @@ export const BizBapiVerifierPanel: React.FC<BizBapiVerifierPanelProps> = ({
                           )
                         }
                       >
-                        单据全景 {verifyResult.verdict.createdDoc.docNumber}
+                        单据流 {verifyResult.verdict.createdDoc.docNumber}
                       </button>
                     )}
                   </div>

@@ -42,10 +42,11 @@ import type {
   TouchedObjectRecord,
 } from '../shared/types.ts';
 import { abapDiffApi } from './api.ts';
-import { BizBapiVerifierPanel } from './BizBapiVerifierPanel.tsx';
+import { BizBapiVerifierPanel, type BapiVerifierExternalSeed } from './BizBapiVerifierPanel.tsx';
 import { BizCustomDictModal } from './BizCustomDictModal.tsx';
 import { BizErrorDetectivePanel } from './BizErrorDetectivePanel.tsx';
 import { BizErCanvas } from './BizErCanvas.tsx';
+import { BizInterfacePayloadPanel } from './BizInterfacePayloadPanel.tsx';
 import { groupQueryColumnsByAlias } from './biz-er-layout.ts';
 import { BizJoinPipelineBar } from './BizJoinPipelineBar.tsx';
 import {
@@ -80,7 +81,7 @@ import {
   buildBusinessUatChecklistPrompt,
 } from './prompt-templates.ts';
 
-type BizSubView = 'data' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox' | 'bapi';
+export type BizSubView = 'data' | 'payload' | 'bapi' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox';
 type BizJoinViewMode = 'header' | 'pipeline' | 'canvas';
 const JOIN_VIEW_MODE_KEY = 'abap-diff:biz-join-view-mode';
 
@@ -244,6 +245,13 @@ function downloadCsv(filename: string, content: string): void {
   setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
+export interface BusinessExternalNavTarget {
+  subView?: BizSubView;
+  serverName?: string;
+  functionName?: string;
+  demoId?: string;
+}
+
 interface BusinessWorkbenchPanelProps {
   servers: string[];
   serverProfiles?: Record<string, ServerProfile>;
@@ -253,6 +261,9 @@ interface BusinessWorkbenchPanelProps {
   defaultTransport?: string;
   initialTableTarget?: { serverName?: string; tableName: string } | null;
   onConsumeInitialTableTarget?: () => void;
+  externalNav?: BusinessExternalNavTarget | null;
+  onConsumeExternalNav?: () => void;
+  onOpenObjectInExplorer?: (serverName: string, objectType: string, objectName: string, line?: number) => void;
   onCopyPrompt?: (text: string, label: string) => void;
 }
 
@@ -265,11 +276,26 @@ export function BusinessWorkbenchPanel({
   defaultTransport = '',
   initialTableTarget,
   onConsumeInitialTableTarget,
+  externalNav,
+  onConsumeExternalNav,
+  onOpenObjectInExplorer,
   onCopyPrompt,
 }: BusinessWorkbenchPanelProps) {
   const [subView, setSubView] = useState<BizSubView>('data');
+  const [bapiExternalSeed, setBapiExternalSeed] = useState<BapiVerifierExternalSeed | null>(null);
+  const [payloadInitFn, setPayloadInitFn] = useState<string | undefined>(undefined);
+  const [payloadInitDemo, setPayloadInitDemo] = useState<string | undefined>(undefined);
   const [detectiveInitialMsg, setDetectiveInitialMsg] = useState<string | null>(null);
   const [selectedServer, setSelectedServer] = useState<string>(servers[0] ?? 'abap-adt');
+
+  useEffect(() => {
+    if (!externalNav) return;
+    if (externalNav.serverName) setSelectedServer(externalNav.serverName);
+    if (externalNav.functionName) setPayloadInitFn(externalNav.functionName);
+    if (externalNav.demoId) setPayloadInitDemo(externalNav.demoId);
+    if (externalNav.subView) setSubView(externalNav.subView);
+    onConsumeExternalNav?.();
+  }, [externalNav, onConsumeExternalNav]);
 
   // 1. Data Query (SE16N) state
   const [tableName, setTableName] = useState('T001');
@@ -1936,24 +1962,38 @@ export function BusinessWorkbenchPanel({
             </button>
             <button
               type="button"
+              className={`abap-diff-seg-btn ${subView === 'payload' ? 'active' : ''}`}
+              onClick={() => setSubView('payload')}
+            >
+              接口报文
+            </button>
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${subView === 'bapi' ? 'active' : ''}`}
+              onClick={() => setSubView('bapi')}
+            >
+              BAPI验证
+            </button>
+            <button
+              type="button"
               className={`abap-diff-seg-btn ${subView === 'panorama' ? 'active' : ''}`}
               onClick={() => setSubView('panorama')}
             >
-              单据全景
+              单据流
             </button>
             <button
               type="button"
               className={`abap-diff-seg-btn ${subView === 'detective' ? 'active' : ''}`}
               onClick={() => setSubView('detective')}
             >
-              异常诊断
+              报错排查
             </button>
             <button
               type="button"
               className={`abap-diff-seg-btn ${subView === 'compare' ? 'active' : ''}`}
               onClick={() => setSubView('compare')}
             >
-              跨端对数
+              跨库对比
             </button>
             <button
               type="button"
@@ -1970,14 +2010,7 @@ export function BusinessWorkbenchPanel({
               className={`abap-diff-seg-btn ${subView === 'sandbox' ? 'active' : ''}`}
               onClick={() => setSubView('sandbox')}
             >
-              造数沙盒
-            </button>
-            <button
-              type="button"
-              className={`abap-diff-seg-btn ${subView === 'bapi' ? 'active' : ''}`}
-              onClick={() => setSubView('bapi')}
-            >
-              BAPI验证
+              测试造数
             </button>
           </div>
         </div>
@@ -4305,9 +4338,9 @@ export function BusinessWorkbenchPanel({
                           setDrillTarget(null);
                           setDrillAnchor(null);
                         }}
-                        title="在右侧抽屉透视该行的 1:N 关联子表"
+                        title="在右侧抽屉展开该行的 1:N 关联子表"
                       >
-                        ▸ 透视本行
+                        ▸ 关联明细
                       </button>
                     )}
                     {(() => {
@@ -4333,9 +4366,9 @@ export function BusinessWorkbenchPanel({
                             setDrillAnchor(null);
                             openDocumentPanorama(panoKind, activeVal);
                           }}
-                          title="打开单据 360° 全景透视与卡点诊断"
+                          title="查看单据关联流向与状态核对"
                         >
-                          单据全景
+                          单据流
                         </button>
                       );
                     })()}
@@ -4648,7 +4681,7 @@ export function BusinessWorkbenchPanel({
               disabled={panoLoading || !panoDoc.trim()}
               onClick={() => void runDocumentPanorama()}
             >
-              {panoLoading ? '诊断中…' : '全景诊断'}
+              {panoLoading ? '查询中…' : '查询'}
             </button>
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 5 }}>
               <button
@@ -4907,7 +4940,7 @@ export function BusinessWorkbenchPanel({
             </div>
           ) : (
             <div className="abap-diff-empty">
-              输入业务单号执行全景诊断
+              输入业务单号查看单据上下游流向与状态核对
             </div>
           )}
         </div>
@@ -5295,7 +5328,40 @@ export function BusinessWorkbenchPanel({
             setDetectiveInitialMsg(msg);
             setSubView('detective');
           }}
+          externalSeed={bapiExternalSeed}
+          onConsumeExternalSeed={() => setBapiExternalSeed(null)}
           onCopyPrompt={onCopyPrompt}
+        />
+      )}
+
+      {subView === 'payload' && (
+        <BizInterfacePayloadPanel
+          serverName={selectedServer}
+          initialFunctionName={payloadInitFn}
+          initialDemoId={payloadInitDemo}
+          onOpenTable={(nextTbl, nextWhere) => {
+            setSubView('data');
+            setTableName(nextTbl);
+            setJoins([]);
+            setVisualFilters([]);
+            setWhereClause(nextWhere ?? '');
+            setShowAdvancedSql(false);
+            void runDataQuery(undefined, {
+              tableName: nextTbl,
+              joins: [],
+              whereClause: nextWhere ?? '',
+              filters: [],
+            });
+          }}
+          onOpenInBapiVerifier={(seed) => {
+            setBapiExternalSeed(seed);
+            setSubView('bapi');
+          }}
+          onOpenObjectSource={
+            onOpenObjectInExplorer
+              ? (objType, objName, line) => onOpenObjectInExplorer(selectedServer, objType, objName, line)
+              : undefined
+          }
         />
       )}
 

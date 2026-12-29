@@ -732,7 +732,7 @@ export const BizSandboxPanel: React.FC<BizSandboxPanelProps> = ({
             options={[
               { value: 'rfc', label: '标准 RFC' },
               { value: 'debug_rfc', label: 'Debug RFC' },
-              { value: 'abap', label: 'ABAP 沙盒' },
+              { value: 'abap', label: 'ABAP 执行' },
             ]}
             value={execMode}
             onChange={(v) => setExecMode(v as 'rfc' | 'debug_rfc' | 'abap')}
@@ -747,7 +747,7 @@ export const BizSandboxPanel: React.FC<BizSandboxPanelProps> = ({
             {execLoading
               ? '执行中...'
               : testRunOnly
-                ? '试跑校验'
+                ? '模拟校验'
                 : batchCount > 1
                   ? `正式造 ${batchCount} 单`
                   : '正式造数'}
@@ -1737,7 +1737,7 @@ export const BizSandboxPanel: React.FC<BizSandboxPanelProps> = ({
                       style={{ marginLeft: 'auto' }}
                       onClick={() => onOpenPanorama(rec.createdDoc!.docType, rec.createdDoc!.docNumber)}
                     >
-                      单据全景 {rec.createdDoc.docNumber}
+                      单据流 {rec.createdDoc.docNumber}
                     </button>
                   )}
                 </div>

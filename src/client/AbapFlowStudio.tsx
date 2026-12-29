@@ -67,6 +67,7 @@ import {
   type AbapFlowDemoSample,
 } from './abap-flow-samples.ts';
 import { abapDiffApi } from './api.ts';
+import { syncCopilotModelContext } from './copilot-bridge.ts';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect.tsx';
 import { tokenizeCodeLine } from './diff-engine.ts';
 import { extractIncludesFromSource } from './se80-helpers.ts';
@@ -75,7 +76,9 @@ export interface AbapFlowExternalTarget {
   serverName?: string;
   objectType: string;
   objectName: string;
-  sourceText: string;
+  sourceText?: string;
+  highlightLine?: number;
+  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace';
 }
 
 interface AbapFlowStudioProps {
@@ -1594,10 +1597,44 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     }
   };
 
-  // Consume external handoff from 速查 (SapExplorerPanel)
+  // Consume external handoff from 速查 (SapExplorerPanel) or Antigravity AI reverse control
   useEffect(() => {
     if (!externalTarget) return;
+    const targetSrv = externalTarget.serverName || selectedServer;
     if (externalTarget.serverName) setSelectedServer(externalTarget.serverName);
+
+    const applyPostLoadFocus = () => {
+      if (externalTarget.flowMode) {
+        const modeMap = {
+          macro: 'macro',
+          micro: 'detail',
+          missing: 'funnel',
+          field_trace: 'value_trace',
+        } as const;
+        setViewMode(modeMap[externalTarget.flowMode]);
+      }
+      if (externalTarget.highlightLine && externalTarget.highlightLine > 0) {
+        setShowSourceDrawer(true);
+        setInspectorFocusRange({
+          startLine: externalTarget.highlightLine,
+          endLine: externalTarget.highlightLine,
+        });
+      }
+    };
+
+    if (!externalTarget.sourceText) {
+      onConsumeExternalTarget?.();
+      void loadLiveObjectUnified({
+        serverName: targetSrv,
+        objectType: externalTarget.objectType || 'PROG',
+        objectName: externalTarget.objectName,
+        preferMerged: true,
+      }).then(() => {
+        applyPostLoadFocus();
+      });
+      return;
+    }
+
     const nextMeta = {
       objectName: externalTarget.objectName,
       objectType: externalTarget.objectType || 'PROG',
@@ -1628,9 +1665,35 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
         : null,
     );
     applySmartDefaultsForSource(externalTarget.sourceText, nextMeta);
+    applyPostLoadFocus();
     setLoadError(null);
     onConsumeExternalTarget?.();
-  }, [applySmartDefaultsForSource, externalTarget, onConsumeExternalTarget]);
+  }, [applySmartDefaultsForSource, externalTarget, loadLiveObjectUnified, onConsumeExternalTarget, selectedServer]);
+
+  // Sync active Logic Canvas focus to Antigravity model context
+  useEffect(() => {
+    if (viewMode === 'funnel' || viewMode === 'value_trace') return;
+    syncCopilotModelContext({
+      view: `flow/${viewMode}`,
+      serverName: sourceMeta.isDemo ? `${selectedServer} (demo)` : sourceMeta.serverName || selectedServer,
+      objectType: sourceMeta.objectType,
+      objectName: sourceMeta.objectName,
+      ...(inspectorFocusRange?.startLine ? { line: inspectorFocusRange.startLine } : {}),
+      headline: `${sourceMeta.objectType} ${sourceMeta.objectName} (${graph.totalLines} lines, ${graph.stats.readTables} reads, ${graph.stats.writeTables} writes, ${graph.stats.calls} calls)`,
+    });
+  }, [
+    graph.stats.calls,
+    graph.stats.readTables,
+    graph.stats.writeTables,
+    graph.totalLines,
+    inspectorFocusRange?.startLine,
+    selectedServer,
+    sourceMeta.isDemo,
+    sourceMeta.objectName,
+    sourceMeta.objectType,
+    sourceMeta.serverName,
+    viewMode,
+  ]);
 
   // Close search dropdown on outside click
   useEffect(() => {
@@ -1761,8 +1824,8 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     const opts: CustomSelectOption[] = [
       {
         value: '__MACRO__',
-        label: `架构脉络 (${graph.stats.businessUnits}/${graph.units.length})`,
-        badge: '脉络',
+        label: `程序概览 (${graph.stats.businessUnits}/${graph.units.length})`,
+        badge: '概览',
         dotColor: '#2563eb',
       },
     ];
@@ -1864,7 +1927,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     async (fnName: string) => {
       const srv = sourceMeta.serverName || selectedServer;
       if (!srv || sourceMeta.isDemo) {
-        flashToast('演示模式不支持跨函数穿透，请先选择在线 SAP 系统');
+        flashToast('演示模式不支持跨函数跳转，请先选择在线 SAP 系统');
         return;
       }
       const cleanName = fnName.trim().toUpperCase();
@@ -2362,13 +2425,13 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               <button
                 type="button"
                 className="abap-flow-inline-act"
-                title={`穿透查看 ${node.title} 内部源码逻辑`}
+                title={`查看 ${node.title} 内部源码逻辑`}
                 onClick={(e) => {
                   e.stopPropagation();
                   void handleDrillIntoFunction(node.title);
                 }}
               >
-                穿透 →
+                进入函数 →
               </button>
             )}
         </div>
@@ -2725,7 +2788,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     setPan({ x: 0, y: 0 });
                   }}
                 >
-                  架构脉络
+                  程序概览
                 </button>
                 <button
                   type="button"
@@ -2763,7 +2826,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     setDeclSelection(null);
                   }}
                 >
-                  字段溯源
+                  字段追踪
                 </button>
               </>
             )}
@@ -2806,7 +2869,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                 options={unitPickerOptions}
                 value={viewMode === 'macro' ? '__MACRO__' : activeUnitId}
                 onChange={handleUnitSelectChange}
-                title="快速切换到任意模块或返回架构脉络"
+                title="快速切换到任意模块或返回程序概览"
               />
 
               {viewMode === 'detail' && activeUnitObj && (
@@ -2820,7 +2883,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     setPan({ x: 0, y: 0 });
                   }}
                 >
-                  ← 返回脉络
+                  ← 返回概览
                 </button>
               )}
 
@@ -3795,7 +3858,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                                     void handleDrillIntoFunction(c.targetName);
                                   }}
                                 >
-                                  穿透源码 →
+                                  查看源码 →
                                 </button>
                               )}
                             </div>
@@ -4232,7 +4295,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                                   void handleDrillIntoFunction(c.targetName);
                                 }}
                               >
-                                穿透 →
+                                进入函数 →
                               </button>
                             )}
                           </div>
