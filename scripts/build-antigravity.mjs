@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createInlineStylesMinifyPlugin } from './esbuild-css-minify.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -39,6 +40,8 @@ await esbuild.build({
   format: 'esm',
   target: 'node22',
   minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
   external: ['node:*'],
   banner: {
     js: '// SAP Lens Antigravity MCP App server bundle',
@@ -56,6 +59,9 @@ const uiBuild = await esbuild.build({
   jsx: 'automatic',
   jsxImportSource: 'react',
   minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
+  plugins: [createInlineStylesMinifyPlugin()],
   define: {
     'process.env.NODE_ENV': '"production"',
   },

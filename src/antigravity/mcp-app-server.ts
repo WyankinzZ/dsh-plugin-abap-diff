@@ -208,7 +208,11 @@ async function readKvStore(kvFilePath: string): Promise<Record<string, string>> 
   }
 }
 
-async function writeKvStore(kvFilePath: string, entries: Record<string, string>): Promise<void> {
+async function writeKvStore(
+  kvFilePath: string,
+  entries: Record<string, string>,
+  lastSerialized?: { value: string | null },
+): Promise<void> {
   const sanitized: Record<string, string> = {};
   for (const [k, v] of Object.entries(entries)) {
     if (typeof k === 'string' && typeof v === 'string') {
@@ -216,6 +220,9 @@ async function writeKvStore(kvFilePath: string, entries: Record<string, string>)
     }
   }
   const serialized = `${JSON.stringify(sanitized, null, 2)}\n`;
+  if (lastSerialized && lastSerialized.value === serialized) {
+    return;
+  }
   if (Buffer.byteLength(serialized, 'utf8') > MAX_KV_BYTES) {
     throw new Error('UI state payload exceeds 512 KB limit');
   }
@@ -223,6 +230,9 @@ async function writeKvStore(kvFilePath: string, entries: Record<string, string>)
   const tmpPath = `${kvFilePath}.tmp-${process.pid}-${Date.now()}`;
   await fs.writeFile(tmpPath, serialized, 'utf8');
   await fs.rename(tmpPath, kvFilePath);
+  if (lastSerialized) {
+    lastSerialized.value = serialized;
+  }
 }
 
 /**
@@ -238,6 +248,8 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
   let core: StandaloneCoreInstance | null = null;
   let coreBootPromise: Promise<StandaloneCoreInstance> | null = null;
   let apiHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | null = null;
+  let cachedHtml: { path: string; mtimeMs: number; size: number; text: string } | null = null;
+  const lastKvSerialized: { value: string | null } = { value: null };
 
   let uiCmdSeq = 0;
   let latestUiCommand: SapLensUiCommand | null = null;
@@ -833,7 +845,19 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
             error: { code: -32603, message: `SAP Lens UI bundle not found at ${htmlPath}` },
           };
         }
-        const html = await fs.readFile(htmlPath, 'utf8');
+        const st = await fs.stat(htmlPath);
+        let html: string;
+        if (
+          cachedHtml &&
+          cachedHtml.path === htmlPath &&
+          cachedHtml.mtimeMs === st.mtimeMs &&
+          cachedHtml.size === st.size
+        ) {
+          html = cachedHtml.text;
+        } else {
+          html = await fs.readFile(htmlPath, 'utf8');
+          cachedHtml = { path: htmlPath, mtimeMs: st.mtimeMs, size: st.size, text: html };
+        }
         return {
           jsonrpc: '2.0',
           id,
@@ -932,6 +956,7 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
 
         if (toolName === 'sap_lens_kv_load') {
           const entries = await readKvStore(kvFilePath);
+          lastKvSerialized.value = `${JSON.stringify(entries, null, 2)}\n`;
           return {
             jsonrpc: '2.0',
             id,
@@ -1079,7 +1104,7 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
             args.entries && typeof args.entries === 'object' && !Array.isArray(args.entries)
               ? (args.entries as Record<string, string>)
               : {};
-          await writeKvStore(kvFilePath, entries);
+          await writeKvStore(kvFilePath, entries, lastKvSerialized);
           return {
             jsonrpc: '2.0',
             id,

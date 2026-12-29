@@ -273,9 +273,9 @@ export const abapDiffApi = {
     fetchJson<{ items: SapInactiveItem[] }>(
       `${API_BASE}/sap/inactive?server=${encodeURIComponent(serverName)}`,
     ),
-  getSapTableSchema: (serverName: string, tableName: string) =>
+  getSapTableSchema: (serverName: string, tableName: string, opts?: { forceRefresh?: boolean }) =>
     fetchJson<SapTableSchema>(
-      `${API_BASE}/sap/biz/table-schema?server=${encodeURIComponent(serverName)}&table=${encodeURIComponent(tableName)}`,
+      `${API_BASE}/sap/biz/table-schema?server=${encodeURIComponent(serverName)}&table=${encodeURIComponent(tableName)}${opts?.forceRefresh ? '&forceRefresh=1' : ''}`,
     ),
   getSapRelatedTables: (serverName: string, tableName: string, fieldName: string) =>
     fetchJson<SapRelatedTablesResult>(

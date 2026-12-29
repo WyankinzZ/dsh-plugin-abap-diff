@@ -986,9 +986,12 @@ const CSS = `
   text-align: left;
   color: var(--abap-text-3);
   background: var(--abap-surface-subtle);
-  backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--abap-border);
   font-family: var(--dsw-font-family, system-ui, sans-serif);
+}
+
+.abap-diff-table:not(.wrap-off) tbody tr {
+  contain: layout style;
 }
 
 .abap-diff-ln {
@@ -7613,15 +7616,23 @@ html[data-sap-lens-host="antigravity"][data-theme="dark"] .abap-diff-root {
 }
 `;
 
+let cachedStyleEl: HTMLStyleElement | null = null;
+const CSS_LEN_MARKER = String(CSS.length);
+
 export function ensureAbapDiffStyles(): void {
   if (typeof document === 'undefined') return;
+  if (cachedStyleEl && cachedStyleEl.isConnected && cachedStyleEl.dataset.sapLensCssLen === CSS_LEN_MARKER) {
+    return;
+  }
   let style = document.getElementById(STYLE_ID) as HTMLStyleElement | null;
   if (!style) {
     style = document.createElement('style');
     style.id = STYLE_ID;
     document.head.appendChild(style);
   }
-  if (style.textContent !== CSS) {
+  if (style.dataset.sapLensCssLen !== CSS_LEN_MARKER) {
     style.textContent = CSS;
+    style.dataset.sapLensCssLen = CSS_LEN_MARKER;
   }
+  cachedStyleEl = style;
 }

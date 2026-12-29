@@ -91,7 +91,7 @@ import {
   type UniversalConfigOptions,
 } from './universal-config.ts';
 
-export const SAP_LENS_VERSION = '0.4.7';
+export const SAP_LENS_VERSION = '0.4.8';
 
 export interface StandaloneCoreOptions {
   homeDir?: string;

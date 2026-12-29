@@ -2,11 +2,16 @@ import esbuild from 'esbuild';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createInlineStylesMinifyPlugin } from './esbuild-css-minify.mjs';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const libDir = path.join(root, 'lib');
+const enableSourcemap = process.env.SAP_LENS_SOURCEMAP === '1';
 
 await fs.mkdir(libDir, { recursive: true });
+if (!enableSourcemap) {
+  await fs.rm(path.join(libDir, 'index.js.map'), { force: true }).catch(() => {});
+}
 
 // 1. Build DSH Host plugin (ESM for Node / Cordis)
 await esbuild.build({
@@ -17,7 +22,9 @@ await esbuild.build({
   format: 'esm',
   target: 'node22',
   minify: true,
-  sourcemap: true,
+  legalComments: 'none',
+  drop: ['debugger'],
+  sourcemap: enableSourcemap,
   external: [
     '@deepseek-ai/*',
     'node:*',
@@ -38,6 +45,9 @@ const clientResult = await esbuild.build({
   jsx: 'automatic',
   jsxImportSource: 'react',
   minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
+  plugins: [createInlineStylesMinifyPlugin()],
   define: {
     'process.env.NODE_ENV': '"production"',
   },
@@ -76,6 +86,8 @@ await esbuild.build({
   format: 'esm',
   target: 'node20',
   minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
   external: [
     'node:*',
   ],
@@ -92,6 +104,9 @@ await esbuild.build({
   jsx: 'automatic',
   jsxImportSource: 'react',
   minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
+  plugins: [createInlineStylesMinifyPlugin()],
   define: {
     'process.env.NODE_ENV': '"production"',
   },

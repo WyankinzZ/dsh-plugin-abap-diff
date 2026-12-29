@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildWhereFromFilters,
   formatSapCurrencyValue,
@@ -321,6 +321,8 @@ export function BusinessWorkbenchPanel({
   const [queryLoading, setQueryLoading] = useState(false);
   const [queryError, setQueryError] = useState<string | null>(null);
   const [rowFilter, setRowFilter] = useState('');
+  const deferredRowFilter = useDeferredValue(rowFilter);
+  const [visibleRowLimit, setVisibleRowLimit] = useState(150);
   const [sortCol, setSortCol] = useState<string | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
   const [reverseSearchOpen, setReverseSearchOpen] = useState(false);
@@ -594,13 +596,13 @@ export function BusinessWorkbenchPanel({
   );
 
   const loadSchema = useCallback(
-    async (targetTable = tableName) => {
+    async (targetTable = tableName, forceRefresh = false) => {
       const clean = targetTable.trim().toUpperCase();
       if (!clean || !selectedServer) return;
       setSchemaLoading(true);
       setQueryError(null);
       try {
-        const res = await abapDiffApi.getSapTableSchema(selectedServer, clean);
+        const res = await abapDiffApi.getSapTableSchema(selectedServer, clean, { forceRefresh });
         setSchemaCache((prev) => ({ ...prev, [`${selectedServer}:${clean}`]: res }));
         setSchema(res);
         if (joins.length === 0) {
@@ -1782,7 +1784,7 @@ export function BusinessWorkbenchPanel({
 
   const filteredSortedRows = useMemo(() => {
     if (!queryResult) return [];
-    const needle = rowFilter.trim().toLowerCase();
+    const needle = deferredRowFilter.trim().toLowerCase();
     let list = queryResult.rows;
     if (needle) {
       list = list.filter((r) =>
@@ -1798,7 +1800,43 @@ export function BusinessWorkbenchPanel({
       });
     }
     return list;
-  }, [queryResult, rowFilter, sortAsc, sortCol]);
+  }, [queryResult, deferredRowFilter, sortAsc, sortCol]);
+
+  useEffect(() => {
+    setVisibleRowLimit(150);
+  }, [queryResult, deferredRowFilter, sortAsc, sortCol]);
+
+  const selectedRowSet = useMemo(() => new Set(selectedRowIndices), [selectedRowIndices]);
+
+  const columnRenderMeta = useMemo(() => {
+    if (!queryResult) return [];
+    const fallbackTable = queryResult.tableName || tableName.trim().toUpperCase();
+    return queryResult.columns.map((c) => {
+      const colAlias = c.sourceAlias || 'T1';
+      const colTable = c.sourceTable || fallbackTable;
+      const colField = c.sourceField || c.name;
+      const baseFieldName = colField.toUpperCase();
+      const customEntry = resolveCustomDictForField(customDict, colTable, baseFieldName);
+      const displayLabel = customEntry?.fieldLabel || c.label || c.name;
+      const mergedFixed =
+        c.fixedValues || customEntry?.statusMap
+          ? { ...(c.fixedValues ?? {}), ...(customEntry?.statusMap ?? {}) }
+          : undefined;
+      const isCurrencyAmountCol =
+        c.type === 'CURR' || /^(NETPR|NETWR|WRBTR|DMBTR|DMBE2|BRTWR)$/.test(baseFieldName);
+      return {
+        col: c,
+        colAlias,
+        colTable,
+        colField,
+        baseFieldName,
+        customEntry,
+        displayLabel,
+        mergedFixed,
+        isCurrencyAmountCol,
+      };
+    });
+  }, [queryResult, tableName, customDict]);
 
   // ── 2. Cross-System Compare Actions ──────────────────────────────────────
   const runCompare = useCallback(async () => {
@@ -2228,7 +2266,7 @@ export function BusinessWorkbenchPanel({
                 type="button"
                 className="abap-biz-inline-icon-btn"
                 disabled={schemaLoading || !tableName.trim()}
-                onClick={() => void loadSchema()}
+                onClick={() => void loadSchema(tableName, true)}
                 title="重新加载中文字段字典"
               >
                 {schemaLoading ? '…' : '↻'}
@@ -3776,8 +3814,23 @@ export function BusinessWorkbenchPanel({
                   queryResult.tableName || tableName.trim().toUpperCase(),
                   joins,
                 );
+                const renderedRows =
+                  filteredSortedRows.length > visibleRowLimit
+                    ? filteredSortedRows.slice(0, visibleRowLimit)
+                    : filteredSortedRows;
+                const hasMoreRows = filteredSortedRows.length > renderedRows.length;
                 return (
-                <div ref={tableWrapRef} className="abap-biz-table-wrap borderless">
+                <div
+                  ref={tableWrapRef}
+                  className="abap-biz-table-wrap borderless"
+                  onScroll={(e) => {
+                    if (!hasMoreRows) return;
+                    const el = e.currentTarget;
+                    if (el.scrollHeight - el.scrollTop - el.clientHeight < 260) {
+                      setVisibleRowLimit((cur) => Math.min(filteredSortedRows.length, cur + 150));
+                    }
+                  }}
+                >
                   <table className="abap-biz-table grouped">
                     <thead>
                       {/* Row 1: Excel / Airtable-style Colored Table Group Banner */}
@@ -3910,17 +3963,13 @@ export function BusinessWorkbenchPanel({
 
                       {/* Row 2: Field Column Headers */}
                       <tr>
-                        {queryResult.columns.map((c) => {
-                          const colAlias = c.sourceAlias || 'T1';
-                          const isFlashed = highlightAlias === colAlias;
-                          const colTable = c.sourceTable || queryResult.tableName || tableName.trim().toUpperCase();
-                          const colField = c.sourceField || c.name;
-                          const customEntry = resolveCustomDictForField(customDict, colTable, colField);
-                          const displayLabel = customEntry?.fieldLabel || c.label || c.name;
+                        {columnRenderMeta.map((meta) => {
+                          const c = meta.col;
+                          const isFlashed = highlightAlias === meta.colAlias;
                           return (
                             <th
                               key={c.name}
-                              data-alias={colAlias}
+                              data-alias={meta.colAlias}
                               className={isFlashed ? 'abap-biz-th-flash' : undefined}
                               onClick={() => {
                                 if (sortCol === c.name) setSortAsc((v) => !v);
@@ -3929,7 +3978,7 @@ export function BusinessWorkbenchPanel({
                                   setSortAsc(true);
                                 }
                               }}
-                              title={`${colTable ? `${colTable}.` : ''}${colField}（点击排序）`}
+                              title={`${meta.colTable ? `${meta.colTable}.` : ''}${meta.colField}（点击排序）`}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
                                 {c.isKey && (
@@ -3937,28 +3986,28 @@ export function BusinessWorkbenchPanel({
                                     K
                                   </span>
                                 )}
-                                <span>{displayLabel}</span>
+                                <span>{meta.displayLabel}</span>
                                 {sortCol === c.name ? (sortAsc ? ' ↑' : ' ↓') : ''}
                                 <button
                                   type="button"
                                   className="abap-diff-btn sm ghost"
-                                  style={{ padding: '0 3px', fontSize: 10, opacity: customEntry ? 1 : 0.45, marginLeft: 'auto' }}
+                                  style={{ padding: '0 3px', fontSize: 10, opacity: meta.customEntry ? 1 : 0.45, marginLeft: 'auto' }}
                                   onClick={(ev) => {
                                     ev.stopPropagation();
                                     setDictModalTarget({
                                       open: true,
-                                      tableName: colTable || '*',
-                                      fieldName: colField,
-                                      fieldLabel: displayLabel !== colField ? displayLabel : '',
+                                      tableName: meta.colTable || '*',
+                                      fieldName: meta.colField,
+                                      fieldLabel: meta.displayLabel !== meta.colField ? meta.displayLabel : '',
                                     });
                                   }}
-                                  title={`为 ${colTable}.${colField} 配置中文别名或状态码词典`}
+                                  title={`为 ${meta.colTable}.${meta.colField} 配置中文别名或状态码词典`}
                                 >
                                   词
                                 </button>
                               </div>
-                              {displayLabel && displayLabel !== colField && (
-                                <span className="abap-biz-th-sub">{colField}</span>
+                              {meta.displayLabel && meta.displayLabel !== meta.colField && (
+                                <span className="abap-biz-th-sub">{meta.colField}</span>
                               )}
                             </th>
                           );
@@ -3976,8 +4025,9 @@ export function BusinessWorkbenchPanel({
                           </td>
                         </tr>
                       ) : (
-                        filteredSortedRows.map((row, idx) => {
-                          const isRowChecked = selectedRowIndices.includes(idx);
+                        <>
+                        {renderedRows.map((row, idx) => {
+                          const isRowChecked = selectedRowSet.has(idx);
                           const isRowPeeked = peekRowIdx === idx;
                           return (
                             <tr
@@ -3991,7 +4041,7 @@ export function BusinessWorkbenchPanel({
                                     checked={isRowChecked}
                                     onChange={(e) => {
                                       if (e.target.checked) {
-                                        setSelectedRowIndices((prev) => Array.from(new Set([...prev, idx])));
+                                        setSelectedRowIndices((prev) => (prev.includes(idx) ? prev : [...prev, idx]));
                                       } else {
                                         setSelectedRowIndices((prev) => prev.filter((x) => x !== idx));
                                       }
@@ -4008,28 +4058,19 @@ export function BusinessWorkbenchPanel({
                                   </button>
                                 </div>
                               </td>
-                              {queryResult.columns.map((c) => {
+                              {columnRenderMeta.map((meta) => {
+                                const c = meta.col;
                                 const val = row[c.name] === null || row[c.name] === undefined ? '' : String(row[c.name]);
                                 const trimVal = val.trim();
                                 const canDrill = trimVal.length > 0;
                                 const isActiveCell =
                                   drillTarget?.activeRowIdx === idx &&
-                                  drillTarget?.sourceField === (c.sourceField || c.name);
-                                const baseFieldName = (c.sourceField || c.name).toUpperCase();
-                                const colTableName = c.sourceTable || queryResult.tableName || tableName.trim().toUpperCase();
-                                const customEntry = resolveCustomDictForField(customDict, colTableName, baseFieldName);
-                                const mergedFixed =
-                                  c.fixedValues || customEntry?.statusMap
-                                    ? { ...(c.fixedValues ?? {}), ...(customEntry?.statusMap ?? {}) }
-                                    : undefined;
-                                const fixedMeaning = trimVal && mergedFixed ? mergedFixed[trimVal] : undefined;
-                                const isCurrencyAmountCol =
-                                  c.type === 'CURR' ||
-                                  /^(NETPR|NETWR|WRBTR|DMBTR|DMBE2|BRTWR)$/.test(baseFieldName);
-                                const rowCurrCode = isCurrencyAmountCol
+                                  drillTarget?.sourceField === meta.colField;
+                                const fixedMeaning = trimVal && meta.mergedFixed ? meta.mergedFixed[trimVal] : undefined;
+                                const rowCurrCode = meta.isCurrencyAmountCol
                                   ? String(row.WAERS ?? row.WAERK ?? row.HWAER ?? '').trim()
                                   : '';
-                                const currFormatted = isCurrencyAmountCol
+                                const currFormatted = meta.isCurrencyAmountCol
                                   ? formatSapCurrencyValue(val, rowCurrCode, queryResult.currencyDecimals)
                                   : null;
                                 const titleParts = [val];
@@ -4066,7 +4107,36 @@ export function BusinessWorkbenchPanel({
                               {showTrailingJoinCol && <td className="abap-biz-addcol-td" />}
                             </tr>
                           );
-                        })
+                        })}
+                        {hasMoreRows && (
+                          <tr>
+                            <td
+                              colSpan={queryResult.columns.length + (showTrailingJoinCol ? 2 : 1)}
+                              style={{ textAlign: 'center', padding: '8px 12px', color: 'var(--abap-text-2)', fontSize: 12 }}
+                            >
+                              <span>
+                                已显示前 {renderedRows.length} / {filteredSortedRows.length} 行（向下滚动自动加载）
+                              </span>
+                              <button
+                                type="button"
+                                className="abap-diff-btn sm"
+                                style={{ marginLeft: 10 }}
+                                onClick={() => setVisibleRowLimit((cur) => Math.min(filteredSortedRows.length, cur + 150))}
+                              >
+                                再加载 150 行
+                              </button>
+                              <button
+                                type="button"
+                                className="abap-diff-btn sm ghost"
+                                style={{ marginLeft: 6 }}
+                                onClick={() => setVisibleRowLimit(filteredSortedRows.length)}
+                              >
+                                展开全部
+                              </button>
+                            </td>
+                          </tr>
+                        )}
+                        </>
                       )}
                     </tbody>
                   </table>

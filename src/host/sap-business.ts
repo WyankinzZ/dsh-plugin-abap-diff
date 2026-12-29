@@ -91,6 +91,72 @@ import {
 import type { SessionStore } from './session-store.ts';
 import { detectToolOutputError } from './tool-registry.ts';
 
+const SAP_METADATA_TTL_MS = 5 * 60_000;
+const SAP_METADATA_MAX_ENTRIES = 250;
+
+interface SapMetadataCacheBucket {
+  values: Map<string, { value: unknown; expiresAt: number }>;
+  inFlight: Map<string, Promise<unknown>>;
+}
+
+const sapMetadataCacheByCtx = new WeakMap<object, SapMetadataCacheBucket>();
+
+function withSapMetadataCache<T>(
+  ctx: unknown,
+  cacheKey: string,
+  loader: () => Promise<T>,
+  opts?: { shouldCache?: (val: T) => boolean; forceRefresh?: boolean; ttlMs?: number },
+): Promise<T> {
+  if (!ctx || typeof ctx !== 'object') {
+    return loader();
+  }
+  let bucket = sapMetadataCacheByCtx.get(ctx);
+  if (!bucket) {
+    bucket = { values: new Map(), inFlight: new Map() };
+    sapMetadataCacheByCtx.set(ctx, bucket);
+  }
+  const now = Date.now();
+  if (!opts?.forceRefresh) {
+    const cached = bucket.values.get(cacheKey);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        bucket.values.delete(cacheKey);
+        bucket.values.set(cacheKey, cached);
+        return Promise.resolve(cached.value as T);
+      }
+      bucket.values.delete(cacheKey);
+    }
+    const existing = bucket.inFlight.get(cacheKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+  }
+  const shouldCache = opts?.shouldCache ?? (() => true);
+  const ttlMs = opts?.ttlMs ?? SAP_METADATA_TTL_MS;
+  const activeBucket = bucket;
+  const task = loader()
+    .then((val) => {
+      if (shouldCache(val)) {
+        if (activeBucket.values.size >= SAP_METADATA_MAX_ENTRIES) {
+          const oldestKey = activeBucket.values.keys().next().value;
+          if (oldestKey !== undefined) activeBucket.values.delete(oldestKey);
+        }
+        activeBucket.values.set(cacheKey, {
+          value: val,
+          expiresAt: Date.now() + ttlMs,
+        });
+      }
+      return val;
+    })
+    .finally(() => {
+      if (activeBucket.inFlight.get(cacheKey) === task) {
+        activeBucket.inFlight.delete(cacheKey);
+      }
+    });
+  activeBucket.inFlight.set(cacheKey, task);
+  return task;
+}
+
 function normalizeTableName(raw: string): string {
   const upper = String(raw ?? '').trim().toUpperCase();
   if (!upper || !SAFE_TABLE_NAME_RE.test(upper)) {
@@ -231,12 +297,15 @@ async function fetchTcurxMap(
 export async function getSapTableSchema(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ctx: any,
-  query: { serverName: string; tableName: string },
+  query: { serverName: string; tableName: string; forceRefresh?: boolean },
 ): Promise<SapTableSchema> {
   const serverName = query.serverName.trim();
   const tableName = normalizeTableName(query.tableName);
-
-  const [tabDescRes, fieldsRes, dd03tRes] = await Promise.all([
+  return withSapMetadataCache(
+    ctx,
+    `schema:${serverName}:${tableName}`,
+    async () => {
+      const [tabDescRes, fieldsRes, dd03tRes] = await Promise.all([
     runSqlRows(
       ctx,
       serverName,
@@ -374,6 +443,9 @@ export async function getSapTableSchema(
     fields,
     fetchedAt: new Date().toISOString(),
   };
+    },
+    { shouldCache: (res) => res.fields.length > 0, forceRefresh: query.forceRefresh },
+  );
 }
 
 const SKIP_SAME_ELEMENT_NAMES = new Set([
@@ -406,8 +478,11 @@ export async function getSapRelatedTables(
   const serverName = query.serverName.trim();
   const tableName = normalizeTableName(query.tableName);
   const fieldName = normalizeTableName(query.fieldName).replace(/^[A-Z0-9_]+~/, '');
-
-  const elemRes = await runSqlRows(
+  return withSapMetadataCache(
+    ctx,
+    `related:${serverName}:${tableName}:${fieldName}`,
+    async () => {
+      const elemRes = await runSqlRows(
     ctx,
     serverName,
     `SELECT rollname FROM dd03l WHERE tabname = '${tableName}' AND fieldname = '${fieldName}' AND as4local = 'A'`,
@@ -492,6 +567,9 @@ export async function getSapRelatedTables(
     ...(dataElement ? { dataElement } : {}),
     items: items.slice(0, 50),
   };
+    },
+    { shouldCache: (res) => res.items.length > 0 },
+  );
 }
 
 export async function querySapTableData(
@@ -998,8 +1076,11 @@ export async function describeSapFunction(
 ): Promise<SapFunctionDescribeResult> {
   const serverName = query.serverName.trim();
   const functionName = normalizeTableName(query.functionName);
-
-  const [titleRes, paramRes] = await Promise.all([
+  return withSapMetadataCache(
+    ctx,
+    `func:${serverName}:${functionName}`,
+    async () => {
+      const [titleRes, paramRes] = await Promise.all([
     runSqlRows(
       ctx,
       serverName,
@@ -1041,6 +1122,9 @@ export async function describeSapFunction(
     params,
     fetchedAt: new Date().toISOString(),
   };
+    },
+    { shouldCache: (res) => res.params.length > 0 },
+  );
 }
 
 function extractReturnMessages(payload: unknown): Array<{ type?: string; id?: string; number?: string; message: string }> {
@@ -2962,8 +3046,12 @@ export async function getSapProgramTexts(
   const serverName = query.serverName.trim();
   const reqProg = query.programName.trim().toUpperCase();
   const explicitMaster = query.masterProgram?.trim().toUpperCase();
-
-  const tryFetchTextPool = async (prog: string) => {
+  const sortedRefs = [...new Set((query.fieldRefs ?? []).map((r) => String(r ?? '').trim().toUpperCase()).filter(Boolean))].sort();
+  return withSapMetadataCache(
+    ctx,
+    `progtexts:${serverName}:${reqProg}:${explicitMaster ?? ''}:${sortedRefs.join(',')}`,
+    async () => {
+      const tryFetchTextPool = async (prog: string) => {
     const clean = prog.trim().toUpperCase();
     if (!clean) return null;
     if (hasMcpTool(ctx, `mcp__${serverName}__SAP`)) {
@@ -3143,6 +3231,15 @@ export async function getSapProgramTexts(
     ...(Object.keys(ddicLabels).length > 0 ? { ddicLabels } : {}),
     fetchedAt: new Date().toISOString(),
   };
+    },
+    {
+      shouldCache: (res) =>
+        Object.keys(res.selections).length > 0 ||
+        Object.keys(res.symbols).length > 0 ||
+        Object.keys(res.headings).length > 0 ||
+        Object.keys(res.ddicLabels ?? {}).length > 0,
+    },
+  );
 }
 
 /**
@@ -4178,12 +4275,6 @@ export async function enrichSapAbapFlowMetadata(
   },
 ): Promise<SapFlowEnrichResult> {
   const serverName = input.serverName.trim();
-  const tableLabels: Record<string, string> = {};
-  const fmLabels: Record<string, string> = {};
-  const messageTexts: Record<string, string> = {};
-  const textSymbols: Record<string, string> = {};
-  let programTitle: string | undefined;
-  const tcodes: Array<{ tcode: string; text?: string }> = [];
 
   const safeTables = [...new Set((input.tables ?? []).map((t) => String(t ?? '').trim().toUpperCase()))]
     .filter((t) => t && SAFE_TABLE_NAME_RE.test(t))
@@ -4201,7 +4292,28 @@ export async function enrichSapAbapFlowMetadata(
     .filter((m) => m.msgClass && SAFE_TABLE_NAME_RE.test(m.msgClass) && /^\d{3}$/.test(m.msgNo))
     .slice(0, 25);
 
-  const tasks: Promise<void>[] = [];
+  const enrichCacheKey = [
+    'flowenrich',
+    serverName,
+    String(input.programName ?? '').trim().toUpperCase(),
+    String(input.functionGroup ?? '').trim().toUpperCase(),
+    [...safeTables].sort().join(','),
+    [...safeFunctions].sort().join(','),
+    safeMessages.map((m) => `${m.msgClass}:${m.msgNo}`).sort().join(','),
+    [...new Set((input.textSymbols ?? []).map((s) => String(s ?? '').trim().toUpperCase()).filter(Boolean))].sort().join(','),
+  ].join('|');
+
+  return withSapMetadataCache(
+    ctx,
+    enrichCacheKey,
+    async () => {
+      const tableLabels: Record<string, string> = {};
+      const fmLabels: Record<string, string> = {};
+      const messageTexts: Record<string, string> = {};
+      const textSymbols: Record<string, string> = {};
+      let programTitle: string | undefined;
+      const tcodes: Array<{ tcode: string; text?: string }> = [];
+      const tasks: Promise<void>[] = [];
 
   // 1. DD02T table descriptions (Chinese-first)
   if (safeTables.length > 0) {
@@ -4396,6 +4508,16 @@ export async function enrichSapAbapFlowMetadata(
     ...(Object.keys(messageTexts).length > 0 ? { messageTexts } : {}),
     textSymbols,
   };
+    },
+    {
+      shouldCache: (res) =>
+        Boolean(res.programTitle) ||
+        Object.keys(res.tableLabels).length > 0 ||
+        Object.keys(res.fmLabels ?? {}).length > 0 ||
+        Object.keys(res.messageTexts ?? {}).length > 0 ||
+        Object.keys(res.textSymbols).length > 0,
+    },
+  );
 }
 
 /**

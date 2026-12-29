@@ -86,6 +86,7 @@ function installPersistentLocalStorageShim(
 ): void {
   const store = new Map<string, string>(Object.entries(initialEntries));
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastPersistedJson = JSON.stringify(initialEntries);
 
   const schedulePersist = () => {
     if (saveTimer !== null) clearTimeout(saveTimer);
@@ -93,8 +94,11 @@ function installPersistentLocalStorageShim(
       saveTimer = null;
       const snapshot: Record<string, string> = {};
       for (const [k, v] of store.entries()) snapshot[k] = v;
+      const nextJson = JSON.stringify(snapshot);
+      if (nextJson === lastPersistedJson) return;
+      lastPersistedJson = nextJson;
       onPersist(snapshot);
-    }, 350);
+    }, 450);
   };
 
   const shim: Storage = {
@@ -102,6 +106,7 @@ function installPersistentLocalStorageShim(
       return store.size;
     },
     clear() {
+      if (store.size === 0) return;
       store.clear();
       schedulePersist();
     },
@@ -118,7 +123,10 @@ function installPersistentLocalStorageShim(
       }
     },
     setItem(key: string, value: string) {
-      store.set(String(key), String(value));
+      const k = String(key);
+      const v = String(value);
+      if (store.get(k) === v) return;
+      store.set(k, v);
       schedulePersist();
     },
   };
@@ -177,7 +185,7 @@ async function bootstrapAntigravityApp(): Promise<void> {
   if (!mountEl) return;
 
   const app = new App(
-    { name: 'SAP Lens', version: '0.4.7' },
+    { name: 'SAP Lens', version: '0.4.8' },
     {},
     { autoResize: false },
   );
@@ -380,23 +388,67 @@ async function bootstrapAntigravityApp(): Promise<void> {
         });
     });
 
-    // Lightweight reverse-control listener so AI chat commands (`focus_sap_lens`) immediately drive an open pane
+    // Adaptive, non-overlapping reverse-control listener for `focus_sap_lens`:
+    // fast (2s) while actively interacting or receiving commands, backs off to 5s when idle,
+    // pauses completely when hidden, and wakes immediately on focus/visibility restore.
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollInFlight = false;
+    let lastActivityAt = Date.now();
+    const markActivity = () => {
+      lastActivityAt = Date.now();
+    };
+    window.addEventListener('pointerdown', markActivity, { passive: true });
+    window.addEventListener('keydown', markActivity, { passive: true });
+
+    const schedulePoll = (delayMs?: number) => {
+      if (pollTimer !== null) clearTimeout(pollTimer);
+      if (document.hidden) {
+        pollTimer = null;
+        return;
+      }
+      const nextDelay = delayMs ?? (Date.now() - lastActivityAt < 30_000 ? 2000 : 5000);
+      pollTimer = setTimeout(() => {
+        void pollCmd();
+      }, nextDelay);
+    };
+
     const pollCmd = async () => {
-      if (document.hidden) return;
+      if (document.hidden || pollInFlight) return;
+      pollInFlight = true;
       try {
         const res = await app.callServerTool({
           name: 'sap_lens_poll_cmd',
           arguments: { afterSeq: lastAppliedCmdSeq },
         });
         const sc = (res as { structuredContent?: { cmd?: SapLensUiCommand | null } }).structuredContent;
-        if (sc?.cmd) consumeUiCommand(sc.cmd);
+        if (sc?.cmd) {
+          lastActivityAt = Date.now();
+          consumeUiCommand(sc.cmd);
+        }
       } catch {
         // ignore transient poll error
+      } finally {
+        pollInFlight = false;
+        schedulePoll();
       }
     };
-    window.setInterval(() => {
-      void pollCmd();
-    }, 2000);
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      } else {
+        lastActivityAt = Date.now();
+        void pollCmd();
+      }
+    });
+    window.addEventListener('focus', () => {
+      lastActivityAt = Date.now();
+      if (!document.hidden) void pollCmd();
+    });
+    schedulePoll(2000);
 
     createRoot(mountEl).render(
       <div style={{ position: 'relative', width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>

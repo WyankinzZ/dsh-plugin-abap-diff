@@ -239,7 +239,7 @@ class StdioMcpConnection {
         {
           protocolVersion: '2024-11-05',
           capabilities: {},
-          clientInfo: { name: 'sap-lens', version: '0.4.7' },
+          clientInfo: { name: 'sap-lens', version: '0.4.8' },
         },
         initTimeout,
       );

@@ -101,7 +101,11 @@ export interface AbapDiffHttpHandlerOptions {
   getSapPackageInventory?: (query: { serverName: string; packageName: string }) => Promise<SapPackageInventory>;
   getSapFunctionGroupMembers?: (query: { serverName: string; functionGroup: string }) => Promise<SapFunctionGroupMembers>;
   probeServers?: (serverName?: string) => Promise<Record<string, SapSystemInfoSnapshot>>;
-  getSapTableSchema?: (query: { serverName: string; tableName: string }) => Promise<SapTableSchema>;
+  getSapTableSchema?: (query: {
+    serverName: string;
+    tableName: string;
+    forceRefresh?: boolean;
+  }) => Promise<SapTableSchema>;
   getSapRelatedTables?: (query: { serverName: string; tableName: string; fieldName: string }) => Promise<SapRelatedTablesResult>;
   searchSapTablesByFieldText?: (query: {
     serverName: string;
@@ -991,7 +995,8 @@ export function createAbapDiffHttpHandler(
           sendJson(res, 400, { error: 'Missing required query parameter: table' });
           return;
         }
-        const schema = await options.getSapTableSchema({ serverName, tableName });
+        const forceRefresh = url.searchParams.get('forceRefresh') === '1';
+        const schema = await options.getSapTableSchema({ serverName, tableName, forceRefresh });
         sendJson(res, 200, schema);
         return;
       }

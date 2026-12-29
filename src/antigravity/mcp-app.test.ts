@@ -9,6 +9,7 @@ import {
 } from '../client/biz-interface-samples.ts';
 import { formatCompactCopilotContext } from '../client/copilot-bridge.ts';
 import { TR_RADAR_DEMO_SCENARIOS } from '../client/tr-radar-samples.ts';
+import { getSapTableSchema } from '../host/sap-business.ts';
 import { parseExternalInterfacePayload } from '../shared/sap-interface-xray.ts';
 import { extractAbapCustomDependencies } from '../shared/sap-tr-radar.ts';
 import {
@@ -340,4 +341,86 @@ test('Feature #3 & #4: TR Go-Live Radar catches $TMP bombs, missing QAS fields/m
   });
   assert.ok(ctxText.includes('[SAP Lens Active Focus]'));
   assert.ok(ctxText.length < 600);
+});
+
+test('Performance caches: SAP DDIC schema TTL + in-flight dedup + ctx isolation, and Antigravity HTML hot-reload cache', async () => {
+  const makeMockCtx = () => {
+    let sqlCalls = 0;
+    const tool = {
+      name: 'mcp__abap-adt-ds4-110__SAP',
+      async execute(_args: Record<string, unknown>) {
+        sqlCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        const sql = String((_args.params as Record<string, unknown> | undefined)?.sql_query ?? '').toLowerCase();
+        const respond = (payload: unknown) => ({ content: [{ type: 'text', text: JSON.stringify(payload) }] });
+        if (sql.includes('from dd02t')) {
+          return respond({ columns: [{ name: 'DDTEXT' }, { name: 'DDLANGUAGE' }], rows: [{ DDTEXT: '采购凭证抬头', DDLANGUAGE: '1' }] });
+        }
+        if (sql.includes('from dd03l')) {
+          return respond({
+            columns: [
+              { name: 'FIELDNAME' }, { name: 'KEYFLAG' }, { name: 'ROLLNAME' }, { name: 'DOMNAME' },
+              { name: 'DATATYPE' }, { name: 'LENG' }, { name: 'POSITION' }, { name: 'DDLANGUAGE' },
+              { name: 'DDTEXT' }, { name: 'SCRTEXT_M' },
+            ],
+            rows: [
+              { FIELDNAME: 'EBELN', KEYFLAG: 'X', ROLLNAME: 'EBELN', DOMNAME: 'EBELN', DATATYPE: 'CHAR', LENG: '10', POSITION: '0002', DDLANGUAGE: '1', DDTEXT: '采购凭证号', SCRTEXT_M: '采购订单' },
+            ],
+          });
+        }
+        return respond({ columns: [], rows: [] });
+      },
+    };
+    const ctx = {
+      tools: {
+        get: (n: string) => (n === tool.name ? tool : undefined),
+        getAll: () => [tool],
+      },
+    };
+    return { ctx, getSqlCalls: () => sqlCalls };
+  };
+
+  // 1. Concurrent requests deduplicate, second sequential call hits cache, forceRefresh bypasses cache
+  const a = makeMockCtx();
+  const [s1, s2] = await Promise.all([
+    getSapTableSchema(a.ctx, { serverName: 'abap-adt-ds4-110', tableName: 'EKKO' }),
+    getSapTableSchema(a.ctx, { serverName: 'abap-adt-ds4-110', tableName: 'EKKO' }),
+  ]);
+  const callsAfterConcurrent = a.getSqlCalls();
+  assert.equal(s1.tableName, 'EKKO');
+  assert.equal(s2.tableName, 'EKKO');
+  assert.ok(callsAfterConcurrent > 0);
+
+  const s3 = await getSapTableSchema(a.ctx, { serverName: 'abap-adt-ds4-110', tableName: 'EKKO' });
+  assert.equal(a.getSqlCalls(), callsAfterConcurrent, 'repeat call should hit 5m TTL cache with 0 SAP SQL');
+  assert.equal(s3.fields.length, 1);
+
+  await getSapTableSchema(a.ctx, { serverName: 'abap-adt-ds4-110', tableName: 'EKKO', forceRefresh: true });
+  assert.ok(a.getSqlCalls() > callsAfterConcurrent, 'forceRefresh should bypass TTL cache');
+
+  // 2. Different ctx instances never share cache state
+  const b = makeMockCtx();
+  await getSapTableSchema(b.ctx, { serverName: 'abap-adt-ds4-110', tableName: 'EKKO' });
+  assert.ok(b.getSqlCalls() > 0);
+
+  // 3. Antigravity HTML resource cache serves warm copies and invalidates immediately when file changes
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sap-lens-perf-'));
+  const htmlFile = path.join(tmpDir, 'app.html');
+  const dataDir = path.join(tmpDir, 'data');
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.writeFile(htmlFile, '<!DOCTYPE html><html><body>v1</body></html>', 'utf8');
+  const app = createAntigravityMcpAppHandler({ dataDir, htmlPath: htmlFile });
+  try {
+    const r1 = (await app.handleRequest({ jsonrpc: '2.0', id: 1, method: 'resources/read', params: { uri: SAP_LENS_UI_RESOURCE_URI } })) as any;
+    assert.ok(r1.result.contents[0].text.includes('v1'));
+    const r2 = (await app.handleRequest({ jsonrpc: '2.0', id: 2, method: 'resources/read', params: { uri: SAP_LENS_UI_RESOURCE_URI } })) as any;
+    assert.equal(r2.result.contents[0].text, r1.result.contents[0].text);
+    await new Promise((r) => setTimeout(r, 30));
+    await fs.writeFile(htmlFile, '<!DOCTYPE html><html><body>v2-rebuilt-bundle</body></html>', 'utf8');
+    const r3 = (await app.handleRequest({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: SAP_LENS_UI_RESOURCE_URI } })) as any;
+    assert.ok(r3.result.contents[0].text.includes('v2-rebuilt-bundle'));
+  } finally {
+    await app.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
