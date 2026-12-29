@@ -1301,6 +1301,25 @@ export interface DshLlmModelsResponse {
   recommended?: { provider: string; model: string };
 }
 
+export interface SapLensLlmConfigStatus {
+  configured: boolean;
+  source: 'file' | 'env' | 'none';
+  provider: string;
+  label?: string;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+}
+
+export interface SapLensLlmConfigInput {
+  provider?: string;
+  label?: string;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  clear?: boolean;
+}
+
 export type AbapAiExplainScope = 'overview' | 'unit' | 'node';
 
 export interface AbapAiExplainRequest {

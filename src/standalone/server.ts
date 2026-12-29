@@ -13,6 +13,12 @@ import {
   runSapTrPreFlightRadar,
 } from '../host/sap-advanced-diagnostics.ts';
 import {
+  getStandaloneLlmConfigStatus,
+  listStandaloneLlmModels,
+  runDirectOpenAiAbapExplain,
+  saveStandaloneLlmConfig,
+} from '../host/standalone-llm-bridge.ts';
+import {
   cloneSapDocForSandbox,
   compareSapTableData,
   describeSapFunction,
@@ -85,7 +91,7 @@ import {
   type UniversalConfigOptions,
 } from './universal-config.ts';
 
-export const SAP_LENS_VERSION = '0.4.6';
+export const SAP_LENS_VERSION = '0.4.7';
 
 export interface StandaloneCoreOptions {
   homeDir?: string;
@@ -379,6 +385,10 @@ export interface StandaloneApiHandlerOptions {
   mode?: SapLensRuntimeMode;
   getDaemonUrl?: () => string;
   warmUpOnMutation?: boolean;
+  listLlmModelsOverride?: () => Promise<import('../shared/types.ts').DshLlmModelsResponse>;
+  runAbapAiExplainOverride?: (
+    req: import('../shared/types.ts').AbapAiExplainRequest,
+  ) => Promise<import('../shared/types.ts').AbapAiExplainResult>;
 }
 
 /**
@@ -443,6 +453,18 @@ export function createStandaloneApiHandler(
     diagnoseSapMissingDoc: (i) => diagnoseSapMissingDoc(ctx, i),
     traceSapFieldValue: (i) => traceSapFieldValue(ctx, i),
     enrichSapAbapFlowMetadata: (i) => enrichSapAbapFlowMetadata(ctx, i),
+    listDshLlmModels: opts.listLlmModelsOverride
+      ? opts.listLlmModelsOverride
+      : () =>
+          listStandaloneLlmModels({
+            dataDir: core.homeDir,
+            includeAntigravity: mode === 'antigravity',
+          }),
+    runDshAbapAiExplain: opts.runAbapAiExplainOverride
+      ? opts.runAbapAiExplainOverride
+      : (req) => runDirectOpenAiAbapExplain(core.homeDir, req),
+    getLlmConfig: () => getStandaloneLlmConfigStatus(core.homeDir),
+    saveLlmConfig: (input) => saveStandaloneLlmConfig(core.homeDir, input),
     runSapInterfaceXray: (i) => runSapInterfaceXray(ctx, i),
     pullSapInterfaceLogs: (i) => pullSapInterfaceLogs(ctx, i),
     runSapTrPreFlightRadar: (i) => runSapTrPreFlightRadar(ctx, i),

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -5,6 +6,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  listStandaloneLlmModels,
+  resolveEffectiveDirectLlmConfig,
+  runDirectOpenAiAbapExplain,
+} from '../host/standalone-llm-bridge.ts';
+import { buildCompactAiExplainPrompts } from '../shared/abap-flow-ai-prompt.ts';
+import type {
+  AbapAiExplainRequest,
+  AbapAiExplainResult,
+  SapLensUiCommand,
+} from '../shared/types.ts';
 import {
   executeSapLensSuperTool,
   SAP_LENS_SUPER_TOOLS,
@@ -16,7 +28,6 @@ import {
   SAP_LENS_VERSION,
   type StandaloneCoreInstance,
 } from '../standalone/server.ts';
-import type { SapLensUiCommand } from '../shared/types.ts';
 
 export const SAP_LENS_UI_RESOURCE_URI = 'ui://sap-lens/app.html';
 export const SAP_LENS_UI_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -231,6 +242,131 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
   let uiCmdSeq = 0;
   let latestUiCommand: SapLensUiCommand | null = null;
 
+  interface PendingAiExplainJob {
+    requestId: string;
+    req: AbapAiExplainRequest;
+    estimatedPromptTokens: number;
+    startedAt: number;
+    provider: string;
+    model: string;
+    result?: AbapAiExplainResult;
+    error?: string;
+    backgroundConvId?: string;
+  }
+
+  const aiExplainJobs = new Map<string, PendingAiExplainJob>();
+
+  const pruneOldAiJobs = () => {
+    const cutoff = Date.now() - 10 * 60_000;
+    for (const [k, job] of aiExplainJobs.entries()) {
+      if (job.startedAt < cutoff) aiExplainJobs.delete(k);
+    }
+  };
+
+  const prepareAntigravityAiExplainJob = (req: AbapAiExplainRequest) => {
+    pruneOldAiJobs();
+    const requestId = `ai_${randomBytes(6).toString('hex')}`;
+    const { user, estimatedPromptTokens } = buildCompactAiExplainPrompts(req);
+    const provider = req.provider?.trim() || 'antigravity';
+    const model = req.model?.trim() || 'background';
+
+    const promptText = [
+      `请直接基于下方压缩后的 ABAP 代码片段与 SAP 字典，立即调用工具 \`sap_lens_submit_ai_explain\` 回填中文业务解读（无需读取工作区其他文件，回填完成后用一句话确认即可）：`,
+      `- requestId: "${requestId}"`,
+      '- purpose: 15-35字说明核心业务作用',
+      '- steps: 最多5条、每条10-25字关键步骤数组',
+      '- notes: 可选对象，模块名或 L行号 -> 12字内简短标注',
+      '- gotcha: 可选，1句关键校验或注意点',
+      '',
+      user,
+    ].join('\n');
+
+    const job: PendingAiExplainJob = {
+      requestId,
+      req,
+      estimatedPromptTokens,
+      startedAt: Date.now(),
+      provider,
+      model,
+    };
+    aiExplainJobs.set(requestId, job);
+    return { requestId, promptText, estimatedPromptTokens, job };
+  };
+
+  const archiveHelperConversationIfPossible = async (conversationId?: string) => {
+    const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+    if (!conversationId || !addr || !csrf) return;
+    try {
+      await fetch(`http://${addr}/product.v1.ConversationService/UpdateConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify({
+          conversationId,
+          annotations: { archived: true },
+        }),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      // ignore non-fatal archive failure
+    }
+  };
+
+  const runViaAntigravityConversationService = async (
+    req: AbapAiExplainRequest,
+  ): Promise<AbapAiExplainResult | null> => {
+    const addr = (process.env.ANTIGRAVITY_LS_ADDRESS || '').trim();
+    const csrf = (process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+    if (!addr || !csrf) return null;
+
+    const { requestId, promptText, job } = prepareAntigravityAiExplainJob(req);
+    const projectId = (process.env.ANTIGRAVITY_PROJECT_ID || '').trim();
+    const createBody: Record<string, unknown> = {
+      title: `SAP Lens AI 解读 · ${req.objectName}${req.targetName && req.targetName !== '__OVERVIEW__' ? ` (${req.targetName})` : ''}`,
+      model: 'flash',
+      tags: ['sap-lens-ai'],
+      prompt: [{ text: promptText }],
+      ...(projectId ? { projectId } : {}),
+    };
+
+    const createRes = await fetch(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrf,
+      },
+      body: JSON.stringify(createBody),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!createRes.ok) {
+      aiExplainJobs.delete(requestId);
+      return null;
+    }
+    const created = (await createRes.json().catch(() => ({}))) as { conversation?: { id?: string } };
+    job.backgroundConvId = created.conversation?.id;
+
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      const cur = aiExplainJobs.get(requestId);
+      if (cur?.result) {
+        void archiveHelperConversationIfPossible(cur.backgroundConvId);
+        return cur.result;
+      }
+      if (cur?.error) {
+        void archiveHelperConversationIfPossible(cur.backgroundConvId);
+        throw new Error(cur.error);
+      }
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    void archiveHelperConversationIfPossible(job.backgroundConvId);
+    throw new Error('Antigravity 后台解读超时（90s），请重试或切换直连模型');
+  };
+
   const enqueueUiCommand = (args: Record<string, unknown>): SapLensUiCommand | null => {
     const rawTab = typeof args.tab === 'string' ? args.tab.trim().toLowerCase() : '';
     const tab = ALLOWED_NAV_TABS.has(rawTab) ? (rawTab as SapLensUiCommand['tab']) : undefined;
@@ -321,6 +457,35 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
             admitRequest: () => undefined,
             mode: 'antigravity',
             warmUpOnMutation: false,
+            listLlmModelsOverride: () =>
+              listStandaloneLlmModels({
+                dataDir: instance.homeDir,
+                includeAntigravity: true,
+              }),
+            runAbapAiExplainOverride: async (explainReq) => {
+              const directCfg = await resolveEffectiveDirectLlmConfig(instance.homeDir);
+              const wantsDirect =
+                Boolean(directCfg) &&
+                Boolean(explainReq.provider) &&
+                explainReq.provider !== 'antigravity';
+
+              if (wantsDirect) {
+                return runDirectOpenAiAbapExplain(instance.homeDir, explainReq);
+              }
+
+              // Try Antigravity ConversationService when running in global full-page view
+              const agyRes = await runViaAntigravityConversationService(explainReq).catch(() => null);
+              if (agyRes) return agyRes;
+
+              // Fallback to configured direct API if present
+              if (directCfg) {
+                return runDirectOpenAiAbapExplain(instance.homeDir, explainReq);
+              }
+
+              throw new Error(
+                '当前位于左侧全屏边栏（无关联对话），请在右侧分屏「+ → SAP Lens」中免配置使用 Antigravity AI 解读，或点击上方「模型设置」配置直连模型 API。',
+              );
+            },
           });
           return instance;
         })
@@ -479,6 +644,75 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
       inputSchema: {
         type: 'object',
         properties: {},
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_submit_ai_explain',
+      description:
+        'Write back a concise Chinese ABAP business explanation to the SAP Lens Logic Canvas UI and cache it locally. Call this immediately when asked to explain an ABAP snippet with a requestId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          requestId: { type: 'string', description: 'Exact requestId provided in the explain prompt' },
+          purpose: { type: 'string', description: '15-35 Chinese characters summarizing the core business purpose' },
+          steps: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Up to 5 concise Chinese bullet points (10-25 chars each)',
+          },
+          notes: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+            description: 'Optional map of unit name or L<line> -> short Chinese annotation (<= 12 chars)',
+          },
+          gotcha: { type: 'string', description: 'Optional single-sentence warning or key validation note' },
+        },
+        required: ['requestId', 'purpose'],
+        additionalProperties: false,
+      },
+      annotations: {
+        readOnlyHint: false,
+        openWorldHint: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['model', 'app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_ai_explain_prepare',
+      description: 'Internal app-only helper that builds a minified ABAP explain prompt and registers a pending requestId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          request: { type: 'object', additionalProperties: true },
+        },
+        required: ['request'],
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ['app'],
+        },
+      },
+    },
+    {
+      name: 'sap_lens_ai_explain_poll',
+      description: 'Internal app-only helper that polls a pending Antigravity AI explain requestId.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          requestId: { type: 'string' },
+          backgroundConvId: { type: 'string' },
+        },
+        required: ['requestId'],
         additionalProperties: false,
       },
       _meta: {
@@ -704,6 +938,138 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
             result: {
               content: [{ type: 'text', text: 'ok' }],
               structuredContent: { entries, latestCmdSeq: uiCmdSeq },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_ai_explain_prepare') {
+          const reqObj =
+            args.request && typeof args.request === 'object' && !Array.isArray(args.request)
+              ? (args.request as unknown as AbapAiExplainRequest)
+              : null;
+          if (!reqObj || !reqObj.objectName || !reqObj.codeSlice) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                isError: true,
+                content: [{ type: 'text', text: 'Missing request.objectName or request.codeSlice' }],
+              },
+            };
+          }
+          const prepared = prepareAntigravityAiExplainJob(reqObj);
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: 'ok' }],
+              structuredContent: {
+                requestId: prepared.requestId,
+                promptText: prepared.promptText,
+                estimatedPromptTokens: prepared.estimatedPromptTokens,
+              },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_ai_explain_poll') {
+          const requestId = typeof args.requestId === 'string' ? args.requestId.trim() : '';
+          const bgConvId = typeof args.backgroundConvId === 'string' ? args.backgroundConvId.trim() : '';
+          const job = aiExplainJobs.get(requestId);
+          if (!job) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: 'not_found' }],
+                structuredContent: { status: 'error', error: '解读任务已过期，请重新点击解读' },
+              },
+            };
+          }
+          if (bgConvId && !job.backgroundConvId) {
+            job.backgroundConvId = bgConvId;
+          }
+          if (job.result) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: 'done' }],
+                structuredContent: { status: 'done', result: job.result },
+              },
+            };
+          }
+          if (job.error) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: 'error' }],
+                structuredContent: { status: 'error', error: job.error },
+              },
+            };
+          }
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: 'pending' }],
+              structuredContent: { status: 'pending' },
+            },
+          };
+        }
+
+        if (toolName === 'sap_lens_submit_ai_explain') {
+          const requestId = typeof args.requestId === 'string' ? args.requestId.trim() : '';
+          const purpose = typeof args.purpose === 'string' ? args.purpose.trim() : '';
+          const steps = Array.isArray(args.steps)
+            ? args.steps.map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 6)
+            : [];
+          const notes: Record<string, string> = {};
+          if (args.notes && typeof args.notes === 'object' && !Array.isArray(args.notes)) {
+            for (const [k, v] of Object.entries(args.notes as Record<string, unknown>)) {
+              const kk = k.trim().toUpperCase();
+              const vv = String(v ?? '').trim();
+              if (kk && vv) notes[kk] = vv.slice(0, 36);
+            }
+          }
+          const gotcha = typeof args.gotcha === 'string' && args.gotcha.trim() ? args.gotcha.trim() : undefined;
+
+          const job = aiExplainJobs.get(requestId);
+          if (!job) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: [{ type: 'text', text: `未找到对应的解读请求 ${requestId}（可能已超时），已忽略。` }],
+              },
+            };
+          }
+
+          job.result = {
+            scope: job.req.scope,
+            ...(job.req.targetId ? { targetId: job.req.targetId } : {}),
+            ...(job.req.targetName ? { targetName: job.req.targetName } : {}),
+            purpose: purpose || '已完成业务语义解读',
+            steps,
+            ...(Object.keys(notes).length > 0 ? { notes } : {}),
+            ...(gotcha ? { gotcha } : {}),
+            provider: job.provider,
+            model: job.model === 'current' ? 'Antigravity 当前对话' : 'Antigravity AI',
+            usage: {
+              estimatedPromptTokens: job.estimatedPromptTokens,
+            },
+            durationMs: Date.now() - job.startedAt,
+            generatedAt: new Date().toISOString(),
+          };
+          void archiveHelperConversationIfPossible(job.backgroundConvId);
+
+          return {
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: `已将 ${job.req.objectName} 的 AI 解读结果回填至 SAP Lens 面板并写入缓存。` }],
+              structuredContent: { ok: true, requestId },
             },
           };
         }

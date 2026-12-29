@@ -169,6 +169,14 @@ When the user asks a quick factual question in chat:
 - \`sap_lens_analyze_logic\`: extract ABAP module flow, table reads/writes, BAPI calls, and risks
 - \`sap_lens_inspect_bapi\`: inspect BAPI/RFC signature, DDIC structures, \`*X\` flag pairs, and silent-failure checks
 - \`sap_lens_error_detective\`: 4-track SAP error message root-cause investigation
+
+## Handling SAP Lens AI Explain Requests (\`sap_lens_submit_ai_explain\`)
+
+When a prompt asks you to explain an ABAP code snippet or skeleton for SAP Lens and includes a \`requestId\`:
+
+1. Do **NOT** read workspace files, run shell commands, or call other SAP tools — analyze ONLY the provided compressed code and SAP dictionary facts.
+2. Immediately call \`sap_lens_submit_ai_explain\` with the exact \`requestId\`, concise Chinese \`purpose\` (15-35 chars), \`steps\` (max 5 items), optional \`notes\` (\`unitName\` or \`L<line>\` -> short Chinese label), and optional \`gotcha\`.
+3. Reply in one short sentence confirming the explanation was written back to SAP Lens.
 `;
 await fs.writeFile(path.join(skillsDir, 'SKILL.md'), skillMd, 'utf8');
 

@@ -38,6 +38,8 @@ import type {
   SapInterfaceXrayResult,
   SapJobItem,
   SapJoinClauseInput,
+  SapLensLlmConfigInput,
+  SapLensLlmConfigStatus,
   SapLensPlatformInfo,
   SapPackageInventory,
   SapProgramTextPool,
@@ -190,6 +192,8 @@ export interface AbapDiffHttpHandlerOptions {
   }) => Promise<SapFlowEnrichResult>;
   listDshLlmModels?: () => Promise<DshLlmModelsResponse>;
   runDshAbapAiExplain?: (req: AbapAiExplainRequest) => Promise<AbapAiExplainResult>;
+  getLlmConfig?: () => Promise<SapLensLlmConfigStatus>;
+  saveLlmConfig?: (input: SapLensLlmConfigInput) => Promise<SapLensLlmConfigStatus>;
   runSapInterfaceXray?: (input: {
     serverName: string;
     functionName: string;
@@ -1521,6 +1525,41 @@ export function createAbapDiffHttpHandler(
           textSymbols: Array.isArray(body.textSymbols) ? body.textSymbols.map(String) : [],
         });
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathPart === 'sap/biz/llm-config') {
+        if (typeof options.getLlmConfig !== 'function') {
+          sendJson(res, 200, {
+            configured: false,
+            source: 'none',
+            provider: 'deepseek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            model: 'deepseek-chat',
+            hasApiKey: false,
+          });
+          return;
+        }
+        const status = await options.getLlmConfig();
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'POST' && pathPart === 'sap/biz/llm-config') {
+        if (typeof options.saveLlmConfig !== 'function') {
+          sendJson(res, 501, { error: '当前运行环境不支持自定义直连模型配置' });
+          return;
+        }
+        const raw = await readBody(req);
+        let body: SapLensLlmConfigInput = {};
+        try {
+          body = raw.trim() ? (JSON.parse(raw) as SapLensLlmConfigInput) : {};
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const status = await options.saveLlmConfig(body);
+        sendJson(res, 200, status);
         return;
       }
 

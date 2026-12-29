@@ -38,6 +38,8 @@ import type {
   SapInterfaceXrayResult,
   SapJobItem,
   SapJoinClauseInput,
+  SapLensLlmConfigInput,
+  SapLensLlmConfigStatus,
   SapLensPlatformInfo,
   SapObjectRef,
   SapPackageInventory,
@@ -413,11 +415,29 @@ export const abapDiffApi = {
     }),
   listDshLlmModels: () =>
     fetchJson<DshLlmModelsResponse>(`${API_BASE}/sap/biz/llm-models`),
-  explainAbapWithAi: (payload: AbapAiExplainRequest) =>
-    fetchJson<AbapAiExplainResult>(`${API_BASE}/sap/biz/ai-explain`, {
+  getLlmConfig: () =>
+    fetchJson<SapLensLlmConfigStatus>(`${API_BASE}/sap/biz/llm-config`),
+  saveLlmConfig: (payload: SapLensLlmConfigInput) =>
+    fetchJson<SapLensLlmConfigStatus>(`${API_BASE}/sap/biz/llm-config`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  explainAbapWithAi: async (payload: AbapAiExplainRequest) => {
+    if (typeof window !== 'undefined') {
+      const agyExplain = (
+        window as unknown as {
+          __SAP_LENS_ANTIGRAVITY_EXPLAIN__?: (req: AbapAiExplainRequest) => Promise<AbapAiExplainResult>;
+        }
+      ).__SAP_LENS_ANTIGRAVITY_EXPLAIN__;
+      if (typeof agyExplain === 'function') {
+        return agyExplain(payload);
+      }
+    }
+    return fetchJson<AbapAiExplainResult>(`${API_BASE}/sap/biz/ai-explain`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   getSapDocumentPanorama: (
     serverName: string,
     opts: { docType: SapDocPanoramaType; docNumber: string; companyCode?: string; fiscalYear?: string },

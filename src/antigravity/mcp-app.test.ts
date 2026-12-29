@@ -148,6 +148,94 @@ test('Antigravity MCP App: initialize, resources, entrypoints, KV, reverse-contr
       params: { name: 'sap_lens_rpc', arguments: { method: 'GET', path: '/dsh-abap-diff/state', afterSeq: 1 } },
     })) as { result: { structuredContent: { status: number; data: { version: number } } } };
     assert.equal(stateRes.result.structuredContent.status, 200);
+
+    // 6. Antigravity AI Explain models + prepare/submit/poll roundtrip + llm-config persistence
+    const modelsRes = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'sap_lens_rpc', arguments: { method: 'GET', path: '/dsh-abap-diff/sap/biz/llm-models' } },
+    })) as { result: { structuredContent: { status: number; data: { available: boolean; models: Array<{ provider: string; model: string }> } } } };
+    assert.equal(modelsRes.result.structuredContent.status, 200);
+    assert.equal(modelsRes.result.structuredContent.data.available, true);
+    assert.ok(modelsRes.result.structuredContent.data.models.some((m) => m.provider === 'antigravity' && m.model === 'background'));
+
+    const prepRes = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: {
+        name: 'sap_lens_ai_explain_prepare',
+        arguments: {
+          request: {
+            scope: 'unit',
+            objectName: 'ZMMC0019',
+            objectType: 'PROG',
+            targetName: 'FRM_CHECK_AND_RELEASE',
+            codeSlice: 'FORM frm_check_and_release.\n  SELECT SINGLE * FROM zmm_verify_rule INTO @ls_rule.\nENDFORM.',
+          },
+        },
+      },
+    })) as { result: { structuredContent: { requestId: string; promptText: string; estimatedPromptTokens: number } } };
+    assert.ok(prepRes.result.structuredContent.requestId.startsWith('ai_'));
+    assert.ok(prepRes.result.structuredContent.promptText.includes('sap_lens_submit_ai_explain'));
+
+    const pollPending = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'sap_lens_ai_explain_poll', arguments: { requestId: prepRes.result.structuredContent.requestId } },
+    })) as { result: { structuredContent: { status: string } } };
+    assert.equal(pollPending.result.structuredContent.status, 'pending');
+
+    await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 14,
+      method: 'tools/call',
+      params: {
+        name: 'sap_lens_submit_ai_explain',
+        arguments: {
+          requestId: prepRes.result.structuredContent.requestId,
+          purpose: '校验工厂与物料组核销规则并自动审批采购订单',
+          steps: ['查询核销规则表 ZMM_VERIFY_RULE', '未命中则报错拦截'],
+          notes: { L2: '查询核销规则' },
+          gotcha: '规则表缺失将直接阻断审批',
+        },
+      },
+    });
+
+    const pollDone = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 15,
+      method: 'tools/call',
+      params: { name: 'sap_lens_ai_explain_poll', arguments: { requestId: prepRes.result.structuredContent.requestId } },
+    })) as { result: { structuredContent: { status: string; result: { purpose: string; steps: string[] } } } };
+    assert.equal(pollDone.result.structuredContent.status, 'done');
+    assert.ok(pollDone.result.structuredContent.result.purpose.includes('核销规则'));
+    assert.equal(pollDone.result.structuredContent.result.steps.length, 2);
+
+    const saveCfgRes = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 16,
+      method: 'tools/call',
+      params: {
+        name: 'sap_lens_rpc',
+        arguments: {
+          method: 'POST',
+          path: '/dsh-abap-diff/sap/biz/llm-config',
+          body: JSON.stringify({
+            provider: 'deepseek',
+            baseUrl: 'https://api.deepseek.com/v1',
+            model: 'deepseek-chat',
+            apiKey: 'sk-test-1234',
+          }),
+        },
+      },
+    })) as { result: { structuredContent: { status: number; data: { configured: boolean; hasApiKey: boolean; apiKey?: string } } } };
+    assert.equal(saveCfgRes.result.structuredContent.status, 200);
+    assert.equal(saveCfgRes.result.structuredContent.data.configured, true);
+    assert.equal(saveCfgRes.result.structuredContent.data.hasApiKey, true);
+    assert.equal(saveCfgRes.result.structuredContent.data.apiKey, undefined);
   } finally {
     await app.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });

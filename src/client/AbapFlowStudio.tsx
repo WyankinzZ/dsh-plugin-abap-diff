@@ -5,6 +5,7 @@ import {
   applyProgramTextPoolToSelectionScreen,
 } from '../shared/abap-declarative-analyzer.ts';
 import {
+  buildCompactAiExplainPrompts,
   buildCompactProgramSkeleton,
   synthesizeUnitBehaviorSummary,
 } from '../shared/abap-flow-ai-prompt.ts';
@@ -36,6 +37,7 @@ import type {
   AbapFlowTraceResult,
   DshLlmModelsResponse,
   SapFlowEnrichResult,
+  SapLensLlmConfigStatus,
   SapProgramTextPool,
   SapSearchHit,
   SapSystemInfoSnapshot,
@@ -470,8 +472,26 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   );
   const [aiExplainRunningKey, setAiExplainRunningKey] = useState<string | null>(null);
   const [aiExplainError, setAiExplainError] = useState<string | null>(null);
+  const [lastAiExplainReq, setLastAiExplainReq] = useState<{
+    scope: AbapAiExplainScope;
+    targetName: string;
+    codeSlice: string;
+    tables?: string[];
+    functions?: string[];
+  } | null>(null);
   const [aiHitCacheKey, setAiHitCacheKey] = useState<string | null>(null);
   const [aiCacheModalOpen, setAiCacheModalOpen] = useState(false);
+  const isNonDshRuntime =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __SAP_LENS_MODE__?: string }).__SAP_LENS_MODE__);
+  const [llmConfigModalOpen, setLlmConfigModalOpen] = useState(false);
+  const [llmConfigStatus, setLlmConfigStatus] = useState<SapLensLlmConfigStatus | null>(null);
+  const [llmCfgProvider, setLlmCfgProvider] = useState('deepseek');
+  const [llmCfgBaseUrl, setLlmCfgBaseUrl] = useState('https://api.deepseek.com/v1');
+  const [llmCfgModel, setLlmCfgModel] = useState('deepseek-chat');
+  const [llmCfgApiKey, setLlmCfgApiKey] = useState('');
+  const [llmCfgSaving, setLlmCfgSaving] = useState(false);
+  const [llmCfgError, setLlmCfgError] = useState<string | null>(null);
   const [drillHistory, setDrillHistory] = useState<
     Array<{
       objectName: string;
@@ -543,27 +563,70 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
     [sourceMeta, sourceText],
   );
 
-  // Discover user's configured DSH LLM models once on mount (recommends fastest / most token-efficient model)
-  useEffect(() => {
-    let cancelled = false;
-    void abapDiffApi
-      .listDshLlmModels()
-      .then((res) => {
-        if (cancelled) return;
-        setLlmCatalog(res);
-        if (res.recommended) {
-          setSelectedLlmKey(`${res.recommended.provider}::${res.recommended.model}`);
-        } else if (res.models[0]) {
-          setSelectedLlmKey(`${res.models[0].provider}::${res.models[0].model}`);
-        }
-      })
-      .catch(() => {
-        // Non-fatal: Layer 1 & Layer 2 work with zero LLM dependency
-      });
-    return () => {
-      cancelled = true;
-    };
+  const reloadLlmCatalog = useCallback(async () => {
+    try {
+      const res = await abapDiffApi.listDshLlmModels();
+      setLlmCatalog(res);
+      if (res.recommended) {
+        setSelectedLlmKey(`${res.recommended.provider}::${res.recommended.model}`);
+      } else if (res.models[0]) {
+        setSelectedLlmKey(`${res.models[0].provider}::${res.models[0].model}`);
+      }
+    } catch {
+      // Non-fatal: Layer 1 & Layer 2 work with zero LLM dependency
+    }
   }, []);
+
+  // Discover available AI models once on mount (DSH ctx.llm / Antigravity / Direct API)
+  useEffect(() => {
+    void reloadLlmCatalog();
+  }, [reloadLlmCatalog]);
+
+  const openLlmConfigModal = useCallback(async () => {
+    setLlmCfgError(null);
+    setLlmCfgApiKey('');
+    setLlmConfigModalOpen(true);
+    try {
+      const st = await abapDiffApi.getLlmConfig();
+      setLlmConfigStatus(st);
+      setLlmCfgProvider(st.provider || 'deepseek');
+      setLlmCfgBaseUrl(st.baseUrl || 'https://api.deepseek.com/v1');
+      setLlmCfgModel(st.model || 'deepseek-chat');
+    } catch {
+      // keep defaults
+    }
+  }, []);
+
+  const handleSaveLlmConfig = useCallback(async (clear = false) => {
+    setLlmCfgSaving(true);
+    setLlmCfgError(null);
+    try {
+      const st = await abapDiffApi.saveLlmConfig(
+        clear
+          ? { clear: true }
+          : {
+              provider: llmCfgProvider,
+              label: `${llmCfgModel} (直连 API)`,
+              baseUrl: llmCfgBaseUrl,
+              model: llmCfgModel,
+              ...(llmCfgApiKey.trim() ? { apiKey: llmCfgApiKey.trim() } : {}),
+            },
+      );
+      setLlmConfigStatus(st);
+      setLlmCfgApiKey('');
+      await reloadLlmCatalog();
+      setAiExplainError(null);
+      if (!clear) {
+        setSelectedLlmKey(`${st.provider}::${st.model}`);
+      }
+      setLlmConfigModalOpen(false);
+      flashToast(clear ? '已清除直连模型配置' : `已保存直连模型 ${st.model}`);
+    } catch (err) {
+      setLlmCfgError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLlmCfgSaving(false);
+    }
+  }, [flashToast, llmCfgApiKey, llmCfgBaseUrl, llmCfgModel, llmCfgProvider, reloadLlmCatalog]);
 
   // Silent background SAP live metadata enrichment (Layer 1: DD02T + TRDIRT + TSTC + TFTIT + T100 + TEXT-*)
   const enrichServer = sourceMeta.serverName || selectedServer;
@@ -827,6 +890,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
         return;
       }
       setAiHitCacheKey(null);
+      setLastAiExplainReq(params);
       setAiExplainRunningKey(cacheKey);
       if (!showSourceDrawer) setShowSourceDrawer(true);
       try {
@@ -2598,20 +2662,20 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           {toastMsg && <span className="abap-flow-toast">{toastMsg}</span>}
           {llmModelOptions.length > 1 && (
             <CustomSelect
-              minTriggerWidth={108}
-              maxTriggerWidth={175}
-              menuMinWidth={220}
+              minTriggerWidth={118}
+              maxTriggerWidth={195}
+              menuMinWidth={230}
               options={llmModelOptions}
               value={selectedLlmKey}
               onChange={setSelectedLlmKey}
-              title="选择用于按需解读的 DSH 模型（默认优先省 Token 模型）"
+              title="选择用于按需解读的 AI 模型"
             />
           )}
           <button
             type="button"
             className={`abap-diff-btn sm ${overviewAi ? 'active' : 'primary'}`}
             disabled={aiExplainRunningKey === overviewAiKey}
-            title="直接调用 DSH 模型，仅发送精简骨架（约 400 Token）生成程序总览与各模块标注"
+            title="发送精简程序骨架（约 400 Token）生成程序总览与各模块标注"
             onClick={() =>
               void runAiExplain(
                 {
@@ -2629,6 +2693,16 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                 ? '刷新 AI 概览'
                 : 'AI 概览'}
           </button>
+          {isNonDshRuntime && (
+            <button
+              type="button"
+              className="abap-diff-btn sm ghost"
+              title="配置直连模型 API（全屏边栏与独立模式均可秒级解读）"
+              onClick={() => void openLlmConfigModal()}
+            >
+              模型设置
+            </button>
+          )}
           {aiCacheList.length > 0 && (
             <button
               type="button"
@@ -3592,7 +3666,40 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                         </div>
                       </div>
                       {aiExplainError && (
-                        <div className="abap-flow-ai-err">{aiExplainError}</div>
+                        <div className="abap-flow-ai-err" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <span>{aiExplainError}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            {isNonDshRuntime && (
+                              <button
+                                type="button"
+                                className="abap-diff-btn sm"
+                                onClick={() => void openLlmConfigModal()}
+                              >
+                                模型设置
+                              </button>
+                            )}
+                            {lastAiExplainReq && (
+                              <button
+                                type="button"
+                                className="abap-diff-btn sm ghost"
+                                onClick={() => {
+                                  const p = buildCompactAiExplainPrompts({
+                                    scope: lastAiExplainReq.scope,
+                                    objectName: graph.objectName,
+                                    objectType: graph.objectType,
+                                    targetName: lastAiExplainReq.targetName,
+                                    codeSlice: lastAiExplainReq.codeSlice,
+                                    glossary: buildAiGlossary(lastAiExplainReq.tables, lastAiExplainReq.functions),
+                                  });
+                                  void navigator.clipboard?.writeText(p.user);
+                                  flashToast(`已复制精简片段 (~${p.estimatedPromptTokens} tok)`);
+                                }}
+                              >
+                                复制精简片段
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       )}
                       {nodeAi && (
                         <div className="abap-flow-ai-card">
@@ -4139,7 +4246,42 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
               </div>
             ) : (overviewAi || aiExplainError || graph.queries.length > 0 || graph.calls.length > 0 || graph.errors.length > 0 || graph.hardcodes.length > 0 || graph.risks.length > 0) ? (
               <div className="abap-flow-inspector" style={{ maxHeight: inspectorHeight }}>
-                {aiExplainError && <div className="abap-flow-ai-err">{aiExplainError}</div>}
+                {aiExplainError && (
+                  <div className="abap-flow-ai-err" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <span>{aiExplainError}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      {isNonDshRuntime && (
+                        <button
+                          type="button"
+                          className="abap-diff-btn sm"
+                          onClick={() => void openLlmConfigModal()}
+                        >
+                          模型设置
+                        </button>
+                      )}
+                      {lastAiExplainReq && (
+                        <button
+                          type="button"
+                          className="abap-diff-btn sm ghost"
+                          onClick={() => {
+                            const p = buildCompactAiExplainPrompts({
+                              scope: lastAiExplainReq.scope,
+                              objectName: graph.objectName,
+                              objectType: graph.objectType,
+                              targetName: lastAiExplainReq.targetName,
+                              codeSlice: lastAiExplainReq.codeSlice,
+                              glossary: buildAiGlossary(lastAiExplainReq.tables, lastAiExplainReq.functions),
+                            });
+                            void navigator.clipboard?.writeText(p.user);
+                            flashToast(`已复制精简片段 (~${p.estimatedPromptTokens} tok)`);
+                          }}
+                        >
+                          复制精简片段
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 {overviewAi && (
                   <div className="abap-flow-ai-card" style={{ marginBottom: 6 }}>
                     <div className="abap-flow-ai-head">
@@ -4512,6 +4654,141 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                     </div>
                   ))
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Direct LLM Config Modal (for Antigravity global view & standalone) */}
+      {llmConfigModalOpen && (
+        <div className="abap-flow-modal-backdrop" onClick={() => setLlmConfigModalOpen(false)}>
+          <div className="abap-flow-modal" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div className="abap-flow-drawer-head">
+              <strong style={{ fontSize: 13 }}>直连 AI 模型设置</strong>
+              <button
+                type="button"
+                className="abap-diff-btn sm ghost"
+                onClick={() => setLlmConfigModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`abap-biz-preset-chip ${llmCfgProvider === 'deepseek' ? 'active' : ''}`}
+                  onClick={() => {
+                    setLlmCfgProvider('deepseek');
+                    setLlmCfgBaseUrl('https://api.deepseek.com/v1');
+                    setLlmCfgModel('deepseek-chat');
+                  }}
+                >
+                  DeepSeek
+                </button>
+                <button
+                  type="button"
+                  className={`abap-biz-preset-chip ${llmCfgProvider === 'openai' ? 'active' : ''}`}
+                  onClick={() => {
+                    setLlmCfgProvider('openai');
+                    setLlmCfgBaseUrl('https://api.openai.com/v1');
+                    setLlmCfgModel('gpt-4o-mini');
+                  }}
+                >
+                  OpenAI
+                </button>
+                <button
+                  type="button"
+                  className={`abap-biz-preset-chip ${llmCfgProvider === 'qwen' ? 'active' : ''}`}
+                  onClick={() => {
+                    setLlmCfgProvider('qwen');
+                    setLlmCfgBaseUrl('https://dashscope.aliyuncs.com/compatible-mode/v1');
+                    setLlmCfgModel('qwen-turbo');
+                  }}
+                >
+                  通义千问
+                </button>
+                <button
+                  type="button"
+                  className={`abap-biz-preset-chip ${llmCfgProvider === 'custom' ? 'active' : ''}`}
+                  onClick={() => setLlmCfgProvider('custom')}
+                >
+                  自定义兼容接口
+                </button>
+              </div>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
+                <span>接口地址 (Base URL)</span>
+                <input
+                  type="text"
+                  className="abap-diff-search"
+                  style={{ paddingLeft: 10, fontFamily: 'var(--abap-mono)' }}
+                  placeholder="https://api.deepseek.com/v1"
+                  value={llmCfgBaseUrl}
+                  onChange={(e) => setLlmCfgBaseUrl(e.target.value)}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
+                <span>模型名称</span>
+                <input
+                  type="text"
+                  className="abap-diff-search"
+                  style={{ paddingLeft: 10, fontFamily: 'var(--abap-mono)' }}
+                  placeholder="deepseek-chat"
+                  value={llmCfgModel}
+                  onChange={(e) => setLlmCfgModel(e.target.value)}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
+                <span>
+                  API Key
+                  {llmConfigStatus?.hasApiKey ? '（已保存，留空则沿用原密钥）' : ''}
+                </span>
+                <input
+                  type="password"
+                  className="abap-diff-search"
+                  style={{ paddingLeft: 10, fontFamily: 'var(--abap-mono)' }}
+                  placeholder={llmConfigStatus?.hasApiKey ? '已保存（留空保持不变）' : 'sk-...'}
+                  value={llmCfgApiKey}
+                  onChange={(e) => setLlmCfgApiKey(e.target.value)}
+                />
+              </label>
+
+              {llmCfgError && <div className="abap-flow-ai-err">{llmCfgError}</div>}
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
+                {llmConfigStatus?.source === 'file' ? (
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm ghost"
+                    disabled={llmCfgSaving}
+                    onClick={() => void handleSaveLlmConfig(true)}
+                  >
+                    清除配置
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm ghost"
+                    onClick={() => setLlmConfigModalOpen(false)}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="abap-diff-btn sm primary"
+                    disabled={llmCfgSaving}
+                    onClick={() => void handleSaveLlmConfig(false)}
+                  >
+                    {llmCfgSaving ? '保存中...' : '保存'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>

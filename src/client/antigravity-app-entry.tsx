@@ -7,7 +7,11 @@ import {
 } from '@modelcontextprotocol/ext-apps/app-with-deps';
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import type { SapLensUiCommand } from '../shared/types.ts';
+import type {
+  AbapAiExplainRequest,
+  AbapAiExplainResult,
+  SapLensUiCommand,
+} from '../shared/types.ts';
 import { AbapDiffWorkbench } from './AbapDiffWorkbench.tsx';
 import type { SapLensRpcRequest, SapLensRpcResponse } from './api.ts';
 
@@ -19,6 +23,8 @@ const win = window as unknown as {
   __SAP_LENS_INITIAL_NAV__?: SapLensNavPayload | null;
   __SAP_LENS_SEND_CHAT__?: (text: string) => Promise<boolean>;
   __SAP_LENS_UPDATE_CONTEXT__?: (markdown: string) => Promise<void>;
+  __SAP_LENS_ANTIGRAVITY_HAS_MESSAGE__?: boolean;
+  __SAP_LENS_ANTIGRAVITY_EXPLAIN__?: (req: AbapAiExplainRequest) => Promise<AbapAiExplainResult>;
 };
 
 win.__SAP_LENS_MODE__ = 'antigravity';
@@ -171,7 +177,7 @@ async function bootstrapAntigravityApp(): Promise<void> {
   if (!mountEl) return;
 
   const app = new App(
-    { name: 'SAP Lens', version: '0.4.6' },
+    { name: 'SAP Lens', version: '0.4.7' },
     {},
     { autoResize: false },
   );
@@ -251,6 +257,97 @@ async function bootstrapAntigravityApp(): Promise<void> {
     });
     await connectPromise;
     applyHostContext(app.getHostContext());
+
+    const hostCaps = app.getHostCapabilities() as Record<string, unknown> | undefined;
+    const hasMessageCap = Boolean(hostCaps?.message);
+    win.__SAP_LENS_ANTIGRAVITY_HAS_MESSAGE__ = hasMessageCap;
+
+    // Native Antigravity AI Explain hook:
+    // - Direct API providers (deepseek / openai / custom) route straight to server HTTP LLM bridge
+    // - Antigravity provider in aux_pane uses official app.sendMessage (background target:"new" or current chat)
+    //   and waits for the agent to call `sap_lens_submit_ai_explain`, writing directly back into the UI card & cache!
+    // - Global full-page view routes to server (ConversationService or configured direct API)
+    win.__SAP_LENS_ANTIGRAVITY_EXPLAIN__ = async (
+      req: AbapAiExplainRequest,
+    ): Promise<AbapAiExplainResult> => {
+      const wantsDirectApi = Boolean(req.provider) && req.provider !== 'antigravity';
+      if (wantsDirectApi || !hasMessageCap) {
+        const rpc = win.__SAP_LENS_RPC__;
+        if (!rpc) throw new Error('SAP Lens RPC 未就绪');
+        const rpcRes = await rpc({
+          method: 'POST',
+          path: '/dsh-abap-diff/sap/biz/ai-explain',
+          body: JSON.stringify(req),
+        });
+        if (rpcRes.status < 200 || rpcRes.status >= 300) {
+          throw new Error((rpcRes.data as { error?: string })?.error || `HTTP ${rpcRes.status}`);
+        }
+        return rpcRes.data as AbapAiExplainResult;
+      }
+
+      const prepRes = await app.callServerTool({
+        name: 'sap_lens_ai_explain_prepare',
+        arguments: { request: req },
+      });
+      const prepSc = (prepRes as {
+        structuredContent?: { requestId?: string; promptText?: string };
+      }).structuredContent;
+      if (!prepSc?.requestId || !prepSc?.promptText) {
+        throw new Error('初始化 Antigravity 解读任务失败');
+      }
+
+      const useBackground = req.model !== 'current';
+      let sendResult: Record<string, unknown> | undefined;
+      if (useBackground) {
+        sendResult = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: prepSc.promptText }],
+          _meta: { 'com.google.antigravity/message': { target: 'new' } },
+        } as Parameters<App['sendMessage']>[0]);
+        // Fallback to current conversation if background target is rejected by host policy
+        if (sendResult?.isError) {
+          sendResult = await app.sendMessage({
+            role: 'user',
+            content: [{ type: 'text', text: prepSc.promptText }],
+          });
+        }
+      } else {
+        sendResult = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: prepSc.promptText }],
+        });
+      }
+
+      if (sendResult?.isError) {
+        throw new Error('Antigravity 未接受该解读消息，请在右侧分屏重试或配置直连模型 API');
+      }
+
+      const metaRec = sendResult?._meta as Record<string, unknown> | undefined;
+      const agyMeta = metaRec?.['com.google.antigravity/message'] as { conversationId?: string } | undefined;
+      const backgroundConvId = typeof agyMeta?.conversationId === 'string' ? agyMeta.conversationId : undefined;
+
+      const deadline = Date.now() + 90_000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 650));
+        const pollRes = await app.callServerTool({
+          name: 'sap_lens_ai_explain_poll',
+          arguments: {
+            requestId: prepSc.requestId,
+            ...(backgroundConvId ? { backgroundConvId } : {}),
+          },
+        });
+        const pollSc = (pollRes as {
+          structuredContent?: { status?: string; result?: AbapAiExplainResult; error?: string };
+        }).structuredContent;
+        if (pollSc?.status === 'done' && pollSc.result) {
+          return pollSc.result;
+        }
+        if (pollSc?.status === 'error') {
+          throw new Error(pollSc.error || 'Antigravity AI 解读失败');
+        }
+      }
+      throw new Error('等待 Antigravity 解读回写超时（90s），可查看后台对话或重试');
+    };
 
     // Hydrate server-persisted UI preferences
     let initialKv: Record<string, string> = {};
