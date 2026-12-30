@@ -62,6 +62,7 @@ import {
 } from './AbapDeclarativeViews.tsx';
 import { AbapFieldValueTraceView } from './AbapFieldValueTraceView.tsx';
 import { AbapMissingDocFunnelView } from './AbapMissingDocFunnelView.tsx';
+import { AbapUpgradeAuditView } from './AbapUpgradeAuditView.tsx';
 import {
   ABAP_FLOW_DEMO_SAMPLES,
   ABAP_FLOW_TRACE_DEMO_SCENARIOS,
@@ -80,7 +81,7 @@ export interface AbapFlowExternalTarget {
   objectName: string;
   sourceText?: string;
   highlightLine?: number;
-  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace';
+  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace' | 'upgrade';
 }
 
 interface AbapFlowStudioProps {
@@ -449,8 +450,8 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
   const [pasteName, setPasteName] = useState('ZCUSTOM_PROGRAM');
   const [pasteCode, setPasteCode] = useState('');
 
-  // Multi-view navigation: macro | detail | funnel | value_trace | screen (*_SEL) | datamodel (*_TOP)
-  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'funnel' | 'value_trace' | 'screen' | 'datamodel'>('macro');
+  // Multi-view navigation: macro | detail | funnel | value_trace | upgrade | screen (*_SEL) | datamodel (*_TOP)
+  const [viewMode, setViewMode] = useState<'macro' | 'detail' | 'funnel' | 'value_trace' | 'upgrade' | 'screen' | 'datamodel'>('macro');
   const [valueTraceInitialField, setValueTraceInitialField] = useState<string>('');
   const [coreOnly, setCoreOnly] = useState(true);
   const [activeUnitId, setActiveUnitId] = useState<string>('ALL');
@@ -1674,6 +1675,7 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
           micro: 'detail',
           missing: 'funnel',
           field_trace: 'value_trace',
+          upgrade: 'upgrade',
         } as const;
         setViewMode(modeMap[externalTarget.flowMode]);
       }
@@ -2904,6 +2906,18 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
                 </button>
               </>
             )}
+            <button
+              type="button"
+              className={`abap-diff-seg-btn ${viewMode === 'upgrade' ? 'active' : ''}`}
+              onClick={() => {
+                setViewMode('upgrade');
+                setSelectedNodeId(null);
+                setDeclSelection(null);
+              }}
+              title="通用字段赋值拆解、自定义映射规则自动标黄与 Excel 导出"
+            >
+              改造评估
+            </button>
             {selModel.totalControls > 0 && (
               <button
                 type="button"
@@ -3350,6 +3364,24 @@ export const AbapFlowStudio: React.FC<AbapFlowStudioProps> = ({
             onOpenTable={onOpenTableInBusiness}
             textPool={activeTextPool}
             tableLabels={liveEnrich?.tableLabels}
+          />
+        ) : viewMode === 'upgrade' ? (
+          <AbapUpgradeAuditView
+            serverName={sourceMeta.serverName || selectedServer}
+            objectName={graph.objectName}
+            sourceText={sourceText}
+            isDemo={sourceMeta.isDemo}
+            lineOrigins={lineOrigins}
+            selectedLine={declSelection?.startLine ?? null}
+            onSelectRange={(startLine, endLine, title, detail) => {
+              setDeclSelection({ startLine, endLine, title, detail });
+              if (!showSourceDrawer) setShowSourceDrawer(true);
+            }}
+            textPool={activeTextPool}
+            tableLabels={liveEnrich?.tableLabels}
+            aiProvider={activeLlmSelection?.provider}
+            aiModel={activeLlmSelection?.model}
+            onCopyPrompt={onCopyPrompt}
           />
         ) : viewMode === 'screen' ? (
           <AbapSelectionScreenPreview

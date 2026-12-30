@@ -608,6 +608,121 @@ FORM frm_display_result.
 ENDFORM.
 `,
   },
+  {
+    id: 'zfi-rinv-upgrade',
+    label: 'ZFIC_RINV_POST 凭证过账(改造评估)',
+    objectType: 'PROG',
+    objectName: 'ZFIC_RINV_POST',
+    description: 'BAPI_ACC_DOCUMENT_POST 凭证过账示例，展示硬编码常量、表来源、弹窗输入与多分支科目拼接的改造标黄',
+    sourceText: `*&---------------------------------------------------------------------*
+*& Report ZFIC_RINV_POST
+*& 红字发票进项税转出凭证自动过账（改造评估演示）
+*&---------------------------------------------------------------------*
+REPORT zfic_rinv_post.
+
+TABLES: /bmw/cn_rinv_hdr, /bmw/cn_rinv_itm, bkpf.
+
+CONSTANTS: lc_kr        TYPE bkpf-blart VALUE 'KR',          " 红通凭证类型
+           lc_hkont_99  TYPE hkont      VALUE '0021210099',  " 进项税转出固定科目
+           lc_hkont     TYPE hkont      VALUE '0021210010',  " 默认税科目
+           lc_hkont_07  TYPE hkont      VALUE '0021210007',  " J类税码专用科目
+           lc_btype_04  TYPE char2      VALUE '04'.          " 特殊业务类型
+
+DATA: ct_header_alv TYPE STANDARD TABLE OF /bmw/cn_rinv_hdr,
+      gt_item_alv   TYPE STANDARD TABLE OF /bmw/cn_rinv_itm,
+      ls_header     TYPE bapiache09,
+      lt_accountgl  TYPE STANDARD TABLE OF bapiacgl09,
+      ls_accountgl  TYPE bapiacgl09,
+      lt_return     TYPE STANDARD TABLE OF bapiret2,
+      lt_fields     TYPE STANDARD TABLE OF sval,
+      ls_field      TYPE sval,
+      lv_budat      TYPE bkpf-budat,
+      lv_itemno     TYPE posnr_acc.
+
+START-OF-SELECTION.
+  PERFORM frm_read_rinv_data.
+  PERFORM frm_post_document.
+
+FORM frm_read_rinv_data.
+  SELECT * FROM /bmw/cn_rinv_hdr
+    INTO TABLE @ct_header_alv
+    WHERE bukrs = '1000'
+      AND blart = @lc_kr.
+
+  SELECT * FROM /bmw/cn_rinv_itm
+    INTO TABLE @gt_item_alv
+    FOR ALL ENTRIES IN @ct_header_alv
+    WHERE redid = @ct_header_alv-redid.
+ENDFORM.
+
+FORM frm_post_document.
+  ls_field-tabname   = 'BKPF'.
+  ls_field-fieldname = 'BUDAT'.
+  ls_field-value     = sy-datum.
+  APPEND ls_field TO lt_fields.
+
+  CALL FUNCTION 'POPUP_GET_VALUES'
+    EXPORTING popup_title = '输入过账日期'
+    TABLES    fields      = lt_fields.
+
+  READ TABLE lt_fields INTO ls_field INDEX 1.
+  lv_budat = ls_field-value.
+
+  LOOP AT ct_header_alv INTO DATA(ls_rinv_hdr).
+    CLEAR: ls_header, lt_accountgl, lv_itemno.
+
+    " 表头 DOCUMENTHEADER（每张红通单一个凭证）
+    ls_header-username   = sy-uname.
+    ls_header-comp_code  = ls_rinv_hdr-bukrs.
+    ls_header-doc_date   = sy-datum.
+    ls_header-pstng_date = lv_budat.
+    ls_header-fisc_year  = lv_budat(4).
+    ls_header-doc_type   = lc_kr.
+    IF ls_rinv_hdr-btype = lc_btype_04.
+      ls_header-header_txt = text-t01.
+    ELSE.
+      ls_header-header_txt = text-t02.
+    ENDIF.
+    ls_header-ref_doc_no = lv_budat.
+
+    READ TABLE gt_item_alv INTO DATA(ls_rinv_itm) WITH KEY redid = ls_rinv_hdr-redid.
+
+    " 第 1 类：进项税转出科目行（1 行，科目固定）
+    CLEAR ls_accountgl.
+    ADD 1 TO lv_itemno.
+    ls_accountgl-itemno_acc = lv_itemno.
+    ls_accountgl-gl_account = lc_hkont_99.
+    IF ls_rinv_hdr-btype = lc_btype_04.
+      ls_accountgl-item_text = text-t04.
+    ELSE.
+      ls_accountgl-item_text = text-t05.
+    ENDIF.
+    ls_accountgl-alloc_nmbr = ls_rinv_itm-redid.
+    APPEND ls_accountgl TO lt_accountgl.
+
+    " 第 2 类：税科目行（科目判定随 BTYPE 与税码分支）
+    CLEAR ls_accountgl.
+    ADD 1 TO lv_itemno.
+    ls_accountgl-itemno_acc = lv_itemno.
+    IF ls_rinv_hdr-btype = lc_btype_04 AND ls_rinv_itm-mwskz(1) = 'J'.
+      ls_accountgl-gl_account = lc_hkont_07.
+    ELSE.
+      ls_accountgl-gl_account = lc_hkont.
+    ENDIF.
+    ls_accountgl-tax_code = ls_rinv_itm-mwskz.
+    ls_accountgl-plant    = ls_rinv_itm-werks.
+    APPEND ls_accountgl TO lt_accountgl.
+
+    CALL FUNCTION 'BAPI_ACC_DOCUMENT_POST'
+      EXPORTING
+        documentheader = ls_header
+      TABLES
+        accountgl      = lt_accountgl
+        return         = lt_return.
+  ENDLOOP.
+ENDFORM.
+`,
+  },
 ];
 
 export interface AbapFlowTraceDemoScenario {

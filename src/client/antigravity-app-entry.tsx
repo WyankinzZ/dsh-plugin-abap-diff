@@ -185,7 +185,7 @@ async function bootstrapAntigravityApp(): Promise<void> {
   if (!mountEl) return;
 
   const app = new App(
-    { name: 'SAP Lens', version: '0.4.8' },
+    { name: 'SAP Lens', version: '0.4.9' },
     {},
     { autoResize: false },
   );

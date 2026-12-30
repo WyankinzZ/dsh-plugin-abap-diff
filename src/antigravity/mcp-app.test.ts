@@ -9,8 +9,15 @@ import {
   INTERFACE_XRAY_DEMO_SCENARIOS,
 } from '../client/biz-interface-samples.ts';
 import { formatCompactCopilotContext } from '../client/copilot-bridge.ts';
+import { ABAP_FLOW_DEMO_SAMPLES } from '../client/abap-flow-samples.ts';
 import { TR_RADAR_DEMO_SCENARIOS } from '../client/tr-radar-samples.ts';
+import {
+  buildHighlightedExcelHtml,
+  createStarterMappingProfiles,
+  parseMappingRulesFromPaste,
+} from '../client/upgrade-rules-store.ts';
 import { getSapTableSchema } from '../host/sap-business.ts';
+import { analyzeAbapUpgradeAudit } from '../shared/abap-upgrade-analyzer.ts';
 import { parseExternalInterfacePayload } from '../shared/sap-interface-xray.ts';
 import { extractAbapCustomDependencies } from '../shared/sap-tr-radar.ts';
 import {
@@ -631,4 +638,76 @@ test('Antigravity native hooks.json bridge: captures external SAP MCP calls, enf
     await app.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Universal ABAP Upgrade & Mapping Audit: works across FI BAPI, custom Z* modules, zero-rule baseline, Excel paste & yellow-highlight export', () => {
+  // 1. FI BAPI_ACC_DOCUMENT_POST multi-pass sample with starter FI/org rules
+  const fiSample = ABAP_FLOW_DEMO_SAMPLES.find((s) => s.id === 'zfi-rinv-upgrade');
+  assert.ok(fiSample, 'zfi-rinv-upgrade demo sample should exist');
+  const fiRules = createStarterMappingProfiles()[0].rules;
+  const fiAudit = analyzeAbapUpgradeAudit(fiSample.sourceText, {
+    objectName: fiSample.objectName,
+    rules: fiRules,
+  });
+
+  const hdrGroup = fiAudit.groups.find((g) => g.bapiParamName === 'DOCUMENTHEADER');
+  assert.ok(hdrGroup, 'should extract DOCUMENTHEADER BAPI struct group');
+  const compRow = hdrGroup.rows.find((r) => r.fieldName === 'COMP_CODE');
+  const docTypeRow = hdrGroup.rows.find((r) => r.fieldName === 'DOC_TYPE');
+  const fiscRow = hdrGroup.rows.find((r) => r.fieldName === 'FISC_YEAR');
+  assert.ok(compRow && compRow.highlight === 'dynamic_hit', 'COMP_CODE from /BMW/CN_RINV_HDR-BUKRS should highlight as dynamic_hit');
+  assert.ok(compRow.sourceDisplay.includes('/BMW/CN_RINV_HDR-BUKRS'));
+  assert.ok(docTypeRow && docTypeRow.highlight === 'hardcode_hit', 'DOC_TYPE = LC_KR should expand to KR and highlight as hardcode_hit');
+  assert.ok(docTypeRow.suggestedChange.includes('DX'));
+  assert.ok(fiscRow && fiscRow.highlight === 'none', 'FISC_YEAR should remain unhighlighted');
+
+  // ACCOUNTGL split into 2 distinct append passes
+  const glGroups = fiAudit.groups.filter((g) => g.bapiParamName === 'ACCOUNTGL');
+  assert.equal(glGroups.length, 2, 'should split 2 distinct CLEAR..APPEND passes into 2 ACCOUNTGL groups');
+  const gl1 = glGroups[0].rows.find((r) => r.fieldName === 'GL_ACCOUNT');
+  const gl2 = glGroups[1].rows.find((r) => r.fieldName === 'GL_ACCOUNT');
+  assert.equal(gl1?.highlight, 'hardcode_hit');
+  assert.equal(gl2?.highlight, 'branch_hit');
+  assert.equal(gl2?.isMultiBranch, true);
+
+  // 2. Arbitrary custom Z* module with user-pasted Excel rules (100% module-agnostic!)
+  const customAbap = `
+REPORT zcustom_wms_dispatch.
+CONSTANTS lc_zone TYPE zzone VALUE 'Z01'.
+DATA: ls_task TYPE z_wms_task, lt_task TYPE STANDARD TABLE OF z_wms_task.
+ls_task-z_zone = lc_zone.
+ls_task-z_ship_mode = 'AIR'.
+ls_task-created_by = sy-uname.
+APPEND ls_task TO lt_task.
+MODIFY z_wms_task FROM TABLE lt_task.
+`;
+  const pastedRules = parseMappingRulesFromPaste(
+    '字段\t原值\t新值\t备注\n库区(Z_ZONE)\tZ01\tZ99\t新立体库迁移\n发运方式(Z_SHIP_MODE)\tAIR\tSEA\t降本切换',
+  );
+  assert.equal(pastedRules.length, 2);
+  const customAudit = analyzeAbapUpgradeAudit(customAbap, {
+    objectName: 'ZCUSTOM_WMS_DISPATCH',
+    rules: pastedRules,
+  });
+  const dbGroup = customAudit.groups.find((g) => g.kind === 'db_write');
+  assert.ok(dbGroup, 'should detect MODIFY Z_WMS_TASK DB write group');
+  const zoneRow = dbGroup.rows.find((r) => r.fieldName === 'Z_ZONE');
+  const shipRow = dbGroup.rows.find((r) => r.fieldName === 'Z_SHIP_MODE');
+  const userRow = dbGroup.rows.find((r) => r.fieldName === 'CREATED_BY');
+  assert.equal(zoneRow?.highlight, 'hardcode_hit');
+  assert.ok(zoneRow?.suggestedChange.includes('Z99'));
+  assert.equal(shipRow?.highlight, 'hardcode_hit');
+  assert.ok(shipRow?.suggestedChange.includes('SEA'));
+  assert.equal(userRow?.highlight, 'none');
+
+  // 3. Zero-rule baseline audit still builds complete table and marks hardcode_notice
+  const zeroRuleAudit = analyzeAbapUpgradeAudit(customAbap, { objectName: 'ZCUSTOM_WMS_DISPATCH', rules: [] });
+  assert.ok(zeroRuleAudit.stats.totalRows >= 3);
+  assert.ok(zeroRuleAudit.stats.hardcodeNotices >= 2);
+
+  // 4. Highlighted Excel HTML exporter preserves yellow background styling
+  const excelHtml = buildHighlightedExcelHtml(fiAudit, {}, { profileName: '测试规则集' });
+  assert.ok(excelHtml.includes('#fff176'), 'Excel HTML should include bright yellow background for hardcode_hit');
+  assert.ok(excelHtml.includes('#ffe082'), 'Excel HTML should include warm yellow background for branch_hit');
+  assert.ok(excelHtml.includes('#fff9c4'), 'Excel HTML should include soft yellow background for dynamic_hit');
 });

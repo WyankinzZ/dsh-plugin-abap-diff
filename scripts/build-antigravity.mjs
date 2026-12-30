@@ -205,7 +205,7 @@ Use the \`sap-lens_sap-lens\` MCP server to open the interactive **SAP Lens** UI
   - \`tab\`: \`"flow"\` | \`"business"\` | \`"explorer"\` | \`"diff"\` | \`"mcp"\` | \`"connections"\`
   - \`bizSubView\`: \`"payload"\` (接口报文), \`"bapi"\` (BAPI验证), \`"data"\` (数据查询), \`"panorama"\` (单据流), \`"detective"\` (报错排查), \`"compare"\` (跨库对比)
   - \`explorerSubView\`: \`"tr_radar"\` (传输检查), \`"transports"\` (我的TR), \`"objects"\` (对象浏览), \`"dumps"\`, \`"inactive"\`
-  - \`flowMode\`: \`"macro"\` (程序概览), \`"micro"\` (模块流程), \`"missing"\` (漏单排查), \`"field_trace"\` (字段追踪)
+  - \`flowMode\`: \`"macro"\` (程序概览), \`"micro"\` (模块流程), \`"missing"\` (漏单排查), \`"field_trace"\` (字段追踪), \`"upgrade"\` (改造评估)
   - \`serverName\` / \`targetServerName\`: SAP MCP server names
   - \`objectName\` / \`objectType\` / \`highlightLine\`: jump directly to a specific ABAP object & line
   - \`functionName\`: focus an RFC/BAPI in Interface X-Ray or BAPI Verifier

@@ -38,7 +38,7 @@ const MAX_KV_BYTES = 512 * 1024;
 const ALLOWED_NAV_TABS = new Set(['diff', 'explorer', 'flow', 'business', 'mcp', 'connections']);
 const ALLOWED_BIZ_VIEWS = new Set(['data', 'payload', 'bapi', 'panorama', 'detective', 'compare', 'logs', 'sandbox']);
 const ALLOWED_EXPLORER_VIEWS = new Set(['objects', 'transports', 'tr_radar', 'dumps', 'inactive']);
-const ALLOWED_FLOW_MODES = new Set(['macro', 'micro', 'missing', 'field_trace']);
+const ALLOWED_FLOW_MODES = new Set(['macro', 'micro', 'missing', 'field_trace', 'upgrade']);
 
 export interface AntigravityMcpAppOptions {
   dataDir?: string;
@@ -539,7 +539,7 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
     },
     flowMode: {
       type: 'string',
-      enum: ['macro', 'micro', 'missing', 'field_trace'],
+      enum: ['macro', 'micro', 'missing', 'field_trace', 'upgrade'],
       description: 'Optional sub-mode inside Flow tab',
     },
     serverName: {

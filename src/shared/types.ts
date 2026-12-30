@@ -1454,7 +1454,7 @@ export interface SapLensUiCommand {
   tab?: 'diff' | 'explorer' | 'flow' | 'business' | 'mcp' | 'connections';
   bizSubView?: 'data' | 'payload' | 'bapi' | 'panorama' | 'detective' | 'compare' | 'logs' | 'sandbox';
   explorerSubView?: 'objects' | 'transports' | 'tr_radar' | 'dumps' | 'inactive';
-  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace';
+  flowMode?: 'macro' | 'micro' | 'missing' | 'field_trace' | 'upgrade';
   serverName?: string;
   targetServerName?: string;
   objectType?: string;
