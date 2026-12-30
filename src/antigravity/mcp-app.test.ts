@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -419,6 +420,213 @@ test('Performance caches: SAP DDIC schema TTL + in-flight dedup + ctx isolation,
     await fs.writeFile(htmlFile, '<!DOCTYPE html><html><body>v2-rebuilt-bundle</body></html>', 'utf8');
     const r3 = (await app.handleRequest({ jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: SAP_LENS_UI_RESOURCE_URI } })) as any;
     assert.ok(r3.result.contents[0].text.includes('v2-rebuilt-bundle'));
+  } finally {
+    await app.dispose();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity native hooks.json bridge: captures external SAP MCP calls, enforces readOnlyLock deny, and ingests into MCP Monitor + ShadowGit Diff', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sap-lens-hook-e2e-'));
+  const htmlFile = path.join(tmpDir, 'app.html');
+  const dataRoot = path.join(tmpDir, 'plugin-data');
+  const dataDir = path.join(dataRoot, 'data');
+  const serversFile = path.join(dataRoot, 'servers.json');
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.writeFile(htmlFile, '<!DOCTYPE html><html><body>Hook Test</body></html>', 'utf8');
+  await fs.writeFile(
+    serversFile,
+    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), servers: [] }),
+    'utf8',
+  );
+  // Pre-seed readOnlyLock on QAS system
+  await fs.writeFile(
+    path.join(dataDir, 'settings.json'),
+    JSON.stringify({
+      autoStart: true,
+      monitorMcp: true,
+      maxSessions: 50,
+      maxMcpEvents: 300,
+      serverProfiles: {
+        'abap-adt-qs4-600': { envTag: 'qas', readOnlyLock: true },
+      },
+    }),
+    'utf8',
+  );
+
+  const hookScript = path.resolve('src/antigravity/hook-runner.ts');
+  const runHook = (phase: 'pre' | 'post', payload: Record<string, unknown>) => {
+    const out = execFileSync(
+      process.execPath,
+      ['--experimental-strip-types', hookScript, phase],
+      {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        env: { ...process.env, PLUGIN_DATA: dataRoot },
+      },
+    );
+    return JSON.parse(out.trim() || '{}') as Record<string, unknown>;
+  };
+
+  // 1. Pre/Post on read-only SAP query via call_mcp_tool (PascalCase args)
+  const preRead = runHook('pre', {
+    conversationId: 'conv-agy-1',
+    stepIdx: 3,
+    lastUserInput: '帮我查一下 EKKO 表数据',
+    toolCall: {
+      id: 'call_read_1',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'abap-adt-ds4-110',
+        ToolName: 'SAP',
+        Arguments: {
+          action: 'query',
+          target: 'SQL',
+          params: { sql_query: 'SELECT ebeln FROM ekko', max_rows: 10 },
+        },
+      },
+    },
+  });
+  assert.deepEqual(preRead, {});
+  const postRead = runHook('post', {
+    conversationId: 'conv-agy-1',
+    stepIdx: 3,
+    lastUserInput: '帮我查一下 EKKO 表数据',
+    toolCall: {
+      id: 'call_read_1',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'abap-adt-ds4-110',
+        ToolName: 'SAP',
+        Arguments: {
+          action: 'query',
+          target: 'SQL',
+          params: { sql_query: 'SELECT ebeln FROM ekko', max_rows: 10 },
+        },
+      },
+    },
+  });
+  assert.deepEqual(postRead, {});
+
+  // 2. Pre on write to readOnlyLocked QAS system -> must DENY!
+  const preBlocked = runHook('pre', {
+    conversationId: 'conv-agy-1',
+    stepIdx: 4,
+    lastUserInput: '修改 QAS 程序',
+    toolCall: {
+      id: 'call_block_1',
+      name: 'mcp_tool',
+      args: {
+        serverName: 'abap-adt-qs4-600',
+        toolName: 'SAP',
+        arguments: {
+          action: 'edit',
+          target: 'PROG ZTEST_LOCK',
+          params: { source: 'REPORT ztest_lock.' },
+        },
+      },
+    },
+  });
+  assert.equal(preBlocked.decision, 'deny');
+  assert.match(String(preBlocked.reason || ''), /READONLY_LOCKED/);
+
+  // 3. Pre/Post on WriteSource to unlocked DEV system -> auto-starts tracking & records Diff!
+  const preEdit = runHook('pre', {
+    conversationId: 'conv-agy-1',
+    stepIdx: 5,
+    lastUserInput: '修改 ZDEMO_PROG',
+    toolCall: {
+      id: 'call_edit_1',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'abap-adt-ds4-110',
+        ToolName: 'WriteSource',
+        Arguments: {
+          object_type: 'PROG',
+          name: 'ZDEMO_PROG',
+          source: "REPORT zdemo_prog.\nWRITE: / 'hello'.\n",
+        },
+      },
+    },
+  });
+  assert.deepEqual(preEdit, {});
+  runHook('post', {
+    conversationId: 'conv-agy-1',
+    stepIdx: 5,
+    lastUserInput: '修改 ZDEMO_PROG',
+    toolCall: {
+      id: 'call_edit_1',
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'abap-adt-ds4-110',
+        ToolName: 'WriteSource',
+        Arguments: {
+          object_type: 'PROG',
+          name: 'ZDEMO_PROG',
+          source: "REPORT zdemo_prog.\nWRITE: / 'hello'.\n",
+        },
+      },
+    },
+  });
+
+  // 4. Boot MCP App server pointing at same dataRoot -> events & Diff must be ingested immediately
+  const app = createAntigravityMcpAppHandler({
+    dataDir: dataRoot,
+    htmlPath: htmlFile,
+    configPath: serversFile,
+  });
+  try {
+    // Also invoke a self model tool (`sap_lens_list_servers`)
+    await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'sap_lens_list_servers', arguments: {} },
+    });
+
+    const eventsRes = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 11,
+      method: 'tools/call',
+      params: {
+        name: 'sap_lens_rpc',
+        arguments: { method: 'GET', path: '/dsh-abap-diff/mcp-events?limit=50' },
+      },
+    })) as any;
+    assert.equal(eventsRes.result.structuredContent.status, 200);
+    const events = eventsRes.result.structuredContent.data.events as Array<Record<string, unknown>>;
+    assert.ok(events.length >= 4, `expected >= 4 recorded MCP events, got ${events.length}`);
+
+    const readEv = events.find((e) => e.callId === 'call_read_1');
+    assert.ok(readEv, 'should capture call_mcp_tool read event');
+    assert.equal(readEv.serverName, 'abap-adt-ds4-110');
+    assert.equal(readEv.status, 'success');
+    assert.equal(readEv.dshSessionId, 'conv-agy-1');
+
+    const blockEv = events.find((e) => e.callId === 'call_block_1');
+    assert.ok(blockEv, 'should capture readOnlyLock blocked event');
+    assert.equal(blockEv.serverName, 'abap-adt-qs4-600');
+    assert.equal(blockEv.status, 'error');
+    assert.match(String(blockEv.purpose), /只读锁定已拦截/);
+
+    const editEv = events.find((e) => e.callId === 'call_edit_1');
+    assert.ok(editEv, 'should capture WriteSource edit event');
+    assert.equal(editEv.diffChanged, true);
+
+    const selfEv = events.find((e) => e.serverName === 'sap-lens_sap-lens' && e.rawToolName === 'sap_lens_list_servers');
+    assert.ok(selfEv, 'should also record direct sap-lens diagnostic tool calls');
+
+    const stateRes = (await app.handleRequest({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: {
+        name: 'sap_lens_rpc',
+        arguments: { method: 'GET', path: '/dsh-abap-diff/state' },
+      },
+    })) as any;
+    assert.equal(stateRes.result.structuredContent.data.recording, true);
+    assert.ok(stateRes.result.structuredContent.data.activeSummary.filesCount >= 1);
   } finally {
     await app.dispose();
     await fs.rm(tmpDir, { recursive: true, force: true });

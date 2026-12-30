@@ -12,7 +12,8 @@
   - **DSH 插件包瘦身 78% 且 0 运行时外部依赖**：仅打包 DSH 运行必需的 8 个核心文件（安装包从 `2.13 MB` 压缩至 `~481 KB`、解压从 `9.3 MB` 降至 `1.8 MB`），移除多余运行时依赖 `diff` 与默认生产 SourceMap，安装更快；完整源码仍保留在仓库，跨电脑安装 Antigravity 插件与本地构建均不受影响；
   - **构建期 CSS 自动压缩与样式热路径修复**：构建时自动压缩内联 CSS（减少约 40 KB），并修复每次 React 渲染重复读取比对整段 162 KB DOM 样式字符串的热路径开销；
   - **SAP DDIC 元数据 5 分钟 TTL 缓存 + 并发去重**：为表结构、关联表、函数签名、程序文本池与逻辑字典补全增加按上下文隔离的 TTL 缓存与并发合并，重复切表/拼表/看 BAPI 毫秒级响应（表名旁 `↻` 按钮支持 `forceRefresh=1` 随时强制刷新）；
-  - **Web SE16N 大表渲染与 Antigravity 面板降噪**：SE16N 列字典与域值预计算、`Set` O(1) 勾选、`useDeferredValue` 搜索防抖及 150 行渐进滚动渲染；Diff 表头移除滚动期 GPU 模糊重绘；Antigravity 服务端新增按 `mtime/size` 校验的 HTML 内存缓存，客户端改为非重叠自适应轮询与 KV 变更去重。
+  - **Web SE16N 大表渲染与 Antigravity 面板降噪**：SE16N 列字典与域值预计算、`Set` O(1) 勾选、`useDeferredValue` 搜索防抖及 150 行渐进滚动渲染；Diff 表头移除滚动期 GPU 模糊重绘；Antigravity 服务端新增按 `mtime/size` 校验的 HTML 内存缓存，客户端改为非重叠自适应轮询与 KV 变更去重；
+  - **Antigravity 原生 `hooks.json` MCP 行为监控**：随 `npm run install:antigravity` 自动安装 `hooks.json` 与 37 KB 轻量采集脚本 `bin/sap-lens-hook.mjs`（仅匹配 MCP 工具），无需改 `mcp_config.json` 或代理转发即可实时记录所有 `abap-adt-*` 与外部 MCP 行为、支持只读保护锁硬拦截及 ABAP 改动自动入库 Diff。
 - **Antigravity 原生 AI 解读回填与独立直连模型设置（v0.4.7 新增）**：
   - **Antigravity 免配置 AI 解读**：在 Antigravity 右侧分屏打开 SAP Lens 点击「AI 概览 / AI 解读」时，默认通过 Antigravity 后台会话（不打扰当前对话，也可选当前对话）自动分析压缩代码片段并调用 `sap_lens_submit_ai_explain` 将结果回填到面板卡片与本地缓存；
   - **直连模型设置弹窗**：在 Antigravity 全屏边栏与独立模式下，支持通过内置「模型设置」配置 DeepSeek / OpenAI / 通义千问或任意 OpenAI 兼容接口（密钥脱敏保存在本地插件数据目录），并保留一键复制精简片段兜底。

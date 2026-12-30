@@ -48,6 +48,24 @@ await esbuild.build({
   },
 });
 
+// 1b. Bundle lightweight Antigravity lifecycle hook runner (PreToolUse / PostToolUse for MCP monitoring & read-only lock)
+const hookOutPath = path.join(binDir, 'sap-lens-hook.mjs');
+await esbuild.build({
+  entryPoints: [path.join(root, 'src/antigravity/hook-runner.ts')],
+  outfile: hookOutPath,
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  minify: true,
+  legalComments: 'none',
+  drop: ['debugger'],
+  external: ['node:*'],
+  banner: {
+    js: '// SAP Lens Antigravity MCP lifecycle hook runner',
+  },
+});
+
 // 2. Bundle full React workbench + @modelcontextprotocol/ext-apps SDK into single self-contained HTML
 const uiBuild = await esbuild.build({
   entryPoints: [path.join(root, 'src/client/antigravity-app-entry.tsx')],
@@ -139,6 +157,37 @@ const mcpConfig = {
 };
 await fs.writeFile(path.join(outDir, 'mcp_config.json'), `${JSON.stringify(mcpConfig, null, 2)}\n`, 'utf8');
 
+// 5b. Write native Antigravity hooks.json at plugin root (scoped strictly to MCP tools — zero overhead on file/shell tools)
+const hooksConfig = {
+  'sap-lens-mcp-monitor': {
+    PreToolUse: [
+      {
+        matcher: 'mcp_tool|call_mcp_tool|mcp__.*|.*_mcp_.*',
+        hooks: [
+          {
+            type: 'command',
+            command: 'node bin/sap-lens-hook.mjs pre',
+            timeout: 8,
+          },
+        ],
+      },
+    ],
+    PostToolUse: [
+      {
+        matcher: 'mcp_tool|call_mcp_tool|mcp__.*|.*_mcp_.*',
+        hooks: [
+          {
+            type: 'command',
+            command: 'node bin/sap-lens-hook.mjs post',
+            timeout: 8,
+          },
+        ],
+      },
+    ],
+  },
+};
+await fs.writeFile(path.join(outDir, 'hooks.json'), `${JSON.stringify(hooksConfig, null, 2)}\n`, 'utf8');
+
 // 6. Write plugin SKILL.md
 const skillMd = `---
 name: sap-lens
@@ -187,8 +236,10 @@ When a prompt asks you to explain an ABAP code snippet or skeleton for SAP Lens 
 await fs.writeFile(path.join(skillsDir, 'SKILL.md'), skillMd, 'utf8');
 
 const serverStat = await fs.stat(serverOutPath);
+const hookStat = await fs.stat(hookOutPath);
 console.log(
   `[build-antigravity] Installed SAP Lens v${version} to ${outDir}\n` +
     `  server: ${(serverStat.size / 1024).toFixed(1)} KB (${serverOutPath})\n` +
+    `  hook:   ${(hookStat.size / 1024).toFixed(1)} KB (${hookOutPath})\n` +
     `  ui:     ${(htmlBytes / 1024).toFixed(1)} KB / ${(htmlBytes / 1024 / 1024).toFixed(2)} MiB (${htmlOutPath})`,
 );

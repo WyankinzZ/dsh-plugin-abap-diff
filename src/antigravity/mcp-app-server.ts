@@ -11,6 +11,7 @@ import {
   resolveEffectiveDirectLlmConfig,
   runDirectOpenAiAbapExplain,
 } from '../host/standalone-llm-bridge.ts';
+import { analyzeMcpBehavior, summarizeToolResult } from '../host/mcp-monitor.ts';
 import { buildCompactAiExplainPrompts } from '../shared/abap-flow-ai-prompt.ts';
 import type {
   AbapAiExplainRequest,
@@ -28,6 +29,7 @@ import {
   SAP_LENS_VERSION,
   type StandaloneCoreInstance,
 } from '../standalone/server.ts';
+import { AntigravityHookIngestor } from './hook-bridge.ts';
 
 export const SAP_LENS_UI_RESOURCE_URI = 'ui://sap-lens/app.html';
 export const SAP_LENS_UI_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -248,6 +250,7 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
   let core: StandaloneCoreInstance | null = null;
   let coreBootPromise: Promise<StandaloneCoreInstance> | null = null;
   let apiHandler: ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | null = null;
+  let hookIngestor: AntigravityHookIngestor | null = null;
   let cachedHtml: { path: string; mtimeMs: number; size: number; text: string } | null = null;
   const lastKvSerialized: { value: string | null } = { value: null };
 
@@ -463,8 +466,16 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
         mode: 'antigravity',
         warmUpMcp: false,
       })
-        .then((instance) => {
+        .then(async (instance) => {
           core = instance;
+          hookIngestor = new AntigravityHookIngestor({
+            dataRoot: instance.homeDir,
+            store: instance.store,
+            git: instance.git,
+            ctx: instance.runtime.ctx,
+          });
+          hookIngestor.startWatching();
+          await hookIngestor.sync().catch(() => {});
           apiHandler = createStandaloneApiHandler(instance, {
             admitRequest: () => undefined,
             mode: 'antigravity',
@@ -1132,6 +1143,15 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
           }
 
           const { apiHandler: handler } = await ensureCoreAndHandler();
+          if (
+            hookIngestor &&
+            (reqPath.includes('/state') ||
+              reqPath.includes('/mcp-events') ||
+              reqPath.includes('/sessions') ||
+              reqPath.includes('/export'))
+          ) {
+            await hookIngestor.sync().catch(() => {});
+          }
           const rpcRes = await invokeApiHandlerInMemory(handler, {
             method: httpMethod,
             path: reqPath,
@@ -1160,19 +1180,90 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
 
         if (ANTIGRAVITY_MODEL_TOOL_NAMES.has(toolName)) {
           const { core: activeCore } = await ensureCoreAndHandler();
+          if (hookIngestor) {
+            await hookIngestor.sync().catch(() => {});
+          }
+          const startedAtMs = Date.now();
+          const startedAtIso = new Date(startedAtMs).toISOString();
+          const eventId = `mcp-self-${startedAtMs}-${randomBytes(3).toString('hex')}`;
+          const monitorEnabled = activeCore.store.getSettings().monitorMcp;
+          const hookOwnsEvent = Boolean(hookIngestor?.hasPendingSelfHook(toolName));
+          if (monitorEnabled && !hookOwnsEvent) {
+            const analyzed = analyzeMcpBehavior({
+              serverName: 'sap-lens_sap-lens',
+              rawToolName: toolName,
+              args,
+              isAbapServer: false,
+              writeIntent: null,
+            });
+            await activeCore.store.recordMcpCallStart({
+              id: eventId,
+              callId: eventId,
+              serverName: 'sap-lens_sap-lens',
+              rawToolName: toolName,
+              publicName: `mcp__sap-lens_sap-lens__${toolName}`,
+              isAbapServer: false,
+              category: analyzed.category,
+              readOnly: true,
+              purpose: analyzed.purpose,
+              targetLabel: analyzed.targetLabel,
+              objectType: analyzed.objectType,
+              objectName: analyzed.objectName,
+              transport: analyzed.transport,
+              argsSummary: analyzed.argsSummary,
+              status: 'running',
+              startedAt: startedAtIso,
+              trackingSessionId: activeCore.store.getActiveSessionId() ?? undefined,
+            });
+          }
           const targetSrv = typeof args.serverName === 'string' ? args.serverName.trim() : '';
           if (targetSrv) {
             await activeCore.runtime.ensureServerConnected(targetSrv).catch(() => {});
           }
-          const result = await executeSapLensSuperTool(activeCore.runtime.ctx, toolName, args, {
-            homeDir: activeCore.homeDir,
-            cliEntryPath: activeCore.configOpts.cliEntryPath,
-          });
-          return {
-            jsonrpc: '2.0',
-            id,
-            result,
-          };
+          try {
+            const result = await executeSapLensSuperTool(activeCore.runtime.ctx, toolName, args, {
+              homeDir: activeCore.homeDir,
+              cliEntryPath: activeCore.configOpts.cliEntryPath,
+            });
+            if (monitorEnabled) {
+              const outText = Array.isArray((result as { content?: unknown[] })?.content)
+                ? ((result as { content: Array<{ type?: string; text?: string }> }).content
+                    .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+                    .map((b) => b.text)
+                    .join('\n'))
+                : null;
+              const isErr = Boolean((result as { isError?: boolean })?.isError);
+              const summary = summarizeToolResult(outText, isErr ? outText : null);
+              if (hookOwnsEvent) {
+                hookIngestor?.attachSelfResultSummary(toolName, summary);
+              } else {
+                await activeCore.store.recordMcpCallEnd(eventId, {
+                  status: isErr ? 'error' : 'success',
+                  endedAt: new Date().toISOString(),
+                  durationMs: Date.now() - startedAtMs,
+                  resultSummary: summary,
+                  ...(isErr && outText ? { errorMessage: outText.slice(0, 400) } : {}),
+                });
+              }
+            }
+            return {
+              jsonrpc: '2.0',
+              id,
+              result,
+            };
+          } catch (toolErr) {
+            if (monitorEnabled && !hookOwnsEvent) {
+              const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+              await activeCore.store.recordMcpCallEnd(eventId, {
+                status: 'error',
+                endedAt: new Date().toISOString(),
+                durationMs: Date.now() - startedAtMs,
+                errorMessage: errMsg,
+                resultSummary: summarizeToolResult(null, errMsg),
+              });
+            }
+            throw toolErr;
+          }
         }
 
         return {
@@ -1200,6 +1291,10 @@ export function createAntigravityMcpAppHandler(opts: AntigravityMcpAppOptions = 
   };
 
   const dispose = async () => {
+    if (hookIngestor) {
+      hookIngestor.stopWatching();
+      hookIngestor = null;
+    }
     if (core) {
       await core.dispose();
       core = null;
